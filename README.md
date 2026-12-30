@@ -7,6 +7,7 @@
 - 已部署到 Ubuntu 用户目录：`~/.agents/cli/`
 - 管理命令：`~/.agents/cli/bin/agents`
 - 受管 CLI：Pi、OpenCode、Codex、Claude Code、agy
+- 安装渠道：Pi / OpenCode / Codex 使用官方 npm 包；Claude Code 使用官方原生下载（厂商已弃用 npm 渠道）；agy 使用官方原生安装
 - 运行时：Node.js `v26.15.1`（26 大版本最新版）+ 随 Node 的 npm `11.21.3`
 - 已验证平台：Ubuntu（WSL，Linux）
 - Windows / macOS 平台后端（凭据存储、定时任务）暂未启用/未测试；本项目先以源码项目形式保留在桌面，后续在此扩展
@@ -49,6 +50,27 @@ agents remove <工具名>     # 移除受管程序/绑定，保留配置和数�
 
 工具名：`pi`、`opencode`、`codex`、`claude`、`agy`。
 查询命令支持 `--json`，例如 `agents info codex --json`。
+
+## 各工具安装渠道
+
+| 工具 | 渠道 | 程序位置 | 更新方 |
+|---|---|---|---|
+| Pi | npm `@earendil-works/pi-coding-agent` | `~/.agents/cli/apps/pi` | `agents update` |
+| OpenCode | npm `@opencode/cli` | `~/.agents/cli/apps/opencode` | `agents update` |
+| Codex | npm `@openai/codex` | `~/.agents/cli/apps/codex` | `agents update` |
+| Claude Code | 官方原生下载 `https://downloads.claude.ai/claude-code-releases/` | `~/.local/bin/claude` → `~/.local/share/claude/versions/<version>` | `agents update` |
+| agy | 官方原生安装脚本 | `~/.local/bin/agy` | 厂商自更新（管理器只报告） |
+
+### Claude Code（官方原生下载，不再使用 npm）
+
+厂商已将 `npm install -g @anthropic-ai/claude-code` 标记为弃用，管理器因此不再通过 npm 安装/升级 Claude Code：
+
+- 从官方发布服务获取 `latest` 版本号与平台 `manifest.json`，校验 SHA256 与文件大小
+- 下载到临时目录并验证 `--version` 后，原子替换官方布局：`~/.local/share/claude/versions/<version>` + `~/.local/bin/claude` 符号链接
+- 受管入口 `~/.agents/cli/bin/claude` 仍是启动器，仅在进程内注入 DeepSeek 环境/模型/强度
+- `claude update` / `claude upgrade` 会转交给 `agents update claude`；启动器设置 `DISABLE_AUTOUPDATER=1`，由管理器统一更新
+- 从旧 npm 受管安装迁移时，官方原生安装验证通过后自动清理旧 npm 程序，保留 `~/.claude` 配置/数据与 `~/.claude.json`
+- 说明：当前 WSL 环境访问 `https://claude.ai/install.sh` 存在 TLS 中断，因此管理器直接使用同样官方的 `downloads.claude.ai` 发布接口与二进制；不影响校验与来源
 
 ## 受管配置
 

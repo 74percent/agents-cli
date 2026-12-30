@@ -7,6 +7,7 @@ import {
   managedBin,
   vendorAgyCandidates,
   binDir,
+  claudeVendorEntry,
 } from './paths.mjs';
 import { cleanSecretEnv } from './creds.mjs';
 
@@ -38,8 +39,8 @@ export const TOOLS = [
   {
     name: 'claude',
     title: 'Claude Code',
-    kind: 'npm',
-    pkg: '@anthropic-ai/claude-code',
+    kind: 'official',
+    pkg: null,
     binName: 'claude',
     versionArgs: ['--version'],
   },
@@ -57,9 +58,44 @@ export function toolByName(name) {
   return TOOLS.find((t) => t.name === name) || null;
 }
 
+export function legacyClaudeNpmBin() {
+  const bin = path.join(appDir('claude'), 'node_modules', '.bin', 'claude');
+  try {
+    if (!fs.existsSync(bin)) return null;
+    fs.accessSync(bin, fs.constants.X_OK);
+    return bin;
+  } catch {
+    return null;
+  }
+}
+
 export function appBinPath(tool) {
   if (tool.kind === 'native') return findVendorAgy();
+  if (tool.kind === 'official') return findVendorClaude() || legacyClaudeNpmBin();
   return path.join(appDir(tool.name), 'node_modules', '.bin', tool.binName);
+}
+
+export function findVendorClaude() {
+  const entry = claudeVendorEntry();
+  try {
+    if (!fs.existsSync(entry)) return null;
+    fs.accessSync(entry, fs.constants.X_OK);
+    const st = fs.statSync(entry);
+    if (!st.isFile()) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function legacyClaudeNpmVersion() {
+  try {
+    const p = path.join(appDir('claude'), 'node_modules', '@anthropic-ai', 'claude-code', 'package.json');
+    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return typeof data.version === 'string' ? data.version : null;
+  } catch {
+    return null;
+  }
 }
 
 export function packageJsonPath(tool) {
@@ -158,6 +194,49 @@ export function runVersionCheck(binPath, args = ['--version'], opts = {}) {
 }
 
 export function getInstalledStatus(tool, opts = {}) {
+  if (tool.kind === 'official') {
+    const vendor = findVendorClaude();
+    if (!vendor) {
+      const legacy = legacyClaudeNpmBin();
+      if (legacy) {
+        const legacyVersion = legacyClaudeNpmVersion();
+        const check = runVersionCheck(legacy, tool.versionArgs, { timeout: opts.timeout ?? 15000 });
+        return {
+          tool: tool.name,
+          installed: true,
+          healthy: check.ok,
+          bound: isManagedBound(tool),
+          version: legacyVersion || check.version || null,
+          program: legacy,
+          legacyNpm: true,
+          source: 'npm @anthropic-ai/claude-code（旧安装，待迁移官方原生）',
+          managedEntry: managedBin(tool.name),
+        };
+      }
+      return {
+        tool: tool.name,
+        installed: false,
+        healthy: false,
+        bound: isManagedBound(tool),
+        version: null,
+        program: claudeVendorEntry(),
+        source: '官方原生下载（downloads.claude.ai/claude-code-releases）',
+        managedEntry: managedBin(tool.name),
+      };
+    }
+    const check = runVersionCheck(vendor, tool.versionArgs, { timeout: opts.timeout ?? 15000 });
+    const version = check.version || opts.fallbackVersion || null;
+    return {
+      tool: tool.name,
+      installed: true,
+      healthy: check.ok,
+      bound: isManagedBound(tool),
+      version,
+      program: vendor,
+      source: '官方原生下载（downloads.claude.ai/claude-code-releases）',
+      managedEntry: managedBin(tool.name),
+    };
+  }
   if (tool.kind === 'native') {
     const vendor = findVendorAgy();
     if (!vendor) {

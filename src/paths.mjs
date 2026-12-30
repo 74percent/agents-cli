@@ -89,6 +89,22 @@ export function claudeHome() {
   return process.env.CLAUDE_CONFIG_DIR || path.join(homeDir(), '.claude');
 }
 
+export function claudeVendorEntry() {
+  return path.join(homeDir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
+}
+
+export function claudeVersionsDir() {
+  return path.join(homeDir(), '.local', 'share', 'claude', 'versions');
+}
+
+export function claudeCacheDir() {
+  return path.join(homeDir(), '.cache', 'claude');
+}
+
+export function claudeStateDir() {
+  return path.join(homeDir(), '.local', 'state', 'claude');
+}
+
 export function agyHome() {
   return path.join(homeDir(), '.gemini', 'antigravity-cli');
 }

@@ -161,6 +161,43 @@ await test('remove agy only unbinds managed symlink and keeps vendor/data', () =
   }
 });
 
+await test('claude official layout info and remove keep config/data', () => {
+  const home = makeTemp();
+  try {
+    const version = '2.1.358';
+    const versionsDir = path.join(home, '.local', 'share', 'claude', 'versions');
+    const versionFile = path.join(versionsDir, version);
+    fs.mkdirSync(versionsDir, { recursive: true });
+    fs.writeFileSync(versionFile, '#!/bin/sh\necho "2.1.358 (Claude Code)"\n', { mode: 0o755 });
+    const entry = path.join(home, '.local', 'bin', 'claude');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.symlinkSync(versionFile, entry);
+    const wrapperDir = path.join(home, '.agents', 'cli', 'bin');
+    fs.mkdirSync(wrapperDir, { recursive: true });
+    fs.writeFileSync(path.join(wrapperDir, 'claude'), '#!/bin/sh\n# managed by agents CLI\n');
+    const claudeConfigDir = path.join(home, '.claude');
+    fs.mkdirSync(claudeConfigDir, { recursive: true });
+    fs.writeFileSync(path.join(claudeConfigDir, 'settings.json'), '{"model":"x"}\n');
+
+    const infoRes = runCli(['info', 'claude', '--json'], { home });
+    assert.equal(infoRes.status, 0);
+    const info = JSON.parse(infoRes.stdout);
+    assert.equal(info.installed, true);
+    assert.equal(info.version, '2.1.358');
+    assert.match(info.source, /downloads\.claude\.ai/);
+    assert.equal(info.installDir, versionsDir);
+
+    const removeRes = runCli(['remove', 'claude'], { home });
+    assert.equal(removeRes.status, 0);
+    assert.equal(fs.existsSync(path.join(wrapperDir, 'claude')), false);
+    assert.equal(fs.existsSync(entry), false);
+    assert.equal(fs.existsSync(versionFile), false);
+    assert.equal(fs.readFileSync(path.join(claudeConfigDir, 'settings.json'), 'utf8'), '{"model":"x"}\n');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 await test('network error preserves installed old program', async () => {
   const home = makeTemp();
   const server = http.createServer((req, res) => {

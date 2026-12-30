@@ -484,6 +484,13 @@ export async function main(toolName) {
   }
 
   const infoOnly = isInfoOnlyArgs(userArgs);
+  if (toolName === 'claude' && !infoOnly) {
+    const firstCmd = firstNonFlag(userArgs);
+    if ((firstCmd === 'update' || firstCmd === 'upgrade') && !hasFlag(userArgs, ['--help', '-h'])) {
+      const code = await spawnAndWait(managedBin('agents'), ['update', 'claude'], env);
+      process.exit(code);
+    }
+  }
   const management =
     toolName === 'pi'
       ? piManagement(userArgs)

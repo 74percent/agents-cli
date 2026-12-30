@@ -24,6 +24,8 @@ import {
   managedBin,
   vendorAgyCandidates,
   opencodeConfigDir,
+  claudeVendorEntry,
+  claudeVersionsDir,
 } from './paths.mjs';
 import {
   TOOLS,
@@ -33,6 +35,8 @@ import {
   getInstalledStatus,
   runVersionCheck,
   findVendorAgy,
+  findVendorClaude,
+  legacyClaudeNpmBin,
   findConflictEntries,
   isProcessUsingPath,
   parseVersion,
@@ -458,6 +462,415 @@ async function ensureAgy(state, opts = {}) {
   }
 }
 
+const CLAUDE_RELEASE_BASE = 'https://downloads.claude.ai/claude-code-releases';
+
+function claudePlatformKey() {
+  const p = process.platform;
+  const a = process.arch;
+  if (p === 'linux') {
+    let musl = false;
+    try {
+      musl = fs.existsSync('/lib/ld-musl-x86_64.so.1') || fs.existsSync('/lib/ld-musl-aarch64.so.1');
+    } catch {
+      /* ignore */
+    }
+    return `linux-${a}${musl ? '-musl' : ''}`;
+  }
+  if (p === 'darwin') return `darwin-${a}`;
+  if (p === 'win32') return `win32-${a}`;
+  throw new Error(`不支持的平台：${p} ${a}`);
+}
+
+async function fetchClaudeLatestVersion() {
+  const res = await httpRequest(`${CLAUDE_RELEASE_BASE}/latest`, {
+    timeout: 30000,
+    maxBytes: 4096,
+    headers: { Accept: 'text/plain', 'User-Agent': 'agents-cli/1.0' },
+  });
+  if (res.status !== 200) throw new Error(`官方版本接口返回 HTTP ${res.status}`);
+  const version = res.body.toString('utf8').trim();
+  if (!/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error(`官方版本号无效：${version.slice(0, 40)}`);
+  }
+  return version;
+}
+
+function downloadFile(urlString, dest, opts = {}) {
+  const timeout = opts.timeout ?? 10 * 60 * 1000;
+  const redirects = opts.redirects ?? 5;
+  const expectedSize = Number.isFinite(opts.expectedSize) ? opts.expectedSize : null;
+  const maxBytes = opts.maxBytes ?? (expectedSize ? expectedSize + 1024 * 1024 : 1024 * 1024 * 1024);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        fs.rmSync(dest, { force: true });
+      } catch {
+        /* ignore */
+      }
+      reject(err);
+    };
+    const start = (urlStr, redirectsLeft) => {
+      let url;
+      try {
+        url = new URL(urlStr);
+      } catch {
+        fail(new Error('无效的下载 URL'));
+        return;
+      }
+      const mod = url.protocol === 'https:' ? https : url.protocol === 'http:' ? http : null;
+      if (!mod) {
+        fail(new Error('不支持的下载协议'));
+        return;
+      }
+      const req = mod.request(
+        {
+          protocol: url.protocol,
+          hostname: url.hostname,
+          port: url.port || undefined,
+          path: url.pathname + url.search,
+          method: 'GET',
+          headers: { 'User-Agent': 'agents-cli/1.0', ...(opts.headers || {}) },
+          timeout,
+        },
+        (res) => {
+          const status = res.statusCode || 0;
+          if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && redirectsLeft > 0) {
+            res.resume();
+            start(new URL(res.headers.location, url).toString(), redirectsLeft - 1);
+            return;
+          }
+          if (status !== 200) {
+            res.resume();
+            fail(new Error(`下载失败：HTTP ${status}`));
+            return;
+          }
+          const hash = crypto.createHash('sha256');
+          let total = 0;
+          let aborted = false;
+          const out = fs.createWriteStream(dest, { mode: 0o755 });
+          res.on('data', (chunk) => {
+            hash.update(chunk);
+            total += chunk.length;
+            if (total > maxBytes) {
+              aborted = true;
+              req.destroy(new Error('下载内容过大'));
+              out.destroy();
+            }
+          });
+          res.on('error', (err) => {
+            if (!aborted) {
+              out.destroy();
+              fail(err);
+            }
+          });
+          out.on('error', (err) => fail(err));
+          res.pipe(out);
+          out.on('finish', () => {
+            if (aborted) return;
+            if (expectedSize !== null && total !== expectedSize) {
+              fail(new Error(`下载大小不匹配：期望 ${expectedSize}，实际 ${total}`));
+              return;
+            }
+            if (settled) return;
+            settled = true;
+            resolve({ size: total, sha256: hash.digest('hex') });
+          });
+        },
+      );
+      req.on('timeout', () => req.destroy(new Error('下载超时')));
+      req.on('error', (err) => {
+        if (!settled) fail(err);
+      });
+      req.end();
+    };
+    start(urlString, redirects);
+  });
+}
+
+function swapClaudeBinary(stagedBin, version) {
+  const versionsDir = claudeVersionsDir();
+  fs.mkdirSync(versionsDir, { recursive: true });
+  const target = path.join(versionsDir, version);
+  const entry = claudeVendorEntry();
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  let targetBackup = null;
+  let oldEntry = null;
+  try {
+    if (fs.existsSync(target)) {
+      targetBackup = path.join(backupsDir(), `claude-version-${version}-${Date.now()}`);
+      fs.mkdirSync(backupsDir(), { recursive: true, mode: 0o700 });
+      fs.renameSync(target, targetBackup);
+    }
+    fs.renameSync(stagedBin, target);
+    fs.chmodSync(target, 0o755);
+    const targetCheck = runVersionCheck(target, ['--version'], { timeout: 30000 });
+    if (!targetCheck.ok || (targetCheck.version && semverCompare(targetCheck.version, version) !== 0)) {
+      throw new Error(`官方二进制校验失败：${targetCheck.error || targetCheck.version || '未知错误'}`);
+    }
+    try {
+      const st = fs.lstatSync(entry);
+      if (st.isSymbolicLink()) {
+        oldEntry = { type: 'symlink', target: fs.readlinkSync(entry) };
+      } else {
+        fs.mkdirSync(backupsDir(), { recursive: true, mode: 0o700 });
+        oldEntry = { type: 'file', backup: path.join(backupsDir(), `claude-entry-${Date.now()}`) };
+        fs.renameSync(entry, oldEntry.backup);
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    const tmpLink = `${entry}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      fs.rmSync(tmpLink, { force: true });
+    } catch {
+      /* ignore */
+    }
+    fs.symlinkSync(target, tmpLink);
+    fs.renameSync(tmpLink, entry);
+    const entryCheck = runVersionCheck(entry, ['--version'], { timeout: 30000 });
+    if (!entryCheck.ok) throw new Error(`官方入口校验失败：${entryCheck.error || '未知错误'}`);
+    if (targetBackup && fs.existsSync(targetBackup)) {
+      try {
+        fs.rmSync(targetBackup, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    return { target, oldEntry };
+  } catch (err) {
+    try {
+      if (oldEntry) {
+        if (oldEntry.type === 'symlink') {
+          const tmp = `${entry}.rollback-${process.pid}-${Date.now()}`;
+          try {
+            fs.rmSync(tmp, { force: true });
+          } catch {
+            /* ignore */
+          }
+          fs.symlinkSync(oldEntry.target, tmp);
+          fs.renameSync(tmp, entry);
+        } else {
+          try {
+            fs.rmSync(entry, { force: true });
+          } catch {
+            /* ignore */
+          }
+          if (oldEntry.backup && fs.existsSync(oldEntry.backup)) fs.renameSync(oldEntry.backup, entry);
+        }
+      } else {
+        try {
+          const st = fs.lstatSync(entry);
+          if (st.isSymbolicLink()) fs.rmSync(entry, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    if (targetBackup && fs.existsSync(targetBackup)) {
+      try {
+        fs.renameSync(targetBackup, target);
+      } catch {
+        /* ignore */
+      }
+    }
+    throw err;
+  }
+}
+
+async function ensureClaude(state, opts = {}) {
+  const tool = toolByName('claude');
+  const legacyDir = appDir('claude');
+  const hadLegacyNpm = Boolean(legacyClaudeNpmBin()) || fs.existsSync(path.join(legacyDir, 'node_modules', '@anthropic-ai', 'claude-code'));
+  const current = getInstalledStatus(tool, {
+    fallbackVersion: state.tools && state.tools.claude && state.tools.claude.version,
+  });
+  const usingLegacyNpm = Boolean(current.legacyNpm) || Boolean(findVendorClaude() === null && hadLegacyNpm);
+  let currentHealthy = current.installed && current.healthy;
+  if (currentHealthy) {
+    const check = runVersionCheck(appBinPath(tool), tool.versionArgs, { timeout: 20000 });
+    currentHealthy = check.ok;
+    if (check.version) current.version = check.version;
+  }
+
+  let latest;
+  try {
+    latest = await fetchClaudeLatestVersion();
+  } catch (err) {
+    const detail = sanitizeDetail(err.message);
+    const action = current.installed && currentHealthy ? '失败（网络，保留原程序）' : '待处理（网络不可用）';
+    recordTool(state, 'claude', {
+      installed: current.installed,
+      version: current.version || null,
+      source: current.source,
+      lastResult: action,
+      lastError: detail,
+    });
+    appendLog(`claude ${action}：${detail}`);
+    return { tool: 'claude', ok: false, action, version: current.version || null, detail };
+  }
+
+  if (currentHealthy && !usingLegacyNpm && current.version && semverCompare(current.version, latest) === 0) {
+    let cleanedLegacy = false;
+    if (hadLegacyNpm && !isProcessUsingPath(legacyDir).length) {
+      try {
+        fs.rmSync(legacyDir, { recursive: true, force: true });
+        cleanedLegacy = true;
+      } catch {
+        /* ignore */
+      }
+    }
+    recordTool(state, 'claude', {
+      installed: true,
+      version: current.version,
+      source: '官方原生下载（downloads.claude.ai/claude-code-releases）',
+      pkg: null,
+      lastResult: '复用',
+      lastError: null,
+    });
+    if (!opts.scheduled) appendLog(`claude 复用：${current.version}${cleanedLegacy ? '（已清理旧 npm 安装）' : ''}`);
+    return { tool: 'claude', ok: true, action: '复用', version: current.version, detail: '已是最新官方版本' };
+  }
+
+  if (current.installed || hadLegacyNpm) {
+    const dirs = [];
+    if (current.installed && !usingLegacyNpm) dirs.push(claudeVersionsDir());
+    if (hadLegacyNpm) dirs.push(legacyDir);
+    for (const d of dirs) {
+      const inUse = isProcessUsingPath(d);
+      if (inUse.length) {
+        const detail = `进程 ${inUse.map((x) => x.pid).join(', ')} 正在使用`;
+        recordTool(state, 'claude', {
+          installed: current.installed || hadLegacyNpm,
+          version: current.version || null,
+          source: current.source,
+          lastResult: '延后（工具正在使用）',
+          lastError: detail,
+        });
+        appendLog(`claude 延后更新：${detail}`);
+        return { tool: 'claude', ok: true, action: '延后（工具正在使用）', version: current.version || null, detail };
+      }
+    }
+  }
+
+  const staging = path.join(stagingDir(), `claude-${latest}-${Date.now()}-${process.pid}`);
+  fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+  const stagedBin = path.join(staging, 'claude');
+  try {
+    const platformKey = claudePlatformKey();
+    const manifestRes = await httpRequest(`${CLAUDE_RELEASE_BASE}/${latest}/manifest.json`, {
+      timeout: 30000,
+      maxBytes: 2 * 1024 * 1024,
+      headers: { Accept: 'application/json', 'User-Agent': 'agents-cli/1.0' },
+    });
+    if (manifestRes.status !== 200) throw new Error(`官方清单返回 HTTP ${manifestRes.status}`);
+    let manifest;
+    try {
+      manifest = JSON.parse(manifestRes.body.toString('utf8'));
+    } catch {
+      throw new Error('官方清单格式无效');
+    }
+    const platformMeta = manifest.platforms && manifest.platforms[platformKey];
+    if (!platformMeta) throw new Error(`官方清单缺少平台 ${platformKey}`);
+    const binaryName = platformMeta.binary || (process.platform === 'win32' ? 'claude.exe' : 'claude');
+    const downloadUrl = `${CLAUDE_RELEASE_BASE}/${latest}/${platformKey}/${binaryName}`;
+    process.stderr.write(`下载 Claude Code ${latest}（${platformKey}）...\n`);
+    const dl = await downloadFile(downloadUrl, stagedBin, {
+      expectedSize: typeof platformMeta.size === 'number' ? platformMeta.size : null,
+      maxBytes: typeof platformMeta.size === 'number' ? platformMeta.size + 1024 * 1024 : undefined,
+      timeout: 10 * 60 * 1000,
+    });
+    if (platformMeta.checksum && dl.sha256.toLowerCase() !== String(platformMeta.checksum).toLowerCase()) {
+      throw new Error('官方二进制 SHA256 校验不匹配');
+    }
+    const stageCheck = runVersionCheck(stagedBin, tool.versionArgs, { timeout: 30000 });
+    if (!stageCheck.ok) throw new Error(`临时安装验证失败：${stageCheck.error || '未知错误'}`);
+    if (stageCheck.version && semverCompare(stageCheck.version, latest) !== 0) {
+      throw new Error(`临时安装版本不匹配：期望 ${latest}，实际 ${stageCheck.version}`);
+    }
+    const swap = swapClaudeBinary(stagedBin, latest);
+    // Clean up old official version file (single managed version) if it was the previous entry target.
+    if (swap.oldEntry && swap.oldEntry.type === 'symlink' && swap.oldEntry.target) {
+      const oldPath = path.resolve(path.dirname(claudeVendorEntry()), swap.oldEntry.target);
+      const versionsDir = path.resolve(claudeVersionsDir());
+      if (
+        oldPath !== path.resolve(swap.target) &&
+        (oldPath === versionsDir || oldPath.startsWith(versionsDir + path.sep)) &&
+        fs.existsSync(oldPath)
+      ) {
+        try {
+          fs.rmSync(oldPath, { force: true });
+          appendLog(`claude 已清理旧版本文件：${path.basename(oldPath)}`);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    let cleanedLegacy = false;
+    if (hadLegacyNpm) {
+      if (!isProcessUsingPath(legacyDir).length) {
+        try {
+          fs.rmSync(legacyDir, { recursive: true, force: true });
+          cleanedLegacy = true;
+          appendLog('claude 已清理旧 npm 受管安装（保留配置和数据）');
+        } catch (err) {
+          appendLog(`claude 旧 npm 安装清理失败：${sanitizeDetail(err.message)}`);
+        }
+      } else {
+        appendLog('claude 旧 npm 安装正在使用，暂未清理');
+      }
+    }
+    const action = usingLegacyNpm ? '重装' : !current.installed ? '新装' : current.version === latest ? '重装' : '升级';
+    const detailParts = [];
+    if (usingLegacyNpm) detailParts.push('从 npm 迁移为官方原生下载');
+    if (cleanedLegacy) detailParts.push('已清理旧 npm 安装');
+    const detail = detailParts.join('；') || `${current.version || '未安装'} → ${latest}`;
+    recordTool(state, 'claude', {
+      installed: true,
+      version: latest,
+      source: '官方原生下载（downloads.claude.ai/claude-code-releases）',
+      pkg: null,
+      lastResult: action,
+      lastError: null,
+      installedAt: current.installed ? state.tools.claude?.installedAt : nowIso(),
+    });
+    appendLog(`claude ${action}：${detail}`);
+    return { tool: 'claude', ok: true, action, version: latest, detail };
+  } catch (err) {
+    try {
+      if (fs.existsSync(staging)) fs.rmSync(staging, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    const detail = sanitizeDetail(err.message);
+    const action = current.installed || hadLegacyNpm ? '失败（保留原程序）' : '失败';
+    recordTool(state, 'claude', {
+      installed: current.installed || hadLegacyNpm,
+      version: current.version || null,
+      source: current.source,
+      lastResult: action,
+      lastError: detail,
+    });
+    appendLog(`claude ${action}：${detail}`);
+    return { tool: 'claude', ok: false, action, version: current.version || null, detail };
+  } finally {
+    try {
+      if (fs.existsSync(staging)) fs.rmSync(staging, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function recordTool(state, name, fields) {
   state.tools = state.tools || {};
   const prev = state.tools[name] || {};
@@ -514,6 +927,7 @@ export async function installOrUpdateTool(toolName, state, opts = {}) {
   const tool = toolByName(toolName);
   if (!tool) throw new Error(`未知工具：${toolName}`);
   if (tool.kind === 'native') return ensureAgy(state, opts);
+  if (tool.kind === 'official') return ensureClaude(state, opts);
 
   const current = getInstalledStatus(tool, {
     fallbackVersion: state.tools && state.tools[tool.name] && state.tools[tool.name].version,
@@ -1051,6 +1465,79 @@ export function removeTool(toolName) {
   const state = loadState();
   ensureRootDirs();
   const entry = managedBin(tool.name);
+  if (tool.kind === 'official') {
+    let removedWrapper = false;
+    try {
+      if (fs.existsSync(entry) && fs.readFileSync(entry, 'utf8').includes('managed by agents CLI')) {
+        fs.rmSync(entry, { force: true });
+        removedWrapper = true;
+      }
+    } catch {
+      /* ignore */
+    }
+    let removedVendorEntry = false;
+    let removedVersions = 0;
+    const vendorEntry = claudeVendorEntry();
+    const versionsDir = path.resolve(claudeVersionsDir());
+    try {
+      const st = fs.lstatSync(vendorEntry);
+      if (st.isSymbolicLink()) {
+        const target = path.resolve(path.dirname(vendorEntry), fs.readlinkSync(vendorEntry));
+        fs.rmSync(vendorEntry, { force: true });
+        removedVendorEntry = true;
+        if (target === versionsDir || target.startsWith(versionsDir + path.sep)) {
+          if (fs.existsSync(target)) {
+            fs.rmSync(target, { recursive: true, force: true });
+            removedVersions++;
+          }
+        }
+      }
+    } catch {
+      /* absent */
+    }
+    try {
+      if (fs.existsSync(versionsDir)) {
+        for (const name of fs.readdirSync(versionsDir)) {
+          const p = path.join(versionsDir, name);
+          fs.rmSync(p, { recursive: true, force: true });
+          removedVersions++;
+        }
+        try {
+          fs.rmdirSync(versionsDir);
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    let removedLegacyNpm = false;
+    const legacyDir = appDir('claude');
+    if (fs.existsSync(legacyDir)) {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+      removedLegacyNpm = true;
+    }
+    recordTool(state, 'claude', {
+      installed: false,
+      bound: false,
+      version: null,
+      pkg: null,
+      lastResult: '已移除（保留配置与数据）',
+      lastError: null,
+    });
+    saveState(state);
+    appendLog('claude 已移除受管入口与官方原生程序（保留配置与数据）');
+    const parts = [];
+    if (removedWrapper) parts.push('受管入口');
+    if (removedVendorEntry) parts.push('官方入口');
+    if (removedVersions) parts.push(`官方版本文件 ${removedVersions} 个`);
+    if (removedLegacyNpm) parts.push('旧 npm 程序');
+    return {
+      tool: 'claude',
+      action: '已移除',
+      detail: `${parts.length ? `删除${parts.join('、')}` : '原本未安装'}；配置与用户数据保持不变`,
+    };
+  }
   if (tool.kind === 'native') {
     let removed = false;
     try {

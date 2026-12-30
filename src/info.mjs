@@ -14,6 +14,10 @@ import {
   appDir,
   managedBin,
   vendorAgyCandidates,
+  claudeVendorEntry,
+  claudeVersionsDir,
+  claudeCacheDir,
+  claudeStateDir,
 } from './paths.mjs';
 import {
   TOOLS,
@@ -209,6 +213,10 @@ function claudePaths(cwd) {
   list.push(entry('用户配置', '本地配置', path.join(dir, 'settings.local.json'), { source: src }));
   list.push(entry('用户配置', '全局配置文件', path.join(home, '.claude.json'), { source: '默认位置', note: '包含全局状态与 MCP 配置' }));
   list.push(entry('用户配置', '配置目录', dir, { source: src }));
+  list.push(entry('程序与入口', '官方程序入口', claudeVendorEntry(), { source: '官方原生默认位置' }));
+  list.push(entry('程序与入口', '官方版本目录', claudeVersionsDir(), { source: '官方原生默认位置' }));
+  list.push(entry('日志与缓存', '官方缓存目录', claudeCacheDir(), { source: '官方原生默认位置' }));
+  list.push(entry('日志与缓存', '官方状态目录', claudeStateDir(), { source: '官方原生默认位置' }));
   list.push(entry('数据与会话', '项目会话目录', path.join(dir, 'projects'), { source: src }));
   list.push(entry('数据与会话', '会话目录', path.join(dir, 'sessions'), { source: src }));
   list.push(entry('数据与会话', '历史文件', path.join(dir, 'history.jsonl'), { source: src }));
@@ -301,7 +309,7 @@ export function buildInfo(toolName, opts = {}) {
       : null;
   const notes = [];
   if (toolName === 'claude') {
-    notes.push('厂商已将 npm 安装方式标记为弃用；当前官方 npm 渠道仍可用，由 agents 统一升级');
+    notes.push('已按官方渠道改用原生下载（downloads.claude.ai/claude-code-releases，SHA256 校验），不再通过 npm 安装/升级');
   }
   if (toolName === 'pi' && fs.existsSync(path.join(piAgentDir(), 'auth.json'))) {
     notes.push('Pi 的 auth.json 存储凭据优先于 DEEPSEEK_API_KEY；管理器未改动现有 auth.json');
@@ -322,7 +330,12 @@ export function buildInfo(toolName, opts = {}) {
         : '文件'
       : '未生成',
     program,
-    installDir: tool.kind === 'npm' ? appDir(tool.name) : null,
+    installDir:
+      tool.kind === 'npm'
+        ? appDir(tool.name)
+        : tool.name === 'claude'
+          ? claudeVersionsDir()
+          : null,
     configSummary: toolName === 'agy'
       ? `~/.gemini/antigravity-cli/settings.json`
       : null,

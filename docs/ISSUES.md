@@ -21,16 +21,21 @@
 - 旧 `~/.pi/agent/bin/pi` 未删除：当前会话占用、且卸载存在连带删除用户数据风险。`agents list` 已标记入口冲突。
 - 后续可在会话结束后确认仅清理旧程序文件（保留 `settings.json`、`auth.json`、`sessions/`、`models-store.json` 等）。
 
-## 4. Claude Code 安装渠道弃用
+## 4. Claude Code 安装渠道切换为官方原生下载
 
-- 厂商 README 已标注 `npm install -g @anthropic-ai/claude-code` 为弃用渠道，推荐原生安装器。
-- 当前 npm 官方包（2.1.358）仍可用并按任务要求走 npm 统一管理；若后续渠道不可用，需要适配官方原生安装器并单独管理更新。
+- 厂商 README 已标注 `npm install -g @anthropic-ai/claude-code` 为弃用渠道；管理器已不再通过 npm 安装/升级 Claude Code。
+- 官方发布接口：`https://downloads.claude.ai/claude-code-releases/latest` 返回最新版本（当前 `2.1.358`），`/<version>/manifest.json` 提供各平台二进制名称、大小和 SHA256；二进制地址为 `/<version>/<platform>/claude`（Linux x64 实测约 326MB）。
+- 管理器流程：获取 `latest` → 读取 manifest → 校验平台兼容性 → 下载到临时目录（流式 SHA256 校验 + 大小校验）→ 验证 `--version` → 原子安装到 `~/.local/share/claude/versions/<version>` 并更新 `~/.local/bin/claude` 符号链接 → 清理旧版本/旧 npm 受管安装。
+- 官方 `claude install` 默认使用 `latest`（实测 2.1.358）；`stable` 频道当前为 2.1.352，较旧；管理器采用 `latest` 频道以对应“最新稳定版”。
+- 当前 WSL 环境访问 `https://claude.ai/install.sh` 会出现 TLS 中断（unexpected eof），因此管理器直接使用同为官方的 `downloads.claude.ai` 发布源，不依赖 npm。
+- 受管入口仍为 `~/.agents/cli/bin/claude`（启动器注入 DeepSeek 环境/模型/强度）；`claude update`/`upgrade` 转交 `agents update claude`；启动器设置 `DISABLE_AUTOUPDATER=1` 避免双重更新方。
+- 配置与用户数据 `~/.claude/`、`~/.claude.json` 不随卸载/迁移删除。
 
 ## 5. Claude Code 行为细节
 
 - `--tools ""` 是可变参数选项，提示词必须放在 `--tools` 之前，否则提示词会被解析为工具列表值。
 - 无效 Key 时 Claude Code 会按退避策略重试最多 11 次（约数分钟），看起来像卡住；验证脚本已设置超时并依赖输出解析判定失败。
-- 请求中 `deepseek-flash[1m]` 别名在发往官方接口时规范化为 `deepseek-flash`，`output_config.effort` 为 `high`。
+- 请求中 `deepseek-flash[1m]` 别名在发往官方接口时规范化为 `deepseek-flash`，`output_config.effort` 为 `high`（已在 npm 版与原生版相同版本上验证；切换官方原生后需保持同样的环境变量注入）。
 
 ## 6. Codex 配置兼容性
 
@@ -59,6 +64,7 @@
 ## 10. 平台范围与测试
 
 - 本次只在 Ubuntu（WSL）上进行实际部署与测试；Windows/macOS 的凭据存储、定时任务、路径注入尚未实现完整后端。
+- Windows/macOS 的 Claude Code 官方下载平台映射已在代码中预留，但本次只实测 Linux x64。
 - Windows 侧仅将项目源码落地到桌面 `C:\Users\EDY\Desktop\agents-cli`，未改动 Windows 侧已安装的 CLI 和配置。
 - 自动化回归测试见 `tests/smoke.mjs`；交互式 Key 输入、系统凭据、定时器已额外手工验证。
 - 仍待用户完成的验收项：在 Ubuntu 终端运行 `agents init` 输入真实 DeepSeek Key，完成受管 Key 模型连通性验证；运行 `agy login`。

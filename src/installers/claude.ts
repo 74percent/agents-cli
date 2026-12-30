@@ -75,8 +75,11 @@ function swapClaudeBinary(layout: AppLayout, stagedBin: string, version: string)
       } else if (oldEntry?.type === 'file') {
         safeRm(entry);
         if (fs.existsSync(oldEntry.backup)) fs.renameSync(oldEntry.backup, entry);
-      } else if (placedEntry && fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        safeRm(entry);
+      } else if (placedEntry) {
+        const entrySt = fs.lstatSync(entry, { throwIfNoEntry: false });
+        if (entrySt?.isSymbolicLink() || (layout.platform === 'win32' && entrySt?.isFile())) {
+          safeRm(entry);
+        }
       }
     } catch { /* ignore */ }
     if (placedTarget) safeRm(target);

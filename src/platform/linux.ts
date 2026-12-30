@@ -68,7 +68,7 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         const file = layout.credentialFile(providerId);
         if (fs.existsSync(file)) {
           const bin = findExecutable('systemd-creds', layout.env.PATH, 'linux');
-          const r = bin ? runTool(bin, ['decrypt', '--user', `--name=agents-${providerId}`, file, '-']) : null;
+          const r = bin ? runTool(bin, ['decrypt', '--user', `--name=agx-${providerId}`, file, '-']) : null;
           if (r && !r.error && r.status === 0) {
             const v = (r.stdout || '').replace(/[\r\n]+$/, '');
             if (v) return { key: v, backend: 'systemd-creds' };
@@ -88,7 +88,7 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         if (systemdOk()) {
           fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
           try { fs.chmodSync(layout.credsDir, 0o700); } catch { /* ignore */ }
-          const enc = runTool(findExecutable('systemd-creds', layout.env.PATH, 'linux')!, ['encrypt', '--user', '--with-key=auto', `--name=agents-${providerId}`, '-', '-'], { input: key });
+          const enc = runTool(findExecutable('systemd-creds', layout.env.PATH, 'linux')!, ['encrypt', '--user', '--with-key=auto', `--name=agx-${providerId}`, '-', '-'], { input: key });
           if (enc.error || enc.status !== 0 || !enc.stdout) throw new Error('systemd-creds encryption failed');
           const target = layout.credentialFile(providerId);
           const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;

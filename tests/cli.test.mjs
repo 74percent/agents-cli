@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -9,6 +10,7 @@ import {
   checkPackageCompatibility, inspectManagedPrefix, parseVersion, satisfiesNodeRange, semverCompare,
 } from '../dist/core/system.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, createLayout } from '../dist/core/paths.js';
+import { httpRequest } from '../dist/core/http.js';
 import { LockBusyError, acquireLock } from '../dist/core/lock.js';
 import { MAX_LOG_BYTES, appendLog, loadState, migrateState, saveState } from '../dist/core/state.js';
 import { isOfficialDeepSeekUrl, deepseekProvider, noneProvider } from '../dist/providers.js';
@@ -475,6 +477,59 @@ test('darwin Keychain uses stdin interactive mode and never puts secrets in argv
   assert.equal(argvLine.includes('super-secret-value-xyz'), false);
   assert.match(argvLine, /-i/);
   assert.match(recorded, /add-generic-password/);
+  assert.throws(() => darwin.credentials.save('bad\nkey', 'deepseek'), /newline/);
+});
+
+test('darwin Keychain remove returns false when item is missing (exit 44)', { skip: !linux }, (t) => {
+  const { home, env, write } = fixture(t);
+  write(path.join(home, 'security'), '#!/bin/sh\nexit 44\n');
+  const layout = createLayout({ home, env: { ...env, PATH: home }, platform: 'darwin' });
+  assert.equal(createPlatform(layout).credentials.remove('deepseek'), false);
+});
+
+test('httpRequest strips Authorization header across cross-origin redirects', async () => {
+  let receivedAuth = 'UNSET';
+  const target = http.createServer((req, res) => {
+    receivedAuth = req.headers.authorization ?? null;
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('ok');
+  });
+  await new Promise((r) => target.listen(0, '127.0.0.1', r));
+  const targetPort = target.address().port;
+  const redirector = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/final` });
+    res.end();
+  });
+  await new Promise((r) => redirector.listen(0, '127.0.0.1', r));
+  const redirPort = redirector.address().port;
+  try {
+    const res = await httpRequest(`http://127.0.0.1:${redirPort}/start`, {
+      headers: { Authorization: 'Bearer sk-should-not-leak' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(receivedAuth, null);
+  } finally {
+    target.close();
+    redirector.close();
+  }
+});
+
+test('win32 findUsingPath does not false-match sibling prefix directories', { skip: process.platform !== 'win32' }, async (t) => {
+  const { home, env } = fixture(t);
+  const layout = createLayout({ home, env: { ...env, PATH: process.env.PATH }, platform: 'win32' });
+  const platform = createPlatform(layout);
+  const dirA = path.join(home, 'apps', 'pi');
+  const dirB = path.join(home, 'apps', 'pi-extra');
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', path.join(dirB, 'worker.js')], {
+    stdio: 'ignore',
+  });
+  t.after(() => { try { child.kill('SIGKILL'); } catch { /* already exited */ } });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(platform.processes.findUsingPath(dirA), []);
+  const hitsB = platform.processes.findUsingPath(dirB);
+  assert.ok(hitsB.some((h) => h.pid === child.pid), 'expected worker in dirB to be detected');
 });
 
 test('darwin launchd plist escapes XML and falls back safely when launchctl is missing', { skip: process.platform === 'win32' }, (t) => {

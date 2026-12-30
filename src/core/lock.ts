@@ -55,7 +55,12 @@ export async function acquireLock(
 
     try {
       fs.mkdirSync(lockEntry, { mode: 0o700 });
-      fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, nonce, startedAt: Date.now(), createdAt: nowIso() }), { mode: 0o600 });
+      try {
+        fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, nonce, startedAt: Date.now(), createdAt: nowIso() }), { mode: 0o600 });
+      } catch (writeErr) {
+        safeRm(lockEntry);
+        throw writeErr;
+      }
       return () => {
         if (readOwner(ownerFile)?.nonce === nonce) safeRm(lockEntry);
       };

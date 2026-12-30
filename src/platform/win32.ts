@@ -118,7 +118,10 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
       findUsingPath(dir) {
         const ps = findPs(layout.env.PATH);
         if (!ps) return [];
-        const r = runPs(ps, `$t=${psQ(path.resolve(dir).toLowerCase())}; Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne ${process.pid} -and (($_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith($t)) -or ($_.CommandLine -and $_.CommandLine.ToLower().Contains($t))) } | ForEach-Object { "$($_.ProcessId)|$($_.ExecutablePath)" }`, undefined, 10_000);
+        const target = path.resolve(dir).replace(/[\\/]+$/, '').toLowerCase();
+        const targetSep = target + path.sep;
+        const targetRegex = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:[\\\\/"\'\\s]|$)';
+        const r = runPs(ps, `$t=${psQ(target)}; $ts=${psQ(targetSep)}; $tr=${psQ(targetRegex)}; Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne ${process.pid} -and (($_.ExecutablePath -and ($_.ExecutablePath.ToLower() -eq $t -or $_.ExecutablePath.ToLower().StartsWith($ts))) -or ($_.CommandLine -and $_.CommandLine.ToLower() -match $tr)) } | ForEach-Object { "$($_.ProcessId)|$($_.ExecutablePath)" }`, undefined, 10_000);
         if (r.error || !r.stdout) return [];
         return r.stdout.split(/\r?\n/).flatMap((line) => {
           const i = line.indexOf('|');
@@ -131,7 +134,7 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
       writeCoreLaunchers() {
         ensureFileContent(path.join(layout.binDir, 'agx.cmd'), cmdShim(null), 0o644, { backupsDir: layout.backupsDir });
         ensureFileContent(path.join(layout.binDir, 'agx.ps1'), ps1Shim(null), 0o644, { backupsDir: layout.backupsDir });
-        ensureFileContent(path.join(layout.libDir, 'run-update.cmd'), `@ECHO off\nREM managed by agx\nSETLOCAL\nFOR %%I IN ("%~dp0..") DO SET "AGX_HOME=%%~fI"\nSET "PATH=${layout.binDir};%LOCALAPPDATA%\\pi-node\\current;%ProgramFiles%\\nodejs;%PATH%"\nnode "${path.join(layout.libDir, 'cli.js')}" update --scheduled\nEXIT /B %ERRORLEVEL%\n`, 0o644, { backupsDir: layout.backupsDir });
+        ensureFileContent(path.join(layout.libDir, 'run-update.cmd'), `@ECHO off\nREM managed by agx\nSETLOCAL\nFOR %%I IN ("%~dp0..") DO SET "AGX_HOME=%%~fI"\nSET "PATH=${layout.binDir};%LOCALAPPDATA%\\pi-node\\current;%ProgramFiles%\\nodejs;%PATH%"\nSET "AGX_NODE=node"\nwhere /Q node 2>NUL || (\n  IF EXIST "%LOCALAPPDATA%\\pi-node\\current\\node.exe" (SET "AGX_NODE=%LOCALAPPDATA%\\pi-node\\current\\node.exe") ^\n  ELSE IF EXIST "%ProgramFiles%\\nodejs\\node.exe" (SET "AGX_NODE=%ProgramFiles%\\nodejs\\node.exe") ^\n  ELSE (ECHO agx: Node.js ^>= 22.19.0 is required 1>&2 & EXIT /B 127)\n)\n"%AGX_NODE%" "${path.join(layout.libDir, 'cli.js')}" update --scheduled\nEXIT /B %ERRORLEVEL%\n`, 0o644, { backupsDir: layout.backupsDir });
       },
       writeToolLauncher(tool) {
         const c1 = ensureFileContent(path.join(layout.binDir, `${tool.name}.cmd`), cmdShim(tool.name), 0o644, { backupsDir: layout.backupsDir });

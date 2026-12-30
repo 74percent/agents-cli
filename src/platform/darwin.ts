@@ -35,6 +35,9 @@ export function createDarwinPlatform(layout: AppLayout): PlatformDriver {
         return v ? { key: v, backend: 'macos-keychain' } : null;
       },
       save(key, id = 'deepseek') {
+        if (/[\r\n]/.test(key) || /[\r\n]/.test(id)) {
+          throw new Error('Credential value must not contain newline characters');
+        }
         const bin = secBin();
         if (!bin) throw new NoSecureStoreError(this.status().detail);
         const r = sec(bin, ['-i'], `add-generic-password -U -s ${q(SERVICE)} -a ${q(`${id}-api-key`)} -l ${q(`agx ${id} API Key`)} -w ${q(key)}\n`);
@@ -43,7 +46,9 @@ export function createDarwinPlatform(layout: AppLayout): PlatformDriver {
       },
       remove(id = 'deepseek') {
         const bin = secBin();
-        return Boolean(bin && !sec(bin, ['delete-generic-password', '-s', SERVICE, '-a', `${id}-api-key`]).error);
+        if (!bin) return false;
+        const r = sec(bin, ['delete-generic-password', '-s', SERVICE, '-a', `${id}-api-key`]);
+        return !r.error && r.status === 0;
       },
     },
     processes: { findUsingPath: (dir) => findProcessesUsingPathLsof(dir, layout.env.PATH) },

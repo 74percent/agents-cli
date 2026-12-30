@@ -30,18 +30,31 @@ async function fetchFollowingRedirects(
   signal: AbortSignal,
 ): Promise<Response> {
   let url = assertHttpUrl(urlString);
+  let headers: Record<string, string> = { 'User-Agent': USER_AGENT, ...(opts.headers || {}) };
   let redirectsLeft = opts.redirects ?? 5;
   while (true) {
     const res = await fetch(url, {
       method: opts.method || 'GET',
-      headers: { 'User-Agent': USER_AGENT, ...(opts.headers || {}) },
+      headers,
       body: opts.body,
       redirect: 'manual',
       signal,
     });
     const location = res.headers.get('location');
     if (REDIRECT_CODES.has(res.status) && location && redirectsLeft > 0) {
-      url = assertHttpUrl(new URL(location, url).toString());
+      const nextUrl = assertHttpUrl(new URL(location, url).toString());
+      if (url.protocol === 'https:' && nextUrl.protocol === 'http:') {
+        await res.body?.cancel().catch(() => {});
+        throw new Error('Refusing insecure redirect from HTTPS to HTTP');
+      }
+      if (nextUrl.origin !== url.origin) {
+        const sanitized: Record<string, string> = {};
+        for (const [k, v] of Object.entries(headers)) {
+          if (k.toLowerCase() !== 'authorization') sanitized[k] = v;
+        }
+        headers = sanitized;
+      }
+      url = nextUrl;
       redirectsLeft--;
       await res.body?.cancel().catch(() => {});
       continue;

@@ -1077,18 +1077,25 @@ function shellLauncherTemplate(toolName) {
 self=$0
 case "$self" in */*) ;; *) self=$(command -v -- "$self" 2>/dev/null) || exit 127 ;; esac
 dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+is_node_ge_26() {
+  _v=$("$1" -v 2>/dev/null) || return 1
+  _v=\${_v#v}
+  _major=\${_v%%.*}
+  case "$_major" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_major" -ge 26 ]
+}
 NODE=$(command -v node 2>/dev/null)
-if [ -n "$NODE" ]; then
-  case "$("$NODE" -v 2>/dev/null)" in v26.*) ;; *) NODE="" ;; esac
+if [ -n "$NODE" ] && ! is_node_ge_26 "$NODE"; then
+  NODE=""
 fi
 if [ -z "$NODE" ]; then
-  for c in "$HOME/.local/share/pi-node/current/bin/node" "$HOME"/.nvm/versions/node/v26*/bin/node /usr/local/bin/node /usr/bin/node; do
+  for c in "$HOME/.local/share/pi-node/current/bin/node" "$HOME"/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node; do
     [ -x "$c" ] || continue
-    case "$("$c" -v 2>/dev/null)" in v26.*) NODE="$c"; break ;; esac
+    if is_node_ge_26 "$c"; then NODE="$c"; break; fi
   done
 fi
 if [ -z "$NODE" ]; then
-  echo "agents: Node.js 26 is required" >&2
+  echo "agents: Node.js >= 26 is required" >&2
   exit 127
 fi
 exec "$NODE" ${target}
@@ -1142,14 +1149,21 @@ export function ensureLaunchers() {
 # managed by agents CLI
 PATH="$HOME/.agents/cli/bin:$HOME/.local/share/pi-node/current/bin:/usr/local/bin:/usr/bin:/bin"
 export PATH
+is_node_ge_26() {
+  _v=$("$1" -v 2>/dev/null) || return 1
+  _v=\${_v#v}
+  _major=\${_v%%.*}
+  case "$_major" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_major" -ge 26 ]
+}
 NODE=$(command -v node 2>/dev/null)
-if [ -n "$NODE" ]; then
-  case "$("$NODE" -v 2>/dev/null)" in v26.*) ;; *) NODE="" ;; esac
+if [ -n "$NODE" ] && ! is_node_ge_26 "$NODE"; then
+  NODE=""
 fi
 if [ -z "$NODE" ]; then
-  for c in "$HOME/.local/share/pi-node/current/bin/node" "$HOME"/.nvm/versions/node/v26*/bin/node /usr/local/bin/node /usr/bin/node; do
+  for c in "$HOME/.local/share/pi-node/current/bin/node" "$HOME"/.nvm/versions/node/*/bin/node /usr/local/bin/node /usr/bin/node; do
     [ -x "$c" ] || continue
-    case "$("$c" -v 2>/dev/null)" in v26.*) NODE="$c"; break ;; esac
+    if is_node_ge_26 "$c"; then NODE="$c"; break; fi
   done
 fi
 if [ -z "$NODE" ]; then

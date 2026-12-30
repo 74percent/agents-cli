@@ -2,10 +2,10 @@
 
 ## 1. Node 运行时版本
 
-- 初始 Ubuntu 环境为 Node `v24.24.0`（nvm 默认 24、`~/.local/share/pi-node/current` 也指向 24）。
-- 已安装并固定为 26 大版本最新版：`v26.15.1`（npm 随 Node 为 `11.21.3`）。
+- 运行时约束为 Node `>= 26`（不固定具体小版本）；初始 Ubuntu 环境为 Node `v24.24.0`（nvm 默认 24、`~/.local/share/pi-node/current` 也指向 24），不满足要求。
+- 已安装并设为默认：`v26.15.1`（npm 随 Node 为 `11.21.3`）。
 - 已更新：nvm 默认别名、`~/.profile` 中 Node PATH、`~/.local/share/pi-node/current` 软链接。
-- 受管启动器现在要求 Node 26.x，并在失败时回退到 user 目录中的 Node 26。
+- 受管启动器与部署脚本检查 Node 主版本 `>= 26`，不限定 26.x 特定版本；`package.json` 的 `engines.node` 为 `>=26`。
 
 ## 2. Pi 凭据优先级冲突
 

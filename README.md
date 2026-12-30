@@ -8,7 +8,7 @@
 - 管理命令：`~/.agents/cli/bin/agents`
 - 受管 CLI：Pi、OpenCode、Codex、Claude Code、agy
 - 安装渠道：Pi / OpenCode / Codex 使用官方 npm 包；Claude Code 使用官方原生下载（厂商已弃用 npm 渠道）；agy 使用官方原生安装
-- 运行时：Node.js `v26.15.1`（26 大版本最新版）+ 随 Node 的 npm `11.21.3`
+- 运行时：要求 Node.js `>= 26`（当前环境 `v26.15.1`，npm 随 Node 为 `11.21.3`）
 - 已验证平台：Ubuntu（WSL，Linux）
 - Windows / macOS 平台后端（凭据存储、定时任务）暂未启用/未测试；本项目先以源码项目形式保留在桌面，后续在此扩展
 
@@ -16,7 +16,7 @@
 
 ```text
 agents-cli/
-├── package.json            # Node 26.15.1 运行时约束与测试/部署脚本
+├── package.json            # Node >= 26 运行时约束与测试/部署脚本
 ├── src/
 │   ├── cli.mjs             # agents 命令入口
 │   ├── manager.mjs         # 安装/更新/卸载、系统凭据、定时任务、验收
@@ -84,8 +84,8 @@ agents remove <工具名>     # 移除受管程序/绑定，保留配置和数�
 ## 开发与部署
 
 ```bash
-# 要求 Node 26.15.1（npm 随 Node）
-node -v            # v26.15.1
+# 要求 Node >= 26（npm 随 Node）
+node -v            # 当前环境 v26.15.1
 npm -v             # 11.21.3
 
 # 运行回归测试（使用临时 HOME，不触碰真实配置）

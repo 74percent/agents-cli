@@ -1,0 +1,20 @@
+{
+  "model": "deepseek/deepseek-flash",
+  "agents": {
+    "build": {
+      "model": "deepseek/deepseek-flash#high"
+    }
+  },
+  "providers": {
+    "deepseek": {
+      "models": {
+        "deepseek-flash": {
+          "settings": {
+            "reasoningEffort": "high"
+          }
+        }
+      }
+    }
+  },
+  "update": "disable"
+}

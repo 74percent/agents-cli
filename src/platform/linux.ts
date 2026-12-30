@@ -68,13 +68,42 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         const file = layout.credentialFile(providerId);
         if (fs.existsSync(file)) {
           const bin = findExecutable('systemd-creds', layout.env.PATH, 'linux');
-          const r = bin ? runTool(bin, ['decrypt', '--user', `--name=agx-${providerId}`, file, '-']) : null;
-          if (r && !r.error && r.status === 0) {
-            const v = (r.stdout || '').replace(/[\r\n]+$/, '');
-            if (v) return { key: v, backend: 'systemd-creds' };
-          } else {
-            lastError = `Unable to decrypt the stored ${providerId} key`;
+          if (bin) {
+            const tryDecrypt = (name: string) => runTool(bin, ['decrypt', '--user', `--name=${name}`, file, '-']);
+            let r = tryDecrypt(`agx-${providerId}`);
+            let fromLegacy = false;
+            if (r.error || r.status !== 0) {
+              const legacy = tryDecrypt(`agents-${providerId}`);
+              if (!legacy.error && legacy.status === 0) {
+                r = legacy;
+                fromLegacy = true;
+              }
+            }
+            if (!r.error && r.status === 0) {
+              const v = (r.stdout || '').replace(/[\r\n]+$/, '');
+              if (v) {
+                if (fromLegacy) {
+                  // Best-effort migration to the new credential name; keep original on failure.
+                  try {
+                    const enc = runTool(bin, ['encrypt', '--user', '--with-key=auto', `--name=agx-${providerId}`, '-', '-'], { input: v });
+                    if (!enc.error && enc.status === 0 && enc.stdout) {
+                      const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+                      try {
+                        fs.writeFileSync(tmp, enc.stdout, { mode: 0o600 });
+                        fs.chmodSync(tmp, 0o600);
+                        fs.renameSync(tmp, file);
+                        fs.chmodSync(file, 0o600);
+                      } catch {
+                        safeRm(tmp);
+                      }
+                    }
+                  } catch { /* keep original file intact */ }
+                }
+                return { key: v, backend: 'systemd-creds' };
+              }
+            }
           }
+          lastError = `Unable to decrypt the stored ${providerId} key`;
         }
         if (lastError) throw Object.assign(new Error(lastError), { code: 'CRED_READ_FAILED' });
         return null;

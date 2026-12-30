@@ -29,12 +29,27 @@ function readOwner(file: string): { pid: number; nonce?: string } | null {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
+function tryAcquireReclaimMutex(reclaimDir: string, staleMs: number): (() => void) | null {
+  const st = fs.lstatSync(reclaimDir, { throwIfNoEntry: false });
+  if (st && Date.now() - st.mtimeMs > staleMs) {
+    safeRm(reclaimDir);
+  }
+  try {
+    fs.mkdirSync(reclaimDir, { mode: 0o700 });
+    return () => safeRm(reclaimDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') return null;
+    throw err;
+  }
+}
+
 export async function acquireLock(
   layout: AppLayout,
   { waitMs = 30_000, staleMs = DEFAULT_STALE_MS } = {},
 ): Promise<() => void> {
   ensureRootDirs(layout);
   const lockEntry = path.join(layout.lockDir, 'update.lock.d');
+  const reclaimEntry = path.join(layout.lockDir, 'update.reclaim.d');
   const ownerFile = path.join(lockEntry, 'owner.json');
   const legacyFile = path.join(layout.lockDir, 'update.lock');
   const nonce = crypto.randomBytes(16).toString('hex');
@@ -47,10 +62,26 @@ export async function acquireLock(
       const dead = legacyOwner ? !pidAlive(legacyOwner.pid) : Date.now() - legacySt.mtimeMs > staleMs;
       if (!dead) {
         if (Date.now() - start >= waitMs) throw new LockBusyError();
-        await sleep(250);
+        await sleep(50);
         continue;
       }
-      safeRm(legacyFile);
+      const releaseReclaim = tryAcquireReclaimMutex(reclaimEntry, staleMs);
+      if (releaseReclaim) {
+        try {
+          const curSt = fs.lstatSync(legacyFile, { throwIfNoEntry: false });
+          if (curSt) {
+            const curOwner = readOwner(legacyFile);
+            const stillDead = curOwner ? !pidAlive(curOwner.pid) : Date.now() - curSt.mtimeMs > staleMs;
+            if (stillDead) safeRm(legacyFile);
+          }
+        } finally {
+          releaseReclaim();
+        }
+      } else {
+        if (Date.now() - start >= waitMs) throw new LockBusyError();
+        await sleep(25);
+        continue;
+      }
     }
 
     try {
@@ -66,19 +97,34 @@ export async function acquireLock(
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
-      const st = fs.lstatSync(lockEntry, { throwIfNoEntry: false });
-      const owner = readOwner(ownerFile);
-      const stale = owner ? !pidAlive(owner.pid) : Boolean(st && Date.now() - st.mtimeMs > staleMs);
-      if (stale) {
-        const tombstone = `${lockEntry}.stale-${process.pid}-${Date.now()}-${nonce.slice(0, 6)}`;
+      // Serialize stale-lock inspection and eviction so two reclaimers can never
+      // rename away a freshly acquired lock from a third contender.
+      const releaseReclaim = tryAcquireReclaimMutex(reclaimEntry, staleMs);
+      if (releaseReclaim) {
+        let reclaimed = false;
         try {
-          fs.renameSync(lockEntry, tombstone);
-          safeRm(tombstone);
-        } catch { /* another contender handled it */ }
-        continue;
+          const st = fs.lstatSync(lockEntry, { throwIfNoEntry: false });
+          if (!st) {
+            reclaimed = true;
+          } else {
+            const owner = readOwner(ownerFile);
+            const stale = owner ? !pidAlive(owner.pid) : Date.now() - st.mtimeMs > staleMs;
+            if (stale) {
+              const tombstone = `${lockEntry}.stale-${process.pid}-${Date.now()}-${nonce.slice(0, 6)}`;
+              try {
+                fs.renameSync(lockEntry, tombstone);
+                safeRm(tombstone);
+                reclaimed = true;
+              } catch { /* vanished */ }
+            }
+          }
+        } finally {
+          releaseReclaim();
+        }
+        if (reclaimed) continue;
       }
       if (Date.now() - start >= waitMs) throw new LockBusyError();
-      await sleep(250);
+      await sleep(50);
     }
   }
 }

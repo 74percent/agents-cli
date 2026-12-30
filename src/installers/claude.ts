@@ -126,7 +126,10 @@ export async function installOrUpdateOfficialClaude(adapter: ToolAdapter, ctx: A
   if (opts.dryRun) {
     return { tool: 'claude', ok: true, action: current.installed ? 'Would update' : 'Would install', version: latest, detail: usingLegacy ? `Migrate npm → native ${latest}` : `${current.version || 'not installed'} → ${latest}` };
   }
-  const checkDirs = [...(current.installed && !usingLegacy ? [layout.claudeVersionsDir()] : []), ...(hadLegacy ? [legacyDir] : [])];
+  const checkDirs = [
+    ...(current.installed && !usingLegacy ? [layout.claudeVersionsDir(), layout.claudeVendorEntry()] : []),
+    ...(hadLegacy ? [legacyDir] : []),
+  ];
   if (checkDirs.length) {
     const deferred = checkInUseDeferred(layout, platform, state, 'claude', checkDirs, current, current.installed || hadLegacy);
     if (deferred) return deferred;
@@ -147,9 +150,16 @@ export async function installOrUpdateOfficialClaude(adapter: ToolAdapter, ctx: A
     const sc = runVersionCheck(stagedBin, adapter.versionArgs, { timeout: 30_000 });
     if (!sc.ok || !sc.version || semverCompare(sc.version, latest) !== 0) throw new Error(`Staging check failed: ${sc.error || sc.version}`);
     const swap = swapClaudeBinary(layout, stagedBin, latest);
-    if (swap.oldEntry?.type === 'symlink' && state.tools?.claude?.managedVersion === current.version && isValidVersion(current.version)) {
-      const oldPath = path.resolve(path.dirname(layout.claudeVendorEntry()), swap.oldEntry.target);
-      if (oldPath !== path.resolve(swap.target) && oldPath === path.join(path.resolve(layout.claudeVersionsDir()), current.version)) safeRm(oldPath);
+    const prevManaged = state.tools?.claude?.managedVersion;
+    if (prevManaged && isValidVersion(prevManaged) && prevManaged !== latest) {
+      const oldManagedPath = path.join(path.resolve(layout.claudeVersionsDir()), prevManaged);
+      const symlinkMatches = swap.oldEntry?.type === 'symlink'
+        ? path.resolve(path.dirname(layout.claudeVendorEntry()), swap.oldEntry.target) === oldManagedPath
+        : false;
+      const canRemoveOld = (layout.platform === 'win32' || symlinkMatches || prevManaged === current.version) &&
+        oldManagedPath !== path.resolve(swap.target) &&
+        Boolean(fs.lstatSync(oldManagedPath, { throwIfNoEntry: false })?.isFile());
+      if (canRemoveOld) safeRm(oldManagedPath);
     }
     let cleaned = false;
     if (hadLegacy && !platform.processes.findUsingPath(legacyDir).length) {

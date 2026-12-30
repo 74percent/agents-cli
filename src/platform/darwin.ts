@@ -46,9 +46,13 @@ export function createDarwinPlatform(layout: AppLayout): PlatformDriver {
       },
       remove(id = 'deepseek') {
         const bin = secBin();
-        if (!bin) return false;
+        if (!bin) throw new Error('macOS Keychain (/usr/bin/security) is unavailable');
         const r = sec(bin, ['delete-generic-password', '-s', SERVICE, '-a', `${id}-api-key`]);
-        return !r.error && r.status === 0;
+        if (r.status === 44) return false;
+        if (r.error || r.status !== 0) {
+          throw new Error(shortOutput(r.stderr) || `macOS Keychain delete failed (exit ${r.status ?? r.signal})`);
+        }
+        return true;
       },
     },
     processes: { findUsingPath: (dir) => findProcessesUsingPathLsof(dir, layout.env.PATH) },

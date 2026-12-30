@@ -16,6 +16,7 @@ import { MAX_LOG_BYTES, appendLog, loadState, migrateState, saveState } from '..
 import { isOfficialDeepSeekUrl, deepseekProvider, noneProvider } from '../dist/providers.js';
 import { ADAPTERS, adapterByName, anyConfigArg } from '../dist/adapters/index.js';
 import { createPlatform } from '../dist/platform/index.js';
+import { matchesWindowsProcessPath } from '../dist/platform/win32.js';
 import { cleanupStaging, createContext, deployAll, ensureUpdateTask, modelStatusForTool, removeTool } from '../dist/services.js';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -480,11 +481,94 @@ test('darwin Keychain uses stdin interactive mode and never puts secrets in argv
   assert.throws(() => darwin.credentials.save('bad\nkey', 'deepseek'), /newline/);
 });
 
-test('darwin Keychain remove returns false when item is missing (exit 44)', { skip: !linux }, (t) => {
+test('darwin Keychain remove returns false when item is missing (exit 44) and throws on real errors', { skip: !linux }, (t) => {
   const { home, env, write } = fixture(t);
   write(path.join(home, 'security'), '#!/bin/sh\nexit 44\n');
   const layout = createLayout({ home, env: { ...env, PATH: home }, platform: 'darwin' });
   assert.equal(createPlatform(layout).credentials.remove('deepseek'), false);
+  write(path.join(home, 'security'), '#!/bin/sh\necho "permission denied" >&2\nexit 36\n');
+  assert.throws(() => createPlatform(layout).credentials.remove('deepseek'), /permission denied/);
+});
+
+test('linux systemd-creds reads legacy agents- name and migrates to agx- name', { skip: !linux }, (t) => {
+  const { home, env, write } = fixture(t);
+  const logFile = path.join(home, 'creds.log');
+  const fakeCreds = `#!/bin/sh
+echo "$@" >> "${logFile}"
+case "$1" in
+  encrypt)
+    name=""
+    for a in "$@"; do case "$a" in --name=*) name="\${a#--name=}";; esac; done
+    data=$(cat)
+    printf "ENC:%s:%s" "$name" "$data"
+    ;;
+  decrypt)
+    name=""
+    for a in "$@"; do case "$a" in --name=*) name="\${a#--name=}";; esac; done
+    raw=$(cat "$4" 2>/dev/null || cat)
+    prefix="ENC:$name:"
+    case "$raw" in
+      "$prefix"*) printf "%s" "\${raw#$prefix}" ;;
+      *) exit 1 ;;
+    esac
+    ;;
+esac
+`;
+  write(path.join(home, 'systemd-creds'), fakeCreds);
+  const layout = createLayout({ home, env: { ...env, PATH: home }, platform: 'linux' });
+  fs.mkdirSync(layout.credsDir, { recursive: true });
+  fs.writeFileSync(layout.credentialFile('deepseek'), 'ENC:agents-deepseek:sk-legacy-12345');
+  const res = createPlatform(layout).credentials.read('deepseek');
+  assert.deepEqual(res, { key: 'sk-legacy-12345', backend: 'systemd-creds' });
+  assert.equal(fs.readFileSync(layout.credentialFile('deepseek'), 'utf8'), 'ENC:agx-deepseek:sk-legacy-12345');
+});
+
+test('matchesWindowsProcessPath handles spaces, slashes, siblings, and exact files', () => {
+  const piDir = 'C:\\Users\\edy\\.agx\\apps\\pi';
+  assert.equal(matchesWindowsProcessPath({ commandLine: 'node.exe "C:\\Users\\edy\\.agx\\apps\\pi\\worker.js"' }, piDir), true);
+  assert.equal(matchesWindowsProcessPath({ commandLine: 'node.exe "C:\\Users\\edy\\.agx\\apps\\pi-extra\\worker.js"' }, piDir), false);
+  assert.equal(matchesWindowsProcessPath({ commandLine: 'node.exe "C:\\Users\\edy\\.agx\\apps\\pi copy\\worker.js"' }, piDir), false);
+  assert.equal(matchesWindowsProcessPath({ commandLine: 'node.exe C:/Users/edy/.agx/apps/pi/worker.js' }, piDir), true);
+  assert.equal(matchesWindowsProcessPath({ commandLine: 'node.exe --script="C:\\Users\\edy\\.agx\\apps\\pi\\worker.js"' }, piDir), true);
+  assert.equal(matchesWindowsProcessPath({ commandLine: 'node.exe --script="C:\\Users\\edy\\.agx\\apps\\pi copy\\worker.js"' }, piDir), false);
+  assert.equal(matchesWindowsProcessPath({ exe: 'C:\\Users\\edy\\.local\\bin\\claude.exe' }, 'C:\\Users\\edy\\.local\\bin\\claude.exe'), true);
+});
+
+test('acquireLock serializes multi-process stale-lock reclamation with zero overlap', async (t) => {
+  const { home, env } = fixture(t);
+  const layout = createLayout({ home, env });
+  const lockEntry = path.join(layout.lockDir, 'update.lock.d');
+  fs.mkdirSync(lockEntry, { recursive: true });
+  fs.writeFileSync(path.join(lockEntry, 'owner.json'), JSON.stringify({ pid: 999999, nonce: 'dead' }));
+  const eventsFile = path.join(home, 'events.jsonl');
+  const lockUrl = new URL('../dist/core/lock.js', import.meta.url).href;
+  const pathsUrl = new URL('../dist/core/paths.js', import.meta.url).href;
+  const workerCode = `
+    import fs from 'node:fs';
+    import { acquireLock } from ${JSON.stringify(lockUrl)};
+    import { createLayout } from ${JSON.stringify(pathsUrl)};
+    const layout = createLayout({ home: ${JSON.stringify(home)}, env: ${JSON.stringify(env)} });
+    const release = await acquireLock(layout, { waitMs: 10000 });
+    fs.appendFileSync(${JSON.stringify(eventsFile)}, JSON.stringify({ pid: process.pid, ev: 'enter' }) + '\\n');
+    await new Promise((r) => setTimeout(r, 80));
+    fs.appendFileSync(${JSON.stringify(eventsFile)}, JSON.stringify({ pid: process.pid, ev: 'exit' }) + '\\n');
+    release();
+  `;
+  const workers = Array.from({ length: 4 }, () => new Promise((resolve, reject) => {
+    const p = spawn(process.execPath, ['--input-type=module', '-e', workerCode], { stdio: 'inherit' });
+    p.on('error', reject);
+    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`worker exited ${code}`))));
+  }));
+  await Promise.all(workers);
+  const events = fs.readFileSync(eventsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(events.length, 8);
+  let active = 0;
+  let maxActive = 0;
+  for (const e of events) {
+    active += e.ev === 'enter' ? 1 : -1;
+    maxActive = Math.max(maxActive, active);
+  }
+  assert.equal(maxActive, 1, `expected mutual exclusion, saw ${maxActive} concurrent holders`);
 });
 
 test('httpRequest strips Authorization header across cross-origin redirects', async () => {

@@ -57,6 +57,45 @@ try {
 exit $statusCode
 `;
 
+const normalizeWinPath = (p: string): string =>
+  p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+
+const stripOuterQuotes = (v: string): string =>
+  (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))))
+    ? v.slice(1, -1)
+    : v;
+
+function splitWinArgs(commandLine: string): string[] {
+  const args: string[] = [];
+  const re = /(?:[^\s"']|"(?:\\"|[^"])*"|'[^']*')+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(commandLine)) !== null) {
+    args.push(m[0]);
+  }
+  return args;
+}
+
+export function matchesWindowsProcessPath(
+  proc: { exe?: string | null; commandLine?: string | null },
+  targetDir: string,
+): boolean {
+  const target = normalizeWinPath(path.win32.resolve(targetDir));
+  const targetSep = target + '\\';
+  const inside = (candidate: string) => {
+    const n = normalizeWinPath(stripOuterQuotes(candidate).replace(/\\"/g, '"'));
+    return n === target || n.startsWith(targetSep);
+  };
+  if (proc.exe && inside(proc.exe)) return true;
+  if (proc.commandLine) {
+    for (const arg of splitWinArgs(proc.commandLine)) {
+      if (inside(arg)) return true;
+      const eq = arg.indexOf('=');
+      if (eq > 0 && inside(arg.slice(eq + 1))) return true;
+    }
+  }
+  return false;
+}
+
 export function createWin32Platform(layout: AppLayout): PlatformDriver {
   let cachedDpapi: boolean | undefined;
   const dpapiOk = (): boolean => {
@@ -118,15 +157,19 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
       findUsingPath(dir) {
         const ps = findPs(layout.env.PATH);
         if (!ps) return [];
-        const target = path.resolve(dir).replace(/[\\/]+$/, '').toLowerCase();
-        const targetSep = target + path.sep;
-        const targetRegex = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:[\\\\/"\'\\s]|$)';
-        const r = runPs(ps, `$t=${psQ(target)}; $ts=${psQ(targetSep)}; $tr=${psQ(targetRegex)}; Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne ${process.pid} -and (($_.ExecutablePath -and ($_.ExecutablePath.ToLower() -eq $t -or $_.ExecutablePath.ToLower().StartsWith($ts))) -or ($_.CommandLine -and $_.CommandLine.ToLower() -match $tr)) } | ForEach-Object { "$($_.ProcessId)|$($_.ExecutablePath)" }`, undefined, 10_000);
-        if (r.error || !r.stdout) return [];
-        return r.stdout.split(/\r?\n/).flatMap((line) => {
-          const i = line.indexOf('|');
-          const pid = i > 0 ? Number(line.slice(0, i).trim()) : 0;
-          return Number.isInteger(pid) && pid > 0 ? [{ pid, exe: line.slice(i + 1).trim() || 'unknown' }] : [];
+        const r = runPs(ps, `Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne ${process.pid} } | ForEach-Object { [PSCustomObject]@{ pid = $_.ProcessId; exe = $_.ExecutablePath; commandLine = $_.CommandLine } } | ConvertTo-Json -Compress`, undefined, 15_000);
+        if (r.error || !r.stdout?.trim()) return [];
+        let parsed: Array<{ pid?: number; exe?: string | null; commandLine?: string | null }>;
+        try {
+          const raw = JSON.parse(r.stdout.trim()) as unknown;
+          parsed = Array.isArray(raw) ? raw : [raw as { pid?: number; exe?: string | null; commandLine?: string | null }];
+        } catch {
+          return [];
+        }
+        return parsed.flatMap((proc) => {
+          const pid = Number(proc.pid);
+          if (!Number.isInteger(pid) || pid <= 0) return [];
+          return matchesWindowsProcessPath(proc, dir) ? [{ pid, exe: proc.exe || 'unknown' }] : [];
         });
       },
     },

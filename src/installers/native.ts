@@ -1,0 +1,55 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import type { AppContext, AppState, InstallOptions, ToolActionResult, ToolAdapter } from '../core/contracts.js';
+import { httpRequest } from '../core/http.js';
+import { appendLog, recordToolState } from '../core/state.js';
+import { buildInstallEnv, findExecutable, safeRm, sanitizeDetail, shortOutput } from '../core/system.js';
+
+export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppContext & { state: AppState }, opts: InstallOptions = {}): Promise<ToolActionResult> {
+  const { layout, platform, state } = ctx;
+  const isWin = layout.platform === 'win32';
+  const url = isWin ? adapter.installerUrlWin32 : adapter.installerUrl;
+  const installed = adapter.inspect(layout, { inspectOnly: Boolean(opts.dryRun), fallbackVersion: state.tools?.[adapter.name]?.version });
+  if (installed.installed && !installed.healthy) return { tool: adapter.name, ok: false, action: 'Failed', detail: 'Existing vendor entry failed its version check.' };
+  if (installed.installed) {
+    recordToolState(state, adapter.name, { installed: true, version: installed.version || null, source: installed.source, lastResult: 'Vendor managed (detected)' });
+    if (!opts.dryRun && !opts.scheduled) appendLog(layout, `${adapter.name} reused, vendor managed: ${installed.version || 'unknown'}`);
+    return { tool: adapter.name, ok: true, action: 'Reused', version: installed.version || null, detail: 'Native installation, vendor updates' };
+  }
+  if (opts.dryRun) return { tool: adapter.name, ok: true, action: 'Would install', version: null, detail: `Run vendor installer (${url})` };
+  if (!url || !['linux', 'darwin', 'win32'].includes(layout.platform)) {
+    return { tool: adapter.name, ok: false, action: 'Unsupported', version: null, detail: `Vendor installer automation is not supported on ${layout.platform}` };
+  }
+  const staging = path.join(layout.stagingDir, `${adapter.name}-install-${Date.now()}`);
+  fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+  try {
+    const response = opts.scriptPath
+      ? { status: 200, body: fs.readFileSync(opts.scriptPath) }
+      : await httpRequest(url, { maxBytes: 2 * 1024 * 1024 });
+    if (response.status !== 200) throw new Error(`Vendor installer returned HTTP ${response.status}`);
+    const { body } = response;
+    if (!body.length) throw new Error('Vendor installer was empty');
+    platform.profile.backupShellProfiles();
+    const script = path.join(staging, isWin ? 'install.ps1' : 'install.sh');
+    fs.writeFileSync(script, body, { mode: isWin ? 0o644 : 0o700 });
+    const cmd = isWin ? (findExecutable('powershell.exe', layout.env.PATH, 'win32') || findExecutable('pwsh.exe', layout.env.PATH, 'win32') || 'powershell.exe') : '/bin/bash';
+    const r = spawnSync(cmd, isWin ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script] : [script], {
+      env: buildInstallEnv(layout.env), encoding: 'utf8', timeout: 25 * 60 * 1000, maxBuffer: 40 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (r.error) throw new Error(`Vendor installer failed: ${r.error.message}`);
+    if (r.status !== 0) throw new Error(`Vendor installer failed: ${shortOutput(`${r.stderr || ''} ${r.stdout || ''}`) || `exit code ${r.status}`}`);
+    const check = adapter.inspect(layout, { inspectOnly: false });
+    if (!check.installed || !check.healthy) throw new Error(`${adapter.name} installed but version check failed`);
+    recordToolState(state, adapter.name, { installed: true, version: check.version || null, source: check.source, lastResult: 'Installed (native)' });
+    appendLog(layout, `${adapter.name} installed: ${check.version || 'unknown'}`);
+    return { tool: adapter.name, ok: true, action: 'Installed', version: check.version || null, detail: 'Native installation, vendor updates' };
+  } catch (err) {
+    const msg = sanitizeDetail((err as Error).message);
+    recordToolState(state, adapter.name, { installed: Boolean(adapter.resolveBin(layout)), lastResult: `failed: ${msg}` });
+    appendLog(layout, `${adapter.name} installation failed: ${msg}`);
+    return { tool: adapter.name, ok: false, action: 'Failed', version: null, detail: msg };
+  } finally {
+    safeRm(staging);
+  }
+}

@@ -1,0 +1,294 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
+import type { AppContext, ProviderProfile } from './core/contracts.js';
+import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './core/paths.js';
+import { appendLog, ensureRootDirs, loadState, saveState } from './core/state.js';
+import { LockBusyError, withLock } from './core/lock.js';
+import { nowIso } from './core/system.js';
+import { NoSecureStoreError } from './platform/index.js';
+import { adapterByName, findConflictEntries, listAdapterNames } from './adapters/index.js';
+import { listProviderIds, providerById } from './providers.js';
+import {
+  buildDoctor, buildInfo, buildList, createContext, deployAll, ensureLaunchers,
+  installOrUpdateTool, modelStatusForTool, removeTool, renderDoctor, renderInfo,
+  renderList, updateTools, verifyAllTools,
+} from './services.js';
+
+const HELP = `agx — manage local coding assistants
+
+Usage:
+  agx init [--no-key] [--no-schedule] [--provider <id>] [--dry-run]
+  agx list [--paths] [--json]
+  agx info <tool> [--json]
+  agx install <tool> [--dry-run]
+  agx update [tool] [--dry-run]
+  agx remove <tool> [--dry-run]
+  agx auth <status|set|remove> [--provider <id>]
+  agx doctor [--json]
+
+Tools: ${listAdapterNames().join(', ')}
+Providers: ${listProviderIds().join(', ')}
+Use --json with list, info, or doctor for machine-readable output.
+`;
+
+function fail(message: string, code = 1): never {
+  process.stderr.write(`agx: ${message}\n`);
+  process.exit(code);
+}
+
+function parse<T extends ParseArgsOptionsConfig>(args: string[], options: T) {
+  try { return parseArgs({ args, options, strict: true, allowPositionals: true }); }
+  catch (err) { fail((err as Error).message.replace(/^Option '([^']+)'.*/, 'Unsupported option: $1'), 2); }
+}
+
+function readHiddenLine(promptText: string): Promise<{ value: string; cancelled: boolean }> {
+  return new Promise((resolve) => {
+    if (!process.stdin.isTTY || !process.stdout.isTTY) return resolve({ value: '', cancelled: true });
+    let buf = '';
+    let done = false;
+    const wasRaw = Boolean(process.stdin.isRaw);
+    const finish = (value: string, cancelled: boolean) => {
+      if (done) return;
+      done = true;
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', onEnd);
+      try { process.stdin.setRawMode(wasRaw); } catch { /* ignore */ }
+      try { process.stdin.pause(); } catch { /* ignore */ }
+      resolve({ value, cancelled });
+    };
+    const onEnd = () => finish(buf, true);
+    const onData = (chunk: Buffer | string) => {
+      const s = String(chunk);
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (ch === '\x03') { process.stdout.write('\n'); return finish('', true); }
+        if (ch === '\r' || ch === '\n') { process.stdout.write('\n'); return finish(buf, false); }
+        if (ch === '\x7f' || ch === '\b') { buf = buf.slice(0, -1); continue; }
+        if (ch === '\x04' && !buf) return finish('', true);
+        if (ch === '\x1b' && s[i + 1] === '[') { i += 2; while (i < s.length && !/[A-Za-z~]/.test(s[i])) i++; continue; }
+        if (ch.charCodeAt(0) >= 0x20) buf += ch;
+      }
+    };
+    process.stdout.write(promptText);
+    try { process.stdin.setRawMode(true); } catch { throw new Error('Cannot hide input. Refusing to read a key.'); }
+    process.stdin.resume();
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', onData);
+    process.stdin.on('end', onEnd);
+  });
+}
+
+async function promptKey(ctx: AppContext, provider: ProviderProfile, hasExisting: boolean) {
+  const prompt = hasExisting ? `${provider.title} API key (hidden, Enter keeps saved): ` : `${provider.title} API key (hidden): `;
+  while (true) {
+    const res = await readHiddenLine(prompt);
+    if (res.cancelled) { process.stdout.write('\nCancelled. No changes made.\n'); return { cancelled: true, changed: false, available: hasExisting, saveFailed: false }; }
+    const key = res.value.trim();
+    if (!key) {
+      if (hasExisting) return { cancelled: false, changed: false, available: true, saveFailed: false };
+      process.stdout.write('A key is required. Press Ctrl+C to cancel.\n');
+      continue;
+    }
+    process.stdout.write(`Checking the key and model with ${provider.title}...\n`);
+    const v = await provider.validateCredential(key);
+    if (!v.ok) { process.stdout.write(`${v.message}\nThe stored key is unchanged. Retry or press Ctrl+C.\n`); continue; }
+    try { ctx.platform.credentials.save(key, provider.id); }
+    catch (err) {
+      process.stdout.write(`Key validated, but secure storage failed: ${err instanceof NoSecureStoreError ? err.message : (err as Error).message}\n`);
+      return { cancelled: false, changed: false, available: false, saveFailed: true };
+    }
+    const state = loadState(ctx.layout);
+    state.provider = provider.id;
+    state.keyValidation = { at: nowIso(), ok: true, provider: provider.id, model: v.model || provider.defaultModel, effort: provider.defaultEffort, reasoning: Boolean(v.reasoning), responseModel: v.responseModel || v.model || null };
+    saveState(ctx.layout, state);
+    process.stdout.write(`Key saved securely (model: ${v.model || provider.defaultModel}, effort: ${provider.defaultEffort}).\n`);
+    return { cancelled: false, changed: true, available: true, saveFailed: false };
+  }
+}
+
+async function runLocked(ctx: AppContext, waitMs: number, dryRun: boolean, fn: () => Promise<void>, onBusy?: () => void) {
+  if (dryRun) return fn();
+  try { await withLock(ctx.layout, { waitMs }, fn); }
+  catch (err) {
+    if (err instanceof LockBusyError) { if (onBusy) return onBusy(); fail('Another update is running. Try again later.', 1); }
+    throw err;
+  }
+}
+
+function mustAdapter(name: string) {
+  const a = adapterByName(name);
+  if (!a) fail(`Unknown tool: ${name} (available: ${listAdapterNames().join(', ')})`, 2);
+  return a;
+}
+
+async function runCli(argv = process.argv.slice(2)) {
+  if (!argv.length || ['help', '--help', '-h'].includes(argv[0])) { process.stdout.write(HELP); return; }
+  const [cmd, ...rest] = argv;
+  if (cmd === '--version' || cmd === '-v') {
+    const localPkg = new URL('./package.json', import.meta.url);
+    const pkgUrl = fs.existsSync(localPkg) ? localPkg : new URL('../package.json', import.meta.url);
+    const pkg = JSON.parse(fs.readFileSync(pkgUrl, 'utf8')) as { version: string };
+    process.stdout.write(`agx ${pkg.version}\n`);
+    return;
+  }
+
+  const ctx = createContext();
+  if (!ctx.platform.capabilities.manage && ['init', 'install', 'update', 'remove'].includes(cmd)) {
+    fail(`Installation and updates are not supported on ${ctx.platform.name}. Use list, info, doctor, or auth status.`, 2);
+  }
+
+  if (cmd === 'init') {
+    const { values, positionals } = parse(rest, { 'no-key': { type: 'boolean' }, 'no-schedule': { type: 'boolean' }, 'dry-run': { type: 'boolean' }, provider: { type: 'string' } });
+    if (positionals.length) fail('Usage: agx init [--no-key] [--no-schedule] [--provider <id>] [--dry-run]', 2);
+    const provider = providerById((values.provider as string | undefined) || DEFAULT_PROVIDER);
+    if (!provider) fail(`Unknown provider: ${values.provider} (available: ${listProviderIds().join(', ')})`, 2);
+    process.stdout.write(`${provider.requiresCredential ? `Default provider: ${provider.id} (${provider.defaultModel}, effort: ${provider.defaultEffort})` : 'Provider: none (managing CLI installations only)'}\nUpdate interval: ${UPDATE_INTERVAL_HOURS} hours\nSetup checks enabled tools and keeps vendor settings and user data.\n\n`);
+    let existing = false;
+    if (provider.requiresCredential && !values['no-key'] && !values['dry-run']) try { existing = Boolean(ctx.platform.credentials.read(provider.id)); } catch (e) { console.error(`Credential lookup failed: ${(e as Error).message}`); }
+    let keyRes = { cancelled: false, changed: false, available: existing, saveFailed: false };
+    if (provider.requiresCredential && !values['no-key'] && !values['dry-run']) {
+      if (process.stdin.isTTY && process.stdout.isTTY && ctx.platform.credentials.status().available) {
+        keyRes = await promptKey(ctx, provider, existing);
+        if (keyRes.cancelled) process.exit(130);
+      } else {
+        console.log(existing ? 'Using the saved key.' : 'Skipping key setup. Run agx init in a terminal with secure storage.');
+      }
+    }
+    await runLocked(ctx, 60_000, Boolean(values['dry-run']), async () => {
+      const state = loadState(ctx.layout);
+      state.provider = provider.id;
+      state.defaultModel = provider.defaultModel || DEFAULT_MODEL;
+      state.reasoningEffort = provider.defaultEffort || DEFAULT_EFFORT;
+      state.updateIntervalHours = UPDATE_INTERVAL_HOURS;
+      if (!values['dry-run']) {
+        ensureRootDirs(ctx.layout);
+        saveState(ctx.layout, state);
+      }
+      const deploy = await deployAll(ctx, state, { dryRun: Boolean(values['dry-run']), noSchedule: Boolean(values['no-schedule']) });
+      let verified = true;
+      if (!values['dry-run'] && provider.requiresCredential && keyRes.changed && keyRes.available) {
+        process.stdout.write(`\nChecking ${provider.title} connectivity...\n`);
+        verified = (await verifyAllTools(ctx, state)).every((r) => r.ok);
+        saveState(ctx.layout, state);
+      }
+      console.log('\nDeployment');
+      for (const r of deploy.results) {
+        const a = adapterByName(r.tool)!;
+        console.log(`  ${a.title.padEnd(12)} ${r.action} ${r.version || ''}${r.detail ? ` — ${r.detail}` : ''}\n    Model: ${modelStatusForTool(a.name, state, values['dry-run'] || values['no-key'] ? null : ctx)}`);
+        const conflicts = findConflictEntries(a, ctx.layout);
+        if (conflicts.length) console.log('    Other entries retained:', conflicts.map((c) => c.path).join(', '));
+      }
+      console.log(`\nAutomatic updates: ${deploy.task.detail}\nCredential storage: ${values['dry-run'] || values['no-key'] ? 'Not checked' : ctx.platform.credentials.status().detail}`);
+      process.exitCode = deploy.results.every((r) => r.ok) && deploy.task.ok && !keyRes.saveFailed && verified ? 0 : 1;
+    });
+    return;
+  }
+
+  if (cmd === 'install') {
+    const { values, positionals } = parse(rest, { 'dry-run': { type: 'boolean' } });
+    if (positionals.length !== 1) fail('Usage: agx install <tool> [--dry-run]', 2);
+    const adapter = mustAdapter(positionals[0]);
+    await runLocked(ctx, 60_000, Boolean(values['dry-run']), async () => {
+      const state = loadState(ctx.layout);
+      const r = await installOrUpdateTool(adapter.name, ctx, state, { dryRun: Boolean(values['dry-run']) });
+      if (!values['dry-run']) { if (r.ok) state.tools[adapter.name].disabled = false; saveState(ctx.layout, state); ensureLaunchers(ctx, state); }
+      process.stdout.write(`${adapter.title}: ${r.action}${r.version ? ` ${r.version}` : ''}${r.detail ? ` (${r.detail})` : ''}\n`);
+      if (!r.ok) process.exitCode = 1;
+    });
+    return;
+  }
+
+  if (cmd === 'update') {
+    const { values, positionals } = parse(rest, { scheduled: { type: 'boolean' }, 'dry-run': { type: 'boolean' } });
+    if (positionals.length > 1) fail('Usage: agx update [tool] [--dry-run]', 2);
+    if (positionals.length === 1) mustAdapter(positionals[0]);
+    const scheduled = Boolean(values.scheduled);
+    await runLocked(ctx, scheduled ? 0 : 60_000, Boolean(values['dry-run']), async () => {
+      const { results } = await updateTools(ctx, positionals, { scheduled, dryRun: Boolean(values['dry-run']) });
+      for (const r of results) {
+        const line = `${adapterByName(r.tool)?.title || r.tool}: ${r.action}${r.version ? ` ${r.version}` : ''}${r.detail ? ` (${r.detail})` : ''}`;
+        if (scheduled && !values['dry-run']) appendLog(ctx.layout, line); else process.stdout.write(`${line}\n`);
+      }
+      if (!results.every((r) => r.ok)) process.exitCode = 1;
+    }, scheduled ? () => appendLog(ctx.layout, 'Scheduled update deferred because another task is running') : undefined);
+    return;
+  }
+
+  if (cmd === 'remove') {
+    const { values, positionals } = parse(rest, { 'dry-run': { type: 'boolean' } });
+    if (positionals.length !== 1) fail('Usage: agx remove <tool> [--dry-run]', 2);
+    const adapter = mustAdapter(positionals[0]);
+    await runLocked(ctx, 0, Boolean(values['dry-run']), async () => {
+      const r = removeTool(ctx, adapter.name, { dryRun: Boolean(values['dry-run']) });
+      process.stdout.write(`${adapter.title}: ${r.action} (${r.detail})\n`);
+    });
+    return;
+  }
+
+  if (cmd === 'auth') {
+    const { values, positionals } = parse(rest, { provider: { type: 'string' } });
+    const sub = positionals[0] || 'status';
+    if (positionals.length > 1 || !['status', 'set', 'remove'].includes(sub)) fail('Usage: agx auth <status|set|remove> [--provider <id>]', 2);
+    const pid = (values.provider as string | undefined) || DEFAULT_PROVIDER;
+    const provider = providerById(pid);
+    if (!provider || !provider.requiresCredential) fail(`Provider does not use stored credentials: ${pid}`, 2);
+    if (sub === 'status') {
+      const store = ctx.platform.credentials.status();
+      try {
+        const stored = ctx.platform.credentials.read(provider.id);
+        process.stdout.write(`Provider: ${provider.id}\nStore: ${store.detail}\nLocation: ${ctx.platform.credentials.displayLocation(provider.id)}\nKey: ${stored?.key ? `present (${stored.backend})` : 'not set'}\n`);
+      } catch (e) {
+        process.stdout.write(`Provider: ${provider.id}\nStore: ${store.detail}\nStatus: unreadable (${(e as Error).message})\n`);
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (!ctx.platform.capabilities.credentials) fail(`Credential management is not supported on ${ctx.platform.name}.`, 2);
+    if (sub === 'remove') {
+      process.stdout.write(ctx.platform.credentials.remove(provider.id) ? `Removed stored ${provider.title} credential.\n` : `No stored ${provider.title} credential found.\n`);
+      return;
+    }
+    if (!process.stdin.isTTY || !process.stdout.isTTY) fail('Interactive terminal required to enter an API key.', 2);
+    const res = await promptKey(ctx, provider, Boolean(ctx.platform.credentials.read(provider.id)));
+    if (res.cancelled) process.exit(130);
+    if (res.saveFailed) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'list') {
+    const { values, positionals } = parse(rest, { paths: { type: 'boolean' }, json: { type: 'boolean' } });
+    if (positionals.length) fail('Use agx info <tool> to inspect one tool.', 2);
+    const items = buildList(ctx, { state: loadState(ctx.layout), paths: Boolean(values.paths), cwd: process.cwd() });
+    process.stdout.write((values.json ? JSON.stringify(items, null, 2) : renderList(items, { paths: Boolean(values.paths) })) + '\n');
+    return;
+  }
+
+  if (cmd === 'info') {
+    const { values, positionals } = parse(rest, { json: { type: 'boolean' } });
+    if (positionals.length !== 1) fail('Usage: agx info <tool> [--json]', 2);
+    const adapter = mustAdapter(positionals[0]);
+    const info = buildInfo(ctx, adapter.name, { state: loadState(ctx.layout), cwd: process.cwd() })!;
+    process.stdout.write((values.json ? JSON.stringify(info, null, 2) : renderInfo(info)) + '\n');
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const { values, positionals } = parse(rest, { json: { type: 'boolean' } });
+    if (positionals.length) fail('Usage: agx doctor [--json]', 2);
+    const report = buildDoctor(ctx, loadState(ctx.layout));
+    process.stdout.write((values.json ? JSON.stringify(report, null, 2) : renderDoctor(report)) + '\n');
+    return;
+  }
+
+  process.stderr.write(`agx: Unknown command: ${cmd}\n\n`);
+  process.stdout.write(HELP);
+  process.exitCode = 2;
+}
+
+runCli().catch((err: unknown) => {
+  process.stderr.write(`agx: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exitCode = 1;
+});

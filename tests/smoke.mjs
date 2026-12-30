@@ -9,8 +9,13 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
-const cli = path.join(projectRoot, 'src', 'cli.mjs');
+const cli = path.join(projectRoot, 'dist', 'cli.js');
 const node = process.execPath;
+
+if (process.platform !== 'linux') {
+  console.log('Linux integration tests skipped on this platform.');
+  process.exit(0);
+}
 
 let passed = 0;
 let failed = 0;
@@ -27,14 +32,15 @@ async function test(name, fn) {
   }
 }
 
-function makeTemp(prefix = 'agents-test-') {
+function makeTemp(prefix = 'agx-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
 function runCli(args, { home, cwd, env = {} } = {}) {
   return spawnSync(node, [cli, ...args], {
     cwd: cwd || home,
-    env: { ...process.env, HOME: home, ...env },
+    env: { PATH: path.dirname(node) + path.delimiter + '/usr/bin:/bin', HOME: home, USERPROFILE: home,
+        npm_config_cache: path.join(home, 'cache'), npm_config_registry: 'http://127.0.0.1:1', ...env },
     encoding: 'utf8',
     timeout: 30000,
   });
@@ -44,7 +50,8 @@ function runCliAsync(args, { home, cwd, env = {} } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(node, [cli, ...args], {
       cwd: cwd || home,
-      env: { ...process.env, HOME: home, ...env },
+      env: { PATH: path.dirname(node) + path.delimiter + '/usr/bin:/bin', HOME: home, USERPROFILE: home,
+        npm_config_cache: path.join(home, 'cache'), npm_config_registry: 'http://127.0.0.1:1', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -83,7 +90,7 @@ await test('help and list/info JSON work with empty home', () => {
   try {
     const help = runCli([], { home });
     assert.equal(help.status, 0);
-    assert.match(help.stdout, /agents init/);
+    assert.match(help.stdout, /agx init/);
     const list = runCli(['list', '--json'], { home });
     assert.equal(list.status, 0);
     const items = JSON.parse(list.stdout);
@@ -97,43 +104,88 @@ await test('help and list/info JSON work with empty home', () => {
     assert.equal(codex.tool, 'codex');
     assert.equal(fs.existsSync(path.join(home, '.codex')), false);
     const bad = runCli(['list', 'codex'], { home });
-    assert.equal(bad.status, 1);
+    assert.equal(bad.status, 2);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-await test('Chinese project path is reported without crashing', () => {
+await test('Unicode project path is reported without crashing', () => {
   const home = makeTemp();
   try {
-    const project = path.join(home, '中文 项目');
+    const project = path.join(home, 'Résumé Project');
     fs.mkdirSync(path.join(project, '.pi'), { recursive: true });
     fs.writeFileSync(path.join(project, '.pi', 'settings.json'), '{}\n');
     const res = runCli(['info', 'pi', '--json'], { home, cwd: project });
     assert.equal(res.status, 0);
     const info = JSON.parse(res.stdout);
-    const projectPaths = info.paths.filter((p) => p.category === '项目配置').map((p) => p.path);
+    const projectPaths = info.paths.filter((p) => p.category === 'Project settings').map((p) => p.path);
     assert.ok(projectPaths.length > 0);
-    assert.ok(projectPaths.every((p) => p.includes('中文 项目')));
+    assert.ok(projectPaths.every((p) => p.includes('Résumé Project')));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-await test('remove codex keeps user data and removes managed app/entry only', () => {
+await test('npm removes its own package, keeps data, and respects opt-out on update', () => {
   const home = makeTemp();
   try {
-    const cliRoot = path.join(home, '.agents', 'cli');
-    fs.mkdirSync(path.join(cliRoot, 'apps', 'codex'), { recursive: true });
-    fs.mkdirSync(path.join(cliRoot, 'bin'), { recursive: true });
-    fs.writeFileSync(path.join(cliRoot, 'bin', 'codex'), '#!/bin/sh\n# managed by agents CLI\n');
-    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
-    fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model = "x"\n');
-    const res = runCli(['remove', 'codex'], { home });
-    assert.equal(res.status, 0);
-    assert.equal(fs.existsSync(path.join(cliRoot, 'apps', 'codex')), false);
-    assert.equal(fs.existsSync(path.join(cliRoot, 'bin', 'codex')), false);
-    assert.equal(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), 'model = "x"\n');
+    const root = path.join(home, '.agx');
+    const prefix = path.join(root, 'apps', 'codex');
+    const pkgDir = path.join(prefix, 'node_modules', '@openai', 'codex');
+    const entry = path.join(root, 'bin', 'codex');
+    const config = path.join(home, '.codex', 'config.toml');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, 'model = "custom"');
+    fs.writeFileSync(entry, '#!/bin/sh\n# managed by agx\n');
+    fs.writeFileSync(path.join(prefix, 'notes'), 'keep');
+    fs.writeFileSync(path.join(prefix, 'package.json'), JSON.stringify({
+      name: 'agx-codex', description: 'Managed by agx', private: true,
+      version: '0.0.0', dependencies: { '@openai/codex': '1.0.0' },
+    }));
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({
+      name: '@openai/codex', version: '1.0.0',
+    }));
+
+    const dryRun = runCli(['remove', 'codex', '--dry-run'], { home });
+    assert.equal(dryRun.status, 0, dryRun.stderr);
+    assert.match(dryRun.stdout, /Would remove/);
+    assert.ok(fs.existsSync(entry) && fs.existsSync(pkgDir));
+    const failure = runCli(['remove', 'codex'], { home, env: { PATH: path.join(home, 'empty') } });
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /npm uninstall failed/);
+    assert.ok(fs.existsSync(entry) && fs.existsSync(pkgDir));
+
+    const result = runCli(['remove', 'codex'], { home });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(pkgDir), false);
+    assert.equal(fs.existsSync(entry), false);
+    assert.equal(fs.readFileSync(path.join(prefix, 'notes'), 'utf8'), 'keep');
+    assert.equal(fs.readFileSync(config, 'utf8'), 'model = "custom"');
+    assert.equal(runCli(['remove', 'codex'], { home }).status, 0);
+    assert.equal(runCli(['update', '--scheduled'], { home }).status, 0);
+    assert.equal(fs.existsSync(entry), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'state.json'))).tools.codex.disabled, true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+await test('remove rejects unknown ownership and honors the update lock', () => {
+  const home = makeTemp();
+  try {
+    const root = path.join(home, '.agx');
+    const dir = path.join(root, 'apps', 'pi');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"user-project"}');
+    assert.match(runCli(['remove', 'pi'], { home }).stderr, /ownership/);
+    fs.writeFileSync(path.join(root, 'lock', 'update.lock'), JSON.stringify({
+      pid: process.pid, startedAt: Date.now(),
+    }));
+    assert.equal(runCli(['remove', 'codex'], { home }).status, 1);
+    assert.ok(fs.existsSync(path.join(dir, 'package.json')));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -142,7 +194,7 @@ await test('remove codex keeps user data and removes managed app/entry only', ()
 await test('remove agy only unbinds managed symlink and keeps vendor/data', () => {
   const home = makeTemp();
   try {
-    const cliRoot = path.join(home, '.agents', 'cli');
+    const cliRoot = path.join(home, '.agx');
     fs.mkdirSync(path.join(cliRoot, 'bin'), { recursive: true });
     const vendor = path.join(home, '.local', 'bin', 'agy');
     fs.mkdirSync(path.dirname(vendor), { recursive: true });
@@ -153,6 +205,8 @@ await test('remove agy only unbinds managed symlink and keeps vendor/data', () =
     fs.writeFileSync(path.join(dataDir, 'settings.json'), '{}\n');
     const res = runCli(['remove', 'agy'], { home });
     assert.equal(res.status, 0);
+    assert.equal(fs.existsSync(path.join(cliRoot, 'bin', 'agy')), false);
+    assert.equal(runCli(['update', '--scheduled'], { home }).status, 0);
     assert.equal(fs.existsSync(path.join(cliRoot, 'bin', 'agy')), false);
     assert.equal(fs.existsSync(vendor), true);
     assert.equal(fs.existsSync(path.join(dataDir, 'settings.json')), true);
@@ -168,13 +222,13 @@ await test('claude official layout info and remove keep config/data', () => {
     const versionsDir = path.join(home, '.local', 'share', 'claude', 'versions');
     const versionFile = path.join(versionsDir, version);
     fs.mkdirSync(versionsDir, { recursive: true });
-    fs.writeFileSync(versionFile, '#!/bin/sh\necho "2.1.358 (Claude Code)"\n', { mode: 0o755 });
+    fs.writeFileSync(versionFile, '#!/bin/sh\\nexit 1\\n', { mode: 0o755 });
     const entry = path.join(home, '.local', 'bin', 'claude');
     fs.mkdirSync(path.dirname(entry), { recursive: true });
     fs.symlinkSync(versionFile, entry);
-    const wrapperDir = path.join(home, '.agents', 'cli', 'bin');
+    const wrapperDir = path.join(home, '.agx', 'bin');
     fs.mkdirSync(wrapperDir, { recursive: true });
-    fs.writeFileSync(path.join(wrapperDir, 'claude'), '#!/bin/sh\n# managed by agents CLI\n');
+    fs.writeFileSync(path.join(wrapperDir, 'claude'), '#!/bin/sh\n# managed by agx\n');
     const claudeConfigDir = path.join(home, '.claude');
     fs.mkdirSync(claudeConfigDir, { recursive: true });
     fs.writeFileSync(path.join(claudeConfigDir, 'settings.json'), '{"model":"x"}\n');
@@ -183,15 +237,17 @@ await test('claude official layout info and remove keep config/data', () => {
     assert.equal(infoRes.status, 0);
     const info = JSON.parse(infoRes.stdout);
     assert.equal(info.installed, true);
-    assert.equal(info.version, '2.1.358');
+    assert.equal(info.version, null); // Listing never executes vendor programs.
     assert.match(info.source, /downloads\.claude\.ai/);
     assert.equal(info.installDir, versionsDir);
 
     const removeRes = runCli(['remove', 'claude'], { home });
     assert.equal(removeRes.status, 0);
     assert.equal(fs.existsSync(path.join(wrapperDir, 'claude')), false);
-    assert.equal(fs.existsSync(entry), false);
-    assert.equal(fs.existsSync(versionFile), false);
+    assert.ok(fs.existsSync(entry));
+    assert.ok(fs.existsSync(versionFile));
+    assert.equal(runCli(['update', '--scheduled'], { home }).status, 0);
+    assert.equal(fs.existsSync(path.join(wrapperDir, 'claude')), false);
     assert.equal(fs.readFileSync(path.join(claudeConfigDir, 'settings.json'), 'utf8'), '{"model":"x"}\n');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -207,20 +263,21 @@ await test('network error preserves installed old program', async () => {
   await listen(server);
   try {
     const port = server.address().port;
-    const app = path.join(home, '.agents', 'cli', 'apps', 'codex');
+    const app = path.join(home, '.agx', 'apps', 'codex');
     const pkgDir = path.join(app, 'node_modules', '@openai', 'codex');
     fs.mkdirSync(pkgDir, { recursive: true });
     fs.mkdirSync(path.join(app, 'node_modules', '.bin'), { recursive: true });
     fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"@openai/codex","version":"0.180.0"}\n');
     const fakeBin = path.join(app, 'node_modules', '.bin', 'codex');
     fs.writeFileSync(fakeBin, '#!/bin/sh\necho 0.180.0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(home, '.agx', 'state.json'), '{"tools":{"codex":{"installed":true}}}');
     fs.writeFileSync(path.join(app, 'MARKER'), 'keep');
     const res = await runCliAsync(['update', 'codex'], {
       home,
       env: { npm_config_registry: `http://127.0.0.1:${port}` },
     });
     assert.equal(res.status, 1);
-    assert.match(res.stdout, /保留原程序|失败/);
+    assert.match(res.stdout, /kept current installation|Failed/);
     assert.equal(fs.readFileSync(path.join(app, 'MARKER'), 'utf8'), 'keep');
   } finally {
     server.close();
@@ -251,13 +308,14 @@ await test('in-use tool defers update and keeps old program', async () => {
   let sleeper = null;
   try {
     const port = server.address().port;
-    const app = path.join(home, '.agents', 'cli', 'apps', 'codex');
+    const app = path.join(home, '.agx', 'apps', 'codex');
     const pkgDir = path.join(app, 'node_modules', '@openai', 'codex');
     fs.mkdirSync(pkgDir, { recursive: true });
     fs.mkdirSync(path.join(app, 'node_modules', '.bin'), { recursive: true });
     fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"@openai/codex","version":"0.180.0"}\n');
     const fakeBin = path.join(app, 'node_modules', '.bin', 'codex');
     fs.writeFileSync(fakeBin, '#!/bin/sh\necho 0.180.0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(home, '.agx', 'state.json'), '{"tools":{"codex":{"installed":true}}}');
     fs.writeFileSync(path.join(app, 'MARKER'), 'keep');
     sleeper = spawn('sleep', ['5'], { cwd: app, stdio: 'ignore' });
     await sleep(200);
@@ -266,7 +324,7 @@ await test('in-use tool defers update and keeps old program', async () => {
       env: { npm_config_registry: `http://127.0.0.1:${port}` },
     });
     assert.equal(res.status, 0);
-    assert.match(res.stdout, /延后（工具正在使用）/);
+    assert.match(res.stdout, /Deferred \(in use\)/);
     assert.equal(fs.readFileSync(path.join(app, 'MARKER'), 'utf8'), 'keep');
   } finally {
     if (sleeper) {
@@ -281,28 +339,25 @@ await test('in-use tool defers update and keeps old program', async () => {
   }
 });
 
-await test('secure credential store roundtrip in temp home', async () => {
+await test('credential store fails closed without a backend', async () => {
   const home = makeTemp();
-  const prevHome = process.env.HOME;
   try {
-    process.env.HOME = home;
-    const creds = await import(`file://${path.join(projectRoot, 'src', 'creds.mjs')}`);
-    const status = creds.secureStoreStatus();
-    if (!status.available) {
-      console.log(`SKIP secure store unavailable: ${status.detail}`);
-      return;
-    }
-    creds.saveKey('smoke-dummy-key');
-    const got = creds.readKey();
-    assert.equal(got.key, 'smoke-dummy-key');
-    creds.deleteKey();
-    assert.equal(creds.readKey(), null);
+    const script = `import { createPlatform } from './dist/platform/index.js';
+      import { createLayout } from './dist/core/paths.js';
+      import { NoSecureStoreError } from './dist/platform/index.js';
+      const platform = createPlatform(createLayout());
+      if (platform.credentials.status().available) process.exit(1);
+      try { platform.credentials.save('dummy'); process.exit(2); }
+      catch (err) { if (!(err instanceof NoSecureStoreError)) throw err; }`;
+    const res = spawnSync(node, ['--input-type=module', '-e', script], {
+      cwd: projectRoot, env: { HOME: home, USERPROFILE: home, PATH: home },
+    });
+    assert.equal(res.status, 0, res.stderr.toString());
+    assert.deepEqual(fs.readdirSync(home), []);
   } finally {
-    process.env.HOME = prevHome || home;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
-
 
 if (failed > 0) {
   console.error(`\n${failed} test(s) failed, ${passed} passed`);

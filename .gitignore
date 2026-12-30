@@ -3,3 +3,13 @@ node_modules/
 *.log
 *.tmp
 *.bak
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cred
+*.dpapi
+dist/
+coverage/

@@ -1,0 +1,40 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 26]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - name: Check Linux/macOS deployment in an isolated home
+        if: runner.os != 'Windows'
+        run: |
+          test_home="$(mktemp -d "$RUNNER_TEMP/agents.XXXXXXXX")"
+          HOME="$test_home" npm run deploy:ubuntu
+          HOME="$test_home" "$test_home/.agx/bin/agx" list --json
+      - name: Check Windows deployment in an isolated home
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $testHome = Join-Path $env:RUNNER_TEMP ("agents-" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8))
+          $env:AGX_HOME = Join-Path $testHome '.agx'
+          npm run deploy:windows
+          & "$env:AGX_HOME\bin\agx.cmd" list --json

@@ -1,0 +1,132 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { Readable } from 'node:stream';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
+import { pipeline } from 'node:stream/promises';
+import { safeRm } from './system.js';
+
+const USER_AGENT = 'agx/1.0';
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+
+export interface RequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Buffer;
+  timeout?: number;
+  maxBytes?: number;
+  redirects?: number;
+}
+
+function assertHttpUrl(raw: string): URL {
+  const url = new URL(raw);
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Unsupported protocol');
+  return url;
+}
+
+/** Single shared redirect + timeout fetch helper used by both buffered and streaming calls. */
+async function fetchFollowingRedirects(
+  urlString: string,
+  opts: RequestOptions,
+  signal: AbortSignal,
+): Promise<Response> {
+  let url = assertHttpUrl(urlString);
+  let redirectsLeft = opts.redirects ?? 5;
+  while (true) {
+    const res = await fetch(url, {
+      method: opts.method || 'GET',
+      headers: { 'User-Agent': USER_AGENT, ...(opts.headers || {}) },
+      body: opts.body,
+      redirect: 'manual',
+      signal,
+    });
+    const location = res.headers.get('location');
+    if (REDIRECT_CODES.has(res.status) && location && redirectsLeft > 0) {
+      url = assertHttpUrl(new URL(location, url).toString());
+      redirectsLeft--;
+      await res.body?.cancel().catch(() => {});
+      continue;
+    }
+    return res;
+  }
+}
+
+export async function httpRequest(urlString: string, opts: RequestOptions = {}): Promise<{ status: number; headers: Headers; body: Buffer }> {
+  const maxBytes = opts.maxBytes ?? 120 * 1024 * 1024;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Request timed out')), opts.timeout ?? 30_000);
+  try {
+    const res = await fetchFollowingRedirects(urlString, opts, controller.signal);
+    const reader = res.body?.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error('Response too large');
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+    return { status: res.status, headers: res.headers, body: Buffer.concat(chunks) };
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw new Error('Request timed out');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchJson<T = unknown>(urlString: string, opts: RequestOptions = {}): Promise<T> {
+  const res = await httpRequest(urlString, { ...opts, headers: { Accept: 'application/json', ...(opts.headers || {}) } });
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  try {
+    return JSON.parse(res.body.toString('utf8')) as T;
+  } catch {
+    throw new Error('Invalid JSON response');
+  }
+}
+
+export async function fetchText(urlString: string, opts: RequestOptions = {}): Promise<string> {
+  const res = await httpRequest(urlString, { ...opts, headers: { Accept: 'text/plain', ...(opts.headers || {}) } });
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  return res.body.toString('utf8');
+}
+
+export async function downloadFile(
+  urlString: string,
+  dest: string,
+  opts: RequestOptions & { expectedSize?: number | null; mode?: number } = {},
+): Promise<{ size: number; sha256: string }> {
+  const expectedSize = typeof opts.expectedSize === 'number' && Number.isFinite(opts.expectedSize) ? opts.expectedSize : null;
+  const maxBytes = opts.maxBytes ?? (expectedSize ? expectedSize + 1024 * 1024 : 1024 * 1024 * 1024);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Download timed out')), opts.timeout ?? 10 * 60 * 1000);
+  try {
+    const res = await fetchFollowingRedirects(urlString, opts, controller.signal);
+    if (res.status !== 200) throw new Error(`Download failed: HTTP ${res.status}`);
+    if (!res.body) throw new Error('Download returned an empty body');
+    const hash = crypto.createHash('sha256');
+    let total = 0;
+    const nodeStream = Readable.fromWeb(res.body as unknown as WebReadableStream);
+    nodeStream.on('data', (chunk: Buffer) => {
+      hash.update(chunk);
+      total += chunk.length;
+      if (total > maxBytes) nodeStream.destroy(new Error('Download too large'));
+    });
+    await pipeline(nodeStream, fs.createWriteStream(dest, { mode: opts.mode ?? 0o755 }));
+    if (expectedSize !== null && total !== expectedSize) {
+      throw new Error(`Size mismatch. Expected ${expectedSize}, got ${total}`);
+    }
+    return { size: total, sha256: hash.digest('hex') };
+  } catch (err) {
+    safeRm(dest);
+    if ((err as Error)?.name === 'AbortError') throw new Error('Download timed out');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}

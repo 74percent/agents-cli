@@ -1,18 +1,32 @@
 {
-  "name": "agents-cli",
+  "name": "agx",
   "version": "1.0.0",
-  "description": "本地 Agent CLI 统一管理与自动部署（Pi / OpenCode / Codex / Claude Code / agy）",
+  "description": "Manage local coding CLIs and optional DeepSeek defaults on Linux and WSL",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=26"
+    "node": ">=22.19.0"
   },
   "bin": {
-    "agents": "src/cli.mjs"
+    "agx": "dist/cli.js"
   },
   "scripts": {
-    "test": "node tests/smoke.mjs",
-    "deploy:ubuntu": "sh scripts/deploy-ubuntu.sh"
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs && node tests/smoke.mjs",
+    "deploy:ubuntu": "npm run build && sh scripts/deploy-ubuntu.sh",
+    "deploy:macos": "npm run build && sh scripts/deploy-ubuntu.sh",
+    "deploy:windows": "npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-windows.ps1"
   },
-  "license": "UNLICENSED"
+  "license": "MIT",
+  "dependencies": {
+    "cross-spawn": "7.0.6",
+    "semver": "7.8.6"
+  },
+  "devDependencies": {
+    "@types/cross-spawn": "6.0.6",
+    "@types/node": "^26.6.12",
+    "@types/semver": "^7.8.0",
+    "typescript": "^7.1.2"
+  }
 }

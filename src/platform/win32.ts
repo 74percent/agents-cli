@@ -11,6 +11,8 @@ import {
   isOwnedWindowsLauncher,
   NoSecureStoreError,
   nowIso,
+  pathEntries,
+  pathKey,
   pruneBackupsForPrefix,
   sanitizeDetail,
   shortOutput,
@@ -215,25 +217,47 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
         for (const file of [...layout.managedBinVariants('agx'), path.join(layout.libDir, 'run-update.cmd')]) {
           assertManagedLauncher(file);
         }
-        ensureFileContent(path.join(layout.binDir, 'agx.cmd'), cmdShim(null), 0o644, { backupsDir: layout.backupsDir });
-        ensureFileContent(path.join(layout.binDir, 'agx.ps1'), ps1Shim(null), 0o644, { backupsDir: layout.backupsDir });
-        ensureFileContent(path.join(layout.libDir, 'run-update.cmd'), cmdShim(null, true), 0o644, { backupsDir: layout.backupsDir });
+        ensureFileContent(path.join(layout.binDir, 'agx.cmd'), cmdShim(null), 0o644);
+        ensureFileContent(path.join(layout.binDir, 'agx.ps1'), ps1Shim(null), 0o644);
+        ensureFileContent(path.join(layout.libDir, 'run-update.cmd'), cmdShim(null, true), 0o644);
       },
       writeToolLauncher(tool) {
         for (const file of layout.managedBinVariants(tool.name)) assertManagedLauncher(file);
-        const c1 = ensureFileContent(path.join(layout.binDir, `${tool.name}.cmd`), cmdShim(tool.name), 0o644, { backupsDir: layout.backupsDir });
-        const c2 = ensureFileContent(path.join(layout.binDir, `${tool.name}.ps1`), ps1Shim(tool.name), 0o644, { backupsDir: layout.backupsDir });
+        const c1 = ensureFileContent(path.join(layout.binDir, `${tool.name}.cmd`), cmdShim(tool.name), 0o644);
+        const c2 = ensureFileContent(path.join(layout.binDir, `${tool.name}.ps1`), ps1Shim(tool.name), 0o644);
         return c1 || c2;
       },
-      bindNativeSymlink(tool, target) {
-        const cmdEntry = path.join(layout.binDir, `${tool.name}.cmd`);
-        const ps1Entry = path.join(layout.binDir, `${tool.name}.ps1`);
-        for (const e of [cmdEntry, ps1Entry]) {
-          if (fs.lstatSync(e, { throwIfNoEntry: false }) && !isOwnedWindowsLauncher(e)) assertManagedLauncher(e);
+      bindNative(name, target, _previous, commit) {
+        const [cmd, ps1] = layout.managedBinVariants(name);
+        const files: Array<[string, string]> = [
+          [cmd, `@ECHO off\nREM managed by agx\n"${target}" %*\nEXIT /B %ERRORLEVEL%\n`],
+          [ps1, `# managed by agx\n$t=${psQ(target)}\nif ($MyInvocation.ExpectingInput) { $input | & $t @args } else { & $t @args }\nexit $LASTEXITCODE\n`],
+        ];
+        const olds = files.map(([file]) => assertManagedLauncher(file) && fs.readFileSync(file));
+        const undo: Array<() => void> = [];
+        try {
+          for (let i = 0; i < files.length; i++) {
+            const [file, content] = files[i];
+            const old = olds[i];
+            if (!ensureFileContent(file, content, 0o644)) continue;
+            undo.push(() => {
+              if (!isOwnedWindowsLauncher(file) || fs.readFileSync(file, 'utf8') !== content) return;
+              if (old) writeFileAtomic(file, old);
+              else fs.unlinkSync(file);
+            });
+          }
+          commit();
+        } catch (err) {
+          const rollbackErrors: string[] = [];
+          for (const restore of undo.reverse()) {
+            try { restore(); }
+            catch (re) { rollbackErrors.push((re as Error).message); }
+          }
+          if (rollbackErrors.length) {
+            throw new Error(`${(err as Error).message} (rollback failed: ${rollbackErrors.join('; ')})`);
+          }
+          throw err;
         }
-        const c1 = ensureFileContent(cmdEntry, `@ECHO off\nREM managed by agx\n"${target}" %*\nEXIT /B %ERRORLEVEL%\n`, 0o644, { backupsDir: layout.backupsDir });
-        const c2 = ensureFileContent(ps1Entry, `# managed by agx\n$t=${psQ(target)}\nif ($MyInvocation.ExpectingInput) { $input | & $t @args } else { & $t @args }\nexit $LASTEXITCODE\n`, 0o644, { backupsDir: layout.backupsDir });
-        return c1 || c2;
       },
     },
     profile: {
@@ -243,10 +267,10 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
         const get = runPs(ps, "[Environment]::GetEnvironmentVariable('Path', 'User')");
         if (get.error || get.status !== 0) return false;
         const cur = (get.stdout || '').replace(/[\r\n]+$/, '');
-        const parts = cur.split(';').map((p) => p.trim()).filter(Boolean);
-        const norm = (p: string) => path.resolve(p).toLowerCase();
+        const parts = pathEntries(cur, 'win32');
+        const norm = (p: string) => pathKey(p, 'win32');
         if (parts.some((p) => norm(p) === norm(layout.binDir))) {
-          if (!(process.env.PATH || '').split(';').some((p) => p && norm(p) === norm(layout.binDir))) {
+          if (!pathEntries(process.env.PATH, 'win32').some((p) => norm(p) === norm(layout.binDir))) {
             process.env.PATH = `${layout.binDir};${process.env.PATH || ''}`;
           }
           return false;

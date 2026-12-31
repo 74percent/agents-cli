@@ -377,7 +377,7 @@ test('backups are bounded and logs rotate when exceeding max bytes', (t) => {
   const backups = fs.readdirSync(layout.backupsDir).filter((n) => n.startsWith('sample.txt.bak-'));
   assert.ok(backups.length <= 3, `expected <= 3 backups, got ${backups.length}`);
 
-  ensureFileContent(target, 'final', 0o644, { backupsDir: layout.backupsDir });
+  ensureFileContent(target, 'final', 0o644);
   assert.equal(fs.readFileSync(target, 'utf8'), 'final');
 
   const logFile = path.join(layout.logsDir, 'update.log');
@@ -806,11 +806,35 @@ test('cleanup only removes marked work and exact platform temp files', t => {
     ];
     if (platform !== 'darwin') remove.push(layout.credentialFile() + '.tmp-123-456');
     for (const file of [...keep, ...remove]) write(file, 'fixture');
-    const stages = [stage, deployStage, claudeDl, claudeSwap, emptyPrev];
-    assert.equal(cleanupStaging(layout), remove.length + stages.length);
-    for (const file of [...stages, ...remove]) assert.equal(fs.existsSync(file), false);
+    assert.equal(cleanupStaging(layout), remove.length + 1);
+    for (const dir of [deployStage, claudeDl, claudeSwap, emptyPrev]) assert.ok(fs.existsSync(dir));
+    for (const file of [stage, ...remove]) assert.equal(fs.existsSync(file), false);
     for (const file of keep) assert.equal(fs.readFileSync(file, 'utf8'), 'fixture');
   }
+});
+
+test('only a real Claude operation sweeps marked Claude work directories', async t => {
+  const { home, env, write } = fixture(t);
+  const ctx = createContext({ home, env });
+  const { layout } = ctx;
+  const versions = layout.claudeVersionsDir();
+  const bin = path.dirname(layout.claudeVendorEntry());
+  const download = createStage(layout, '.agx-download', versions);
+  const swap = createStage(layout, '.agx-claude', bin);
+  const unmarked = path.join(bin, '.agx-previous-123456');
+  fs.mkdirSync(unmarked);
+  const wrongDir = createStage(layout, '.agx-download', bin);
+  const previous = createStage(layout, '.agx-claude', bin);
+  write(path.join(previous, 'previous'), 'keep');
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  const { installOrUpdateTool } = await import('../dist/services.js');
+  const install = (tool, dryRun) => installOrUpdateTool(tool, ctx, loadState(layout), { dryRun });
+  await install('claude', true);
+  await install('codex', false);
+  for (const dir of [download, swap]) assert.ok(fs.existsSync(dir));
+  await install('claude', false);
+  for (const dir of [download, swap]) assert.equal(fs.existsSync(dir), false);
+  for (const dir of [unmarked, wrongDir, previous]) assert.ok(fs.existsSync(dir));
 });
 
 test('all platforms use the same fixed root regardless of the environment', (t) => {

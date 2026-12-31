@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AppContext, AppLayout, AppState, InstallOptions, ManagedRelease, ToolStateRecord, ToolActionResult, ToolAdapter } from '../core/contracts.js';
 import { downloadFile, fetchJson, fetchText } from '../core/http.js';
 import { appendLog, recordToolState } from '../core/state.js';
-import { checkManagedDirectories, createStage, isMuslLinux, isValidVersion, nowIso, runVersionCheck, safeRm, sanitizeDetail, semverCompare } from '../core/system.js';
+import { checkManagedDirectories, createStage, isMuslLinux, isValidVersion, nowIso, runVersionCheck, safeRm, sanitizeDetail, semverCompare, sweepStages } from '../core/system.js';
 import { checkInUseDeferred, recordInstallFailure, recordNetworkFailure, replaceInstallation, RollbackError } from './common.js';
 import { uninstallManagedNpmPackage } from './npm.js';
 
@@ -154,7 +154,16 @@ export async function installOrUpdateOfficialClaude(adapter: ToolAdapter, ctx: A
   const previous = state.tools?.claude;
   const versionsDir = layout.claudeVersionsDir();
   checkManagedDirectories(versionsDir, layout.home);
-  checkManagedDirectories(path.dirname(layout.claudeVendorEntry()), layout.home);
+  const binDir = path.dirname(layout.claudeVendorEntry());
+  checkManagedDirectories(binDir, layout.home);
+  if (!opts.dryRun) {
+    try {
+      sweepStages(versionsDir, /^\.agx-download-[a-zA-Z0-9]{6}$/);
+      sweepStages(binDir, /^\.agx-claude-[a-zA-Z0-9]{6}$/);
+    } catch (err) {
+      appendLog(layout, `Claude staging cleanup skipped: ${sanitizeDetail((err as Error).message)}`);
+    }
+  }
   const backlog = Array.isArray(previous?.pendingCleanup) ? [...previous.pendingCleanup] : [];
   const legacyDir = layout.appDir('claude');
   const hadLegacy = Boolean(adapter.findLegacyNpmBin?.(layout)) || fs.existsSync(path.join(legacyDir, 'node_modules', '@anthropic-ai', 'claude-code'));

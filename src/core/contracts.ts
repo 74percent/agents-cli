@@ -80,6 +80,7 @@ export interface ToolActionResult {
   tool: string;
   ok: boolean;
   action: string;
+  program?: string;
   version?: string | null;
   detail?: string;
 }
@@ -116,7 +117,7 @@ export interface PlatformDriver {
   shims: {
     writeCoreLaunchers: () => void;
     writeToolLauncher: (tool: { name: string }) => boolean;
-    bindNativeSymlink: (tool: { name: string }, target: string, previous?: string) => boolean;
+    bindNative: (name: string, target: string, previous: string | undefined, commit: () => void) => void;
   };
   profile: {
     ensurePath: () => boolean;
@@ -228,11 +229,12 @@ export interface ToolAdapter {
   versionArgs: string[];
   loginNote?: string;
   resolveBin: (layout: AppLayout) => string | null;
-  findVendorEntry?: (layout: AppLayout) => string | null;
+  boundTarget?: (layout: AppLayout, record?: ToolStateRecord) => string | undefined;
+  findVendorEntry?: (layout: AppLayout, boundTarget?: string) => string | null;
   findLegacyNpmBin?: (layout: AppLayout) => string | null;
   fallbackProgram?: (layout: AppLayout) => string | null;
   installDir: (layout: AppLayout) => string | null;
-  inspect: (layout: AppLayout, opts?: { inspectOnly?: boolean; fallbackVersion?: string | null; timeout?: number }) => ToolStatus;
+  inspect: (layout: AppLayout, opts?: { inspectOnly?: boolean; boundTarget?: string; fallbackVersion?: string | null; timeout?: number }) => ToolStatus;
   describePaths: (layout: AppLayout, cwd?: string) => PathEntry[];
   notes: (layout: AppLayout) => string[];
   isManagementCommand: (args: string[]) => boolean;

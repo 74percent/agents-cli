@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import { withLock } from '../dist/core/lock.js';
 import { loadState } from '../dist/core/state.js';
-import { checkLayoutDirectory, createStage, satisfiesNodeRange } from '../dist/core/system.js';
-import { checkLaunchers, cleanupStaging, createContext, ensureLaunchers } from '../dist/services.js';
+import { atomicTempTarget, checkLayoutDirectory, createStage, satisfiesNodeRange, sweepStages } from '../dist/core/system.js';
+import { checkLaunchers, createContext, ensureLaunchers } from '../dist/services.js';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const ctx = createContext();
@@ -16,18 +16,20 @@ if (!ctx.platform.capabilities.manage) throw new Error(`Unsupported platform ${l
 if (process.platform !== 'win32') process.umask(0o077);
 
 // Only replace a recognized manager installation, including on the first deployment.
-function checkExistingLibrary() {
+function checkExistingLibrary(allowTemps = false) {
   checkLayoutDirectory(layout, layout.libDir);
-  if (!fs.existsSync(layout.libDir)) return;
-  const entries = fs.readdirSync(layout.libDir, { withFileTypes: true });
-  if (!entries.length) return;
+  if (!fs.existsSync(layout.libDir)) return [];
+  const update = layout.platform === 'win32' ? 'run-update.cmd' : 'run-update.sh';
+  const files = fs.readdirSync(layout.libDir, { withFileTypes: true });
+  const temps = allowTemps ? files.filter(e => e.isFile() && atomicTempTarget(e.name) === update) : [];
+  const entries = files.filter(e => !temps.includes(e));
   const generatedOnly = entries.every(e => {
     const entry = path.join(layout.libDir, e.name);
     if (e.name === 'assets' && e.isDirectory()) return !fs.readdirSync(entry).length;
     return ['run-update.cmd', 'run-update.sh'].includes(e.name) && e.isFile() &&
       fs.readFileSync(entry, 'utf8').includes('managed by agx');
   });
-  if (generatedOnly) return;
+  if (generatedOnly) return temps;
   const manifest = path.join(layout.libDir, 'package.json');
   const known = new Set([...fs.readdirSync(path.join(source, 'dist')), 'run-update.cmd', 'run-update.sh',
     'package.json', 'package-lock.json', 'assets', 'node_modules']);
@@ -35,13 +37,16 @@ function checkExistingLibrary() {
       JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== 'agx') {
     throw new Error(`Cannot confirm ownership of ${layout.libDir}. Inspect the directory before deploying again.`);
   }
+  return temps;
 }
 
 async function deploy() {
   const state = loadState(layout);
-  checkExistingLibrary();
+  const temps = checkExistingLibrary(true);
   checkLaunchers(ctx, state);
-  cleanupStaging(layout);
+  for (const file of temps) fs.unlinkSync(path.join(layout.libDir, file.name));
+  checkLayoutDirectory(layout, layout.stagingDir);
+  sweepStages(layout.stagingDir, /^deploy-[a-zA-Z0-9]{6}$/);
   const stage = createStage(layout, 'deploy');
   const next = path.join(stage, 'next');
   const previous = path.join(stage, 'previous');
@@ -84,7 +89,7 @@ async function deploy() {
 }
 
 // Check before the lock helper creates any manager directories.
-checkExistingLibrary();
+checkExistingLibrary(true);
 await withLock(layout, { waitMs: 0 }, deploy);
 console.log(`Deployed to ${layout.managedRoot}`);
 console.log(`Entry: ${layout.managedBin('agx')}`);

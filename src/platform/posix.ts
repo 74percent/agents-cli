@@ -9,6 +9,8 @@ import {
   ensureFileContent,
   findExecutable,
   isOwnedNativeSymlink,
+  pathEntries,
+  pathKey,
   shortOutput,
 } from '../core/system.js';
 
@@ -73,34 +75,38 @@ ${PATH_MARKER_END}
 `;
 }
 
+function replaceSymlink(entry: string, target: string): void {
+  const tmp = `${entry}.tmp-${process.pid}-${Date.now()}`;
+  fs.symlinkSync(target, tmp);
+  try { fs.renameSync(tmp, entry); }
+  catch (err) { fs.unlinkSync(tmp); throw err; }
+}
+
 export function createPosixShims(layout: AppLayout) {
   return {
     writeCoreLaunchers() {
       assertManagedLauncher(layout.managedBin('agx'));
       assertManagedLauncher(path.join(layout.libDir, 'run-update.sh'));
-      ensureFileContent(path.join(layout.binDir, 'agx'), buildShellLauncher(null), 0o755, { backupsDir: layout.backupsDir });
-      ensureFileContent(path.join(layout.libDir, 'run-update.sh'), buildRunUpdateScript(layout), 0o755, { backupsDir: layout.backupsDir });
+      ensureFileContent(path.join(layout.binDir, 'agx'), buildShellLauncher(null), 0o755);
+      ensureFileContent(path.join(layout.libDir, 'run-update.sh'), buildRunUpdateScript(layout), 0o755);
     },
     writeToolLauncher(tool: { name: string }) {
       const file = layout.managedBin(tool.name);
       assertManagedLauncher(file);
-      return ensureFileContent(file, buildShellLauncher(tool.name), 0o755, { backupsDir: layout.backupsDir });
+      return ensureFileContent(file, buildShellLauncher(tool.name), 0o755);
     },
-    bindNativeSymlink(tool: { name: string }, target: string, previous?: string) {
-      const entry = layout.managedBin(tool.name);
-      const existing = fs.lstatSync(entry, { throwIfNoEntry: false });
-      if (existing) {
-        if (isOwnedNativeSymlink(entry, target)) return false;
-        assertManagedLauncher(entry, { isNative: true, expectedTarget: previous ?? target });
-      }
-      const tmp = `${entry}.tmp-${process.pid}-${Date.now()}`;
-      try {
-        fs.rmSync(tmp, { force: true });
-        fs.symlinkSync(target, tmp);
-        fs.renameSync(tmp, entry);
-        return true;
-      } catch (err) {
-        fs.rmSync(tmp, { force: true });
+    bindNative(name: string, target: string, previous: string | undefined, commit: () => void) {
+      const entry = layout.managedBin(name);
+      const existing = assertManagedLauncher(entry, { isNative: true, expectedTarget: previous ?? target });
+      if (isOwnedNativeSymlink(entry, target)) return commit();
+      const original = existing && fs.readlinkSync(entry);
+      replaceSymlink(entry, target);
+      try { commit(); }
+      catch (err) {
+        if (isOwnedNativeSymlink(entry, target)) {
+          if (original) replaceSymlink(entry, original);
+          else fs.unlinkSync(entry);
+        }
         throw err;
       }
     },
@@ -153,7 +159,10 @@ export function createPosixProfile(layout: AppLayout) {
         changed = true;
       }
       const cur = process.env.PATH || '';
-      if (!cur.split(path.delimiter).includes(layout.binDir)) process.env.PATH = `${layout.binDir}${path.delimiter}${cur}`;
+      const binKey = pathKey(layout.binDir, layout.platform);
+      if (!pathEntries(cur, layout.platform).some(d => pathKey(d, layout.platform) === binKey)) {
+        process.env.PATH = `${layout.binDir}${path.delimiter}${cur}`;
+      }
       return changed;
     },
     backupShellProfiles() {

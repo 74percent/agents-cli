@@ -9,8 +9,9 @@ import spawn from 'cross-spawn';
 import { adapterByName } from '../dist/adapters/index.js';
 import { acquireLock, LockBusyError } from '../dist/core/lock.js';
 import { loadState, saveState } from '../dist/core/state.js';
+import { pathEntries, pathKey } from '../dist/core/system.js';
 import {
-  buildInfo, buildList, configureProvider, createContext, deployAll, ensureLaunchers, installOrUpdateTool,
+  buildDoctor, buildInfo, buildList, configureProvider, createContext, deployAll, ensureLaunchers, installOrUpdateTool,
   modelStatusForTool, removeCredential, removeTool, runInstallers, saveValidatedCredential, updateTools,
 } from '../dist/services.js';
 
@@ -137,7 +138,71 @@ test('launcher writes refuse unknown files before changing the companion shim', 
     assert.throws(() => ctx.platform.shims.writeToolLauncher({ name: 'codex' }), /Unrecognized launcher/);
     assert.equal(fs.readFileSync(tool, 'utf8'), 'custom tool\n');
     assert.throws(() => removeTool(ctx, 'codex'), /Unrecognized launcher/);
+    if (platform === 'win32') {
+      const [agyCmd, agyPs1] = layout.managedBinVariants('agy');
+      write(agyCmd, '@ECHO off\nREM managed by agx\n"C:\\old\\agy.exe" %*\nEXIT /B %ERRORLEVEL%\n');
+      write(agyPs1, 'custom ps1\n');
+      assert.throws(() => ctx.platform.shims.bindNative('agy', 'C:\\new\\agy.exe', 'C:\\old\\agy.exe', () => {}), /Unrecognized launcher/);
+      assert.match(fs.readFileSync(agyCmd, 'utf8'), /C:\\old\\agy\.exe/);
+      assert.equal(fs.existsSync(layout.backupsDir), false);
+    }
   }
+});
+
+test('PATH checks normalize quotes, trailing slashes, casing, and same-dir .exe/.cmd conflicts', (t) => {
+  assert.equal(pathKey('C:\\Users\\EDY\\.agx\\bin\\', 'win32'), 'c:\\users\\edy\\.agx\\bin');
+  assert.equal(pathKey('"c:/users/edy/.agx/bin"', 'win32'), 'c:\\users\\edy\\.agx\\bin');
+  assert.deepEqual(
+    pathEntries(' ; "C:\\Program Files\\agy\\bin" ; C:\\Tools\\ ; "" ', 'win32'),
+    ['C:\\Program Files\\agy\\bin', 'C:\\Tools\\'],
+  );
+
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  const vendorDir = path.join(layout.home, 'Program Files', 'agy', 'bin');
+  const vendorExe = path.join(vendorDir, 'agy.exe');
+  write(vendorExe, 'vendor');
+  write(layout.managedBin('codex'), '@ECHO off\nREM managed by agx\n');
+  write(layout.managedBin('agy'), `@ECHO off\nREM managed by agx\n"${vendorExe.toUpperCase()}" %*\nEXIT /B %ERRORLEVEL%\n`);
+  layout.env.PATH = `"${layout.binDir.toUpperCase()}${path.sep}";"${vendorDir}${path.sep}"`;
+
+  const state = loadState(layout);
+  assert.equal(buildDoctor(ctx, state).binOnPath, true);
+  assert.deepEqual(buildInfo(ctx, 'codex', { state }).conflicts, []);
+
+  // Case-only difference in Windows launcher target still reports bound: true.
+  const agyBefore = buildInfo(ctx, 'agy', { state });
+  assert.equal(agyBefore.installed, true);
+  assert.equal(agyBefore.bound, true);
+  assert.deepEqual(agyBefore.conflicts, []);
+
+  // Same directory containing both agy.cmd and a rogue agy.exe reports agy.exe as a conflict.
+  const rogueInBin = path.join(layout.binDir, 'agy.exe');
+  write(rogueInBin, 'rogue');
+  assert.deepEqual(buildInfo(ctx, 'agy', { state }).conflicts.map(c => c.path), [rogueInBin]);
+});
+
+test('Windows bindNative attempts all rollbacks even when one restore fails', (t) => {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  const [agyCmd, agyPs1] = layout.managedBinVariants('agy');
+  write(agyCmd, '@ECHO off\nREM managed by agx\n"C:\\old\\agy.exe" %*\nEXIT /B %ERRORLEVEL%\n');
+  write(agyPs1, '# managed by agx\n$t=\'C:\\old\\agy.exe\'\nif ($MyInvocation.ExpectingInput) { $input | & $t @args } else { & $t @args }\nexit $LASTEXITCODE\n');
+  const origRename = fs.renameSync;
+  let commitRan = false;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (commitRan && to === agyPs1) throw new Error('ps1 restore locked');
+    return origRename(from, to);
+  });
+  assert.throws(
+    () => ctx.platform.shims.bindNative('agy', 'C:\\new\\agy.exe', 'C:\\old\\agy.exe', () => {
+      commitRan = true;
+      throw new Error('state write failed');
+    }),
+    /state write failed \(rollback failed: ps1 restore locked\)/,
+  );
+  // Even though .ps1 rollback threw, .cmd rollback still completed back to C:\old\agy.exe.
+  assert.match(fs.readFileSync(agyCmd, 'utf8'), /C:\\old\\agy\.exe/);
 });
 
 test('a missing program stays enrolled after a failed scheduled repair until removal', async (t) => {
@@ -372,11 +437,14 @@ test('native symlinks pointing elsewhere are preserved', { skip: process.platfor
   const { layout } = ctx;
   const state = loadState(layout);
   saveState(layout, state);
-  const other = path.join(layout.home, 'custom');
+  const other = path.join(layout.home, 'custom', 'agy');
+  layout.env.PATH = path.dirname(other);
   write(other, 'keep');
   write(layout.vendorAgyCandidates()[0], 'vendor');
   fs.symlinkSync(other, layout.managedBin('agy'));
   await assert.rejects(installOrUpdateTool('agy', ctx, state, { dryRun: true }), /Unrecognized launcher/);
+  assert.throws(() => removeTool(ctx, 'agy'), /Unrecognized launcher/);
+  fs.unlinkSync(layout.vendorAgyCandidates()[0]);
   assert.throws(() => removeTool(ctx, 'agy'), /Unrecognized launcher/);
   assert.equal(fs.readlinkSync(layout.managedBin('agy')), other);
   assert.equal(loadState(layout).tools.agy, undefined);
@@ -406,9 +474,105 @@ test('a missing native target can be rebound or removed without blocking other u
   await updateTools(ctx, [], { scheduled: true });
   assert.equal(fs.readlinkSync(entry), next);
   assert.equal(loadState(layout).tools.agy.boundTarget, next);
+  assert.equal(loadState(layout).tools.agy.version, null);
+  assert.equal(buildInfo(ctx, 'agy', { state: loadState(layout) }).version, null);
   fs.unlinkSync(next);
   assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
   assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);
+});
+
+test('native discovery ignores aliases of the managed launcher', { skip: process.platform === 'win32' }, async t => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  const vendor = path.join(layout.home, 'agy');
+  const alias = layout.vendorAgyCandidates()[0];
+  write(vendor, '#!/bin/sh\necho 1.0.0\n');
+  await runInstallers(ctx, loadState(layout), [adapterByName('agy')], {});
+  const entry = layout.managedBin('agy');
+  fs.mkdirSync(path.dirname(alias), { recursive: true });
+  fs.symlinkSync(entry, alias);
+  layout.env.PATH = path.dirname(alias);
+  assert.equal(adapterByName('agy').resolveBin(layout), null);
+  const { state } = await updateTools(ctx, [], { scheduled: true });
+  assert.equal(fs.realpathSync(entry), fs.realpathSync(vendor));
+  assert.equal(buildInfo(ctx, 'agy', { state }).program, vendor);
+});
+
+test('native bindings survive PATH changes and a failed refresh can still be removed', async t => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  const name = process.platform === 'win32' ? 'agy.cmd' : 'agy';
+  const old = path.join(layout.home, name);
+  const next = path.join(layout.home, 'other', name);
+  const entries = layout.managedBinVariants('agy');
+  const read = () => entries.map(file => process.platform === 'win32' ? fs.readFileSync(file, 'utf8') : fs.readlinkSync(file));
+  const check = t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0' }));
+  write(old, 'old');
+  const install = () => runInstallers(ctx, loadState(layout), [adapterByName('agy')], {});
+  await install();
+  const original = read();
+  write(next, 'next');
+  layout.env.PATH = path.dirname(next);
+  const refresh = () => updateTools(ctx, [], { scheduled: true });
+  const { state } = await refresh();
+  const info = buildInfo(ctx, 'agy', { state });
+  assert.equal(info.program, old);
+  assert.equal(info.bound, true);
+  assert.equal(info.version, '1.0.0');
+  assert.deepEqual(info.conflicts.map(c => c.path), [next]);
+  assert.equal(buildList(ctx, { state }).find(r => r.tool === 'agy').version, '1.0.0');
+  assert.deepEqual(read(), original);
+  assert.equal(check.mock.callCount(), 1);
+  await install();
+  assert.equal(check.mock.calls.at(-1).arguments[0], old);
+
+  fs.unlinkSync(old);
+  assert.equal(buildInfo(ctx, 'agy', { state }).version, null);
+  const before = loadState(layout).tools.agy;
+  const rename = fs.renameSync;
+  for (const blocked of [layout.stateFile, entries.at(-1)]) {
+    const fault = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === blocked) throw new Error('write failed');
+      return rename(from, to);
+    });
+    const failed = await refresh();
+    fault.mock.restore();
+    assert.equal(failed.results[0].ok, false);
+    assert.match(failed.results[0].detail, /write failed/);
+    assert.deepEqual(read(), original);
+    assert.deepEqual(failed.state.tools.agy, before);
+    assert.deepEqual(loadState(layout).tools.agy, before);
+  }
+  const replacement = await refresh();
+  assert.equal(replacement.state.tools.agy.boundTarget, next);
+  assert.equal(replacement.state.tools.agy.version, null);
+  assert.ok(read().every(text => text.includes(next)));
+  assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
+  for (const file of entries) assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.readFileSync(next, 'utf8'), 'next');
+});
+
+test('a failed first binding leaves no orphaned launchers', async t => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  write(layout.vendorAgyCandidates()[0], 'vendor');
+  const state = loadState(layout);
+  state.tools.agy = { management: 'managed' };
+  saveState(layout, state);
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === layout.stateFile) throw new Error('write failed');
+    return rename(from, to);
+  });
+  const { results } = await updateTools(ctx, [], { scheduled: true });
+  assert.equal(results[0].ok, false);
+  t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0' }));
+  await assert.rejects(runInstallers(ctx, state, [adapterByName('agy')], {}), /write failed/);
+  assert.deepEqual(state.tools.agy, { management: 'managed' });
+  assert.deepEqual(loadState(layout).tools.agy, state.tools.agy);
+  for (const file of layout.managedBinVariants('agy')) {
+    assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined);
+  }
 });
 
 function npmFixture(t) {

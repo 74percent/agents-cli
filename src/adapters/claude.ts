@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppLayout, ToolAdapter } from '../core/contracts.js';
-import { isValidVersion, pathEntry, runVersionCheck, sourceEnvOr } from '../core/system.js';
-import { leadingCommand, isExecutableFile, isManagedBound } from './index.js';
+import { isExecutableFile, isValidVersion, pathEntry, runVersionCheck, sourceEnvOr } from '../core/system.js';
+import { leadingCommand, isManagedBound } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
   'auth', 'update', 'mcp', 'plugin', 'setup-token', 'doctor',

@@ -20,7 +20,7 @@ function createUnsupportedPlatform(layout: AppLayout): PlatformDriver {
       remove: () => false,
     },
     processes: { findUsingPath: () => [] },
-    shims: { writeCoreLaunchers: () => {}, writeToolLauncher: () => false, bindNativeSymlink: () => false },
+    shims: { writeCoreLaunchers: () => {}, writeToolLauncher: () => false, bindNative: () => {} },
     profile: { ensurePath: () => false, backupShellProfiles: () => {} },
     scheduler: { register: () => ({ ok: false, type: 'unsupported', action: 'Unsupported', detail: `Scheduling on ${osName} is not supported` }) },
   };

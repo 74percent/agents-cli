@@ -81,6 +81,10 @@ whose content still matches the expected checksum.
 Tools: `pi`, `opencode`, `codex`, `claude`, `agy`. Providers: `deepseek`, `none`.
 Exit codes: `0` success, `1` operational failure, `2` invalid usage, `130` cancelled prompt.
 
+agx keeps the current agy executable across PATH changes. If it disappears, a
+full update looks for a replacement. The version stays unknown until
+`agx install agy` checks the replacement. `agx remove agy` only unbinds it.
+
 On Linux the agy installer requires glibc, Bash, and either curl or wget. On
 musl systems, agx reports that agy is unsupported and continues managing the other tools.
 

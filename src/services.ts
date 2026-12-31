@@ -16,8 +16,8 @@ interface VerifyResult {
 import { DEFAULT_EFFORT, DEFAULT_MODEL, UPDATE_INTERVAL_HOURS, createLayout, type LayoutOptions } from './core/paths.js';
 import { appendLog, ensureRootDirs, isToolDisabled, isToolManaged, loadState, readLogPath, saveState } from './core/state.js';
 import {
-  assertManagedLauncher, checkLayoutDirectory, checkManagedDirectories, cleanSecretEnv, execAsync,
-  inspectManagedPrefix, isOwnedNativeSymlink, nowIso, pathStatusText, sanitizeDetail, statPath,
+  assertManagedLauncher, atomicTempTarget, checkLayoutDirectory, cleanSecretEnv, execAsync,
+  inspectManagedPrefix, nowIso, pathEntries, pathKey, pathStatusText, sanitizeDetail, statPath, sweepStages,
 } from './core/system.js';
 import { withLock } from './core/lock.js';
 import { createPlatform } from './platform/index.js';
@@ -89,21 +89,16 @@ export async function saveValidatedCredential(
   });
 }
 
-// Older states did not record the link target. Only recognize a known vendor path.
-function nativeTarget(layout: AppLayout, adapter: ToolAdapter, record?: ToolStateRecord) {
-  if (record?.boundTarget) return record.boundTarget;
-  const entry = layout.managedBin(adapter.name);
-  if (record?.management && adapter.name === 'agy') {
-    const known = layout.vendorAgyCandidates().find(file => isOwnedNativeSymlink(entry, file));
-    if (known) return known;
-  }
-  return adapter.resolveBin(layout) ?? undefined;
+function inspectTool(layout: AppLayout, adapter: ToolAdapter, record?: ToolStateRecord) {
+  return adapter.inspect(layout, {
+    inspectOnly: true, boundTarget: adapter.boundTarget?.(layout, record), fallbackVersion: record?.version,
+  });
 }
 
 function checkToolLaunchers(layout: AppLayout, adapter: ToolAdapter, record?: ToolStateRecord): string[] {
   checkLayoutDirectory(layout, layout.binDir);
   const isNative = adapter.kind === 'native' && layout.platform !== 'win32';
-  const expectedTarget = isNative ? nativeTarget(layout, adapter, record) : null;
+  const expectedTarget = isNative ? adapter.boundTarget?.(layout, record) : null;
   return layout.managedBinVariants(adapter.name).filter(entry =>
     assertManagedLauncher(entry, { isNative, expectedTarget }));
 }
@@ -119,6 +114,25 @@ export function checkLaunchers({ layout }: AppContext, state: AppState, targets?
   }
 }
 
+function bindNative(ctx: AppContext, state: AppState, adapter: ToolAdapter, verified?: ToolActionResult) {
+  const { layout, platform } = ctx;
+  const record = state.tools[adapter.name];
+  const previous = adapter.boundTarget?.(layout, record);
+  const target = verified?.program ?? adapter.findVendorEntry?.(layout, previous);
+  if (!target) {
+    appendLog(layout, `${adapter.name} executable missing. Keeping the previous binding.`);
+    return;
+  }
+  const sameTarget = (a?: string, b?: string) => Boolean(a && b && pathKey(a, layout.platform) === pathKey(b, layout.platform));
+  platform.shims.bindNative(adapter.name, target, previous, () => {
+    if (!verified && record.boundTarget === target) return;
+    const version = verified || sameTarget(previous, target) ? record.version : null;
+    const next = { ...record, boundTarget: target, version };
+    saveState(layout, { ...state, tools: { ...state.tools, [adapter.name]: next } });
+    state.tools[adapter.name] = next;
+  });
+}
+
 export function ensureLaunchers(ctx: AppContext, state: AppState, targets: readonly ToolAdapter[] = ADAPTERS): void {
   const active = targets.filter(a => isToolManaged(state.tools[a.name]));
   checkLaunchers(ctx, state, active);
@@ -126,18 +140,8 @@ export function ensureLaunchers(ctx: AppContext, state: AppState, targets: reado
   ensureRootDirs(layout);
   platform.shims.writeCoreLaunchers();
   for (const adapter of active) {
-    const status = adapter.inspect(layout, { inspectOnly: true });
-    if (!status.installed || !status.healthy) continue;
-    if (adapter.kind !== 'native') {
-      platform.shims.writeToolLauncher(adapter);
-    } else if (status.program) {
-      const record = state.tools[adapter.name];
-      platform.shims.bindNativeSymlink(adapter, status.program, nativeTarget(layout, adapter, record));
-      if (layout.platform !== 'win32' && record.boundTarget !== status.program) {
-        record.boundTarget = status.program;
-        saveState(layout, state);
-      }
-    }
+    if (adapter.kind === 'native') bindNative(ctx, state, adapter);
+    else if (adapter.inspect(layout, { inspectOnly: true }).healthy) platform.shims.writeToolLauncher(adapter);
   }
 }
 
@@ -175,43 +179,21 @@ export function ensureUpdateTask(ctx: AppContext, state: AppState, { intervalHou
 
 /** Remove orphaned staging entries and stray atomic-write temp files while holding the update lock. */
 export function cleanupStaging(layout: AppLayout): number {
-  let removed = 0;
+  checkLayoutDirectory(layout, layout.stagingDir);
+  let removed = sweepStages(layout.stagingDir, /^(codex|pi|opencode|agy)-[a-zA-Z0-9]{6}$/);
   const updateScript = path.join(layout.libDir, layout.platform === 'win32' ? 'run-update.cmd' : 'run-update.sh');
   const files = [layout.stateFile, updateScript, ...['agx', ...ADAPTERS.map(a => a.name)].flatMap(layout.managedBinVariants)];
   if (layout.platform !== 'darwin') files.push(layout.credentialFile());
-  const dirs = new Set([layout.stagingDir, ...files.map(file => path.dirname(file))]);
-  for (const dir of dirs) {
+  for (const dir of new Set(files.map(file => path.dirname(file)))) {
     checkLayoutDirectory(layout, dir);
     if (!fs.existsSync(dir)) continue;
     for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, item.name);
-      if (dir === layout.stagingDir) {
-        if (!item.isDirectory() || !/^(codex|pi|opencode|agy|deploy)-[a-zA-Z0-9]{6}$/.test(item.name)) continue;
-        if (!fs.lstatSync(path.join(file, '.agx-stage'), { throwIfNoEntry: false })?.isFile()) continue;
-        if (fs.existsSync(path.join(file, 'previous'))) continue;
-        fs.rmSync(file, { recursive: true });
-      } else {
-        const match = /^(.+)\.tmp-\d+-\d+$/.exec(file);
-        if (!match || !files.includes(match[1]) || !(item.isFile() || item.isSymbolicLink())) continue;
-        fs.unlinkSync(file);
-      }
+      const target = atomicTempTarget(file);
+      if (!target || !files.includes(target)) continue;
+      if (!item.isFile() && !(dir === layout.binDir && item.isSymbolicLink())) continue;
+      fs.unlinkSync(file);
       removed++;
-    }
-  }
-  for (const cDir of [layout.claudeVersionsDir(), path.dirname(layout.claudeVendorEntry())]) {
-    if (!fs.lstatSync(cDir, { throwIfNoEntry: false })?.isDirectory()) continue;
-    try { checkManagedDirectories(cDir, layout.home); } catch { continue; }
-    for (const item of fs.readdirSync(cDir, { withFileTypes: true })) {
-      if (!item.isDirectory() || item.isSymbolicLink()) continue;
-      const file = path.join(cDir, item.name);
-      if (/^\.agx-(?:download|claude)-[a-zA-Z0-9]{6}$/.test(item.name) &&
-          fs.lstatSync(path.join(file, '.agx-stage'), { throwIfNoEntry: false })?.isFile()) {
-        fs.rmSync(file, { recursive: true });
-        removed++;
-      } else if (/^\.agx-previous-[a-zA-Z0-9]{6}$/.test(item.name) && !fs.readdirSync(file).length) {
-        fs.rmdirSync(file);
-        removed++;
-      }
     }
   }
   return removed;
@@ -219,16 +201,20 @@ export function cleanupStaging(layout: AppLayout): number {
 
 export async function runInstallers(ctx: AppContext, state: AppState, adapters: ToolAdapter[], opts: InstallOptions) {
   checkLaunchers(ctx, state, adapters);
-  const run = (adapter: ToolAdapter) => runInstaller(adapter, ctx, state, opts);
-  if (opts.dryRun) return Promise.all(adapters.map(run));
+  if (opts.dryRun) return Promise.all(adapters.map(adapter => runInstaller(adapter, ctx, state, opts)));
   ensureRootDirs(ctx.layout);
   cleanupStaging(ctx.layout);
   const results: ToolActionResult[] = [];
   for (const adapter of adapters) {
-    results.push(await run(adapter));
-    saveState(ctx.layout, state);
+    // Publish a verified native version only after the launcher and state are both in place.
+    const pending = adapter.kind === 'native' ? structuredClone(state) : state;
+    const result = await runInstaller(adapter, ctx, pending, opts);
+    if (adapter.kind === 'native' && result.ok) bindNative(ctx, pending, adapter, result);
+    else saveState(ctx.layout, pending);
+    state.tools[adapter.name] = pending.tools[adapter.name];
+    results.push(result);
   }
-  ensureLaunchers(ctx, state, adapters);
+  ensureLaunchers(ctx, state, adapters.filter(a => a.kind !== 'native'));
   return results;
 }
 
@@ -263,8 +249,12 @@ export async function updateTools(ctx: AppContext, toolNames: string[] = [], opt
   if (!opts.dryRun && !toolNames.length) {
     for (const adapter of ADAPTERS) {
       if (adapter.kind === 'native' && isToolManaged(state.tools[adapter.name])) {
-        try { ensureLaunchers(ctx, state, [adapter]); }
-        catch (err) { appendLog(ctx.layout, `${adapter.name} launcher refresh skipped: ${sanitizeDetail((err as Error).message)}`); }
+        try {
+          checkToolLaunchers(ctx.layout, adapter, state.tools[adapter.name]);
+          bindNative(ctx, state, adapter);
+        } catch (err) {
+          results.push({ tool: adapter.name, action: 'Launcher refresh failed', ok: false, detail: sanitizeDetail((err as Error).message) });
+        }
       }
     }
   }
@@ -276,8 +266,8 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   if (!adapter) throw new Error(`Unknown tool: ${toolName}`);
   const { layout, platform } = ctx;
   const state = loadState(layout);
-  const nativePath = adapter.findVendorEntry?.(layout) || null;
   const prev = state.tools[toolName];
+  const nativePath = adapter.findVendorEntry?.(layout, adapter.boundTarget?.(layout, prev)) || null;
   const ownedEntries = checkToolLaunchers(layout, adapter, prev);
   const pkg = adapter.legacyPkg || adapter.pkg || null;
   const prefix = pkg && inspectManagedPrefix(layout, adapter.name, pkg);
@@ -384,7 +374,7 @@ export function buildInfo(ctx: AppContext, toolName: string, opts: { state?: Par
   if (!adapter) return null;
   const { layout } = ctx;
   const state = opts.state || { tools: {} };
-  const status = adapter.inspect(layout, { inspectOnly: true, fallbackVersion: state.tools?.[adapter.name]?.version });
+  const status = inspectTool(layout, adapter, state.tools?.[adapter.name]);
   const managedEntry = layout.managedBin(adapter.name);
   const st = statPath(managedEntry);
   const removalPending = state.tools?.[adapter.name]?.management === 'removing';
@@ -400,7 +390,7 @@ export function buildInfo(ctx: AppContext, toolName: string, opts: { state?: Par
     program: status.program || adapter.fallbackProgram?.(layout) || null,
     installDir: adapter.installDir(layout),
     paths: adapter.describePaths(layout, opts.cwd || process.cwd()),
-    conflicts: findConflictEntries(adapter, layout).map((c) => ({ path: c.path, realPath: c.realPath, isSymlink: c.isSymlink })),
+    conflicts: findConflictEntries(adapter, layout, status.program).map((c) => ({ path: c.path, realPath: c.realPath, isSymlink: c.isSymlink })),
     login: adapter.loginNote || null,
     notes: adapter.notes(layout),
   };
@@ -432,8 +422,8 @@ export function buildList(ctx: AppContext, opts: { state?: Partial<AppState>; pa
   const { layout } = ctx;
   const state = opts.state || { tools: {} };
   return ADAPTERS.map((adapter) => {
-    const st = adapter.inspect(layout, { inspectOnly: true, fallbackVersion: state.tools?.[adapter.name]?.version });
-    const conflicts = findConflictEntries(adapter, layout);
+    const st = inspectTool(layout, adapter, state.tools?.[adapter.name]);
+    const conflicts = findConflictEntries(adapter, layout, st.program);
     const ts = state.tools?.[adapter.name] || {};
     let status = adapter.kind !== 'npm'
       ? (!st.installed ? 'Not installed' : !st.bound ? 'Installed (unbound)' : st.healthy ? 'Installed' : 'Installed (unhealthy)')
@@ -478,7 +468,7 @@ export function buildDoctor(ctx: AppContext, state?: Partial<AppState> | null) {
     nodeVersion: process.versions.node,
     managedRoot: layout.managedRoot,
     binDir: layout.binDir,
-    binOnPath: (layout.env.PATH || '').split(path.delimiter).includes(layout.binDir),
+    binOnPath: pathEntries(layout.env.PATH, layout.platform).some(d => pathKey(d, layout.platform) === pathKey(layout.binDir, layout.platform)),
     capabilities: platform.capabilities,
     provider: providerById(state?.provider)?.id || null,
     credentials: platform.credentials.status(),

@@ -65,20 +65,80 @@ export function createStage(layout: AppLayout, name: string, parentDir: string =
   return dir;
 }
 
+/** Only sweep marked work directories. Any previous entry may be needed for recovery. */
+export function sweepStages(parent: string, pattern: RegExp): number {
+  if (!fs.existsSync(parent)) return 0;
+  let removed = 0;
+  for (const item of fs.readdirSync(parent, { withFileTypes: true })) {
+    if (!item.isDirectory() || !pattern.test(item.name)) continue;
+    const dir = path.join(parent, item.name);
+    if (!fs.lstatSync(path.join(dir, '.agx-stage'), { throwIfNoEntry: false })?.isFile()) continue;
+    if (fs.lstatSync(path.join(dir, 'previous'), { throwIfNoEntry: false })) continue;
+    fs.rmSync(dir, { recursive: true });
+    removed++;
+  }
+  return removed;
+}
+
+export function atomicTempTarget(file: string): string | undefined {
+  return /^(.+)\.tmp-\d+-\d+$/.exec(file)?.[1];
+}
+
+export function pathKey(p: string, platform: string = process.platform): string {
+  if (platform === 'win32') {
+    const clean = p.replace(/"/g, '').trim();
+    const resolved = /^[A-Za-z]:[\\/]|^\\\\/.test(clean) ? path.win32.resolve(clean) : path.resolve(clean);
+    return resolved.toLowerCase();
+  }
+  return path.resolve(p);
+}
+
+export function pathEntries(pathEnv: string | undefined, platform: string = process.platform): string[] {
+  if (!pathEnv) return [];
+  const sep = platform === 'win32'
+    ? (!pathEnv.includes(';') && !/[A-Za-z]:[\\/]/.test(pathEnv) && pathEnv.includes(':') ? ':' : ';')
+    : (process.platform === 'win32' && /[A-Za-z]:[\\/]/.test(pathEnv) ? ';' : ':');
+  if (platform !== 'win32') return pathEnv.split(sep).filter(Boolean);
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < pathEnv.length; i++) {
+    const ch = pathEnv[i];
+    if (ch === '"' && (inQuotes || pathEnv.indexOf('"', i + 1) !== -1)) {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === sep && !inQuotes) {
+      const clean = cur.replace(/"/g, '').trim();
+      if (clean) out.push(clean);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  const last = cur.replace(/"/g, '').trim();
+  if (last) out.push(last);
+  return out;
+}
+
 export function safeRm(target: string | null | undefined): void {
   if (!target) return;
   try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 
+export function isExecutableFile(candidate: string, platform: string = process.platform): boolean {
+  try {
+    if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function findExecutable(name: string, pathEnv: string = process.env.PATH || '', platform: string = process.platform): string | null {
-  const isWin = platform === 'win32';
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
+  for (const dir of pathEntries(pathEnv, platform)) {
     const candidate = path.join(dir, name);
-    try {
-      if (!isWin) fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return candidate;
-    } catch { /* keep looking */ }
+    if (isExecutableFile(candidate, platform)) return candidate;
   }
   return null;
 }
@@ -180,19 +240,13 @@ export function backupFile(file: string, backupsDir: string, { keep = MAX_BACKUP
   }
 }
 
-export function ensureFileContent(
-  file: string,
-  content: string,
-  mode: number,
-  { backupsDir = null }: { backupsDir?: string | null } = {},
-): boolean {
+export function ensureFileContent(file: string, content: string, mode: number): boolean {
   try {
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) {
       try { fs.chmodSync(file, mode); } catch { /* ignore */ }
       return false;
     }
   } catch { /* rewrite */ }
-  if (backupsDir && fs.existsSync(file)) backupFile(file, backupsDir);
   writeFileAtomic(file, content, mode);
   return true;
 }

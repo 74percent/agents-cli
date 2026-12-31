@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppLayout, ConflictEntry, ToolAdapter, ToolStatus } from '../core/contracts.js';
-import { isOwnedLauncherFile, isOwnedNativeSymlink, isValidVersion } from '../core/system.js';
+import { isExecutableFile, isOwnedLauncherFile, isOwnedNativeSymlink, isValidVersion, pathEntries, pathKey } from '../core/system.js';
 import { piAdapter } from './pi.js';
 import { opencodeAdapter } from './opencode.js';
 import { codexAdapter } from './codex.js';
@@ -35,26 +35,11 @@ export function anyConfigArg(args: string[], predicate: (key: string, value: str
 
 export const isInfoOnlyArgs = (args: string[]): boolean => hasFlag(args, ['--help', '-h', '--version', '-v', '-V']);
 
-export function isExecutableFile(candidate: string, platform: string = process.platform): boolean {
-  try {
-    if (!fs.existsSync(candidate)) return false;
-    if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
-    return fs.statSync(candidate).isFile();
-  } catch {
-    return false;
-  }
-}
-
 export const npmBinPath = (layout: AppLayout, toolName: string, binName: string = toolName): string =>
   path.join(layout.appDir(toolName), 'node_modules', '.bin', binName + (layout.platform === 'win32' ? '.cmd' : ''));
 
 export function isManagedBound(adapter: ToolAdapter, layout: AppLayout): boolean {
-  const entry = layout.managedBin(adapter.name);
-  if (adapter.kind === 'native' && layout.platform !== 'win32') {
-    const vendor = adapter.resolveBin(layout);
-    return Boolean(vendor && isOwnedNativeSymlink(entry, vendor));
-  }
-  return isOwnedLauncherFile(entry);
+  return isOwnedLauncherFile(layout.managedBin(adapter.name));
 }
 
 export function inspectNpmTool(adapter: ToolAdapter, layout: AppLayout): ToolStatus {
@@ -72,14 +57,23 @@ export function inspectNpmTool(adapter: ToolAdapter, layout: AppLayout): ToolSta
   return { tool: adapter.name, installed, healthy, bound: isManagedBound(adapter, layout), version, program: binPath, source: `npm ${adapter.pkg}`, managedEntry: layout.managedBin(adapter.name) };
 }
 
-export function findConflictEntries(adapter: ToolAdapter, layout: AppLayout): ConflictEntry[] {
-  const managed = path.resolve(layout.binDir);
-  const dirs = [layout.binDir, ...(layout.env.PATH || '').split(path.delimiter).filter((d) => d && path.resolve(d) !== managed)];
-  const exts = layout.platform === 'win32' ? ['.cmd', '.exe', '.ps1', ''] : [''];
+export function findConflictEntries(adapter: ToolAdapter, layout: AppLayout, targetBin = adapter.resolveBin(layout)): ConflictEntry[] {
+  const key = (p: string) => pathKey(p, layout.platform);
+  const managed = key(layout.binDir);
+  const dirs = [layout.binDir, ...pathEntries(layout.env.PATH, layout.platform).filter((d) => key(d) !== managed)];
+  const exts = layout.platform === 'win32' ? ['.exe', '.cmd', '.bat', '.ps1', ''] : [''];
+  const managedVariants = new Set(layout.managedBinVariants(adapter.name).map(key));
+  const isConfirmedManaged = (file: string) => {
+    if (!managedVariants.has(key(file))) return false;
+    if (adapter.kind === 'native' && layout.platform !== 'win32') {
+      return Boolean(targetBin && isOwnedNativeSymlink(file, targetBin));
+    }
+    return isOwnedLauncherFile(file);
+  };
   const seenDirs = new Set<string>();
-  const entries: ConflictEntry[] = [];
+  const entries: Array<ConflictEntry & { confirmedManaged: boolean }> = [];
   for (const dir of dirs) {
-    const resolvedDir = path.resolve(dir);
+    const resolvedDir = key(dir);
     if (seenDirs.has(resolvedDir)) continue;
     seenDirs.add(resolvedDir);
     for (const ext of exts) {
@@ -91,25 +85,24 @@ export function findConflictEntries(adapter: ToolAdapter, layout: AppLayout): Co
         if (!st.isFile() && !st.isSymbolicLink()) continue;
         let realPath = candidate;
         try { realPath = fs.realpathSync(candidate); } catch { /* broken */ }
-        entries.push({ path: candidate, realPath, isSymlink: st.isSymbolicLink(), managed: resolvedDir === managed });
-        break;
+        const confirmedManaged = isConfirmedManaged(candidate);
+        entries.push({ path: candidate, realPath, isSymlink: st.isSymbolicLink(), managed: confirmedManaged, confirmedManaged });
       } catch { /* skip */ }
     }
   }
-  const managedPath = path.resolve(layout.managedBin(adapter.name));
-  const managedReal = entries.find((e) => path.resolve(e.path) === managedPath)?.realPath || null;
-  const targetBin = adapter.resolveBin(layout);
-  let targetReal: string | null = null;
+  const managedRealKeys = new Set(entries.filter((e) => e.confirmedManaged && e.realPath).map((e) => key(e.realPath)));
+  let targetRealKey: string | null = null;
   if (targetBin && fs.existsSync(targetBin)) {
-    try { targetReal = fs.realpathSync(targetBin); } catch { targetReal = path.resolve(targetBin); }
+    try { targetRealKey = key(fs.realpathSync(targetBin)); } catch { targetRealKey = key(targetBin); }
   }
   const seen = new Set<string>();
   return entries.filter((e) => {
-    if (path.resolve(e.path) === managedPath || (e.realPath && seen.has(e.realPath))) return false;
-    if (e.realPath && (e.realPath === targetReal || e.realPath === managedReal)) return false;
-    seen.add(e.realPath || e.path);
+    if (e.confirmedManaged) return false;
+    const realKey = e.realPath ? key(e.realPath) : null;
+    if (realKey && (seen.has(realKey) || realKey === targetRealKey || managedRealKeys.has(realKey))) return false;
+    seen.add(realKey || key(e.path));
     return true;
-  });
+  }).map(({ confirmedManaged: _cm, ...rest }) => rest);
 }
 
 export const ADAPTERS: ToolAdapter[] = [piAdapter, opencodeAdapter, codexAdapter, claudeAdapter, agyAdapter];

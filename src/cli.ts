@@ -184,7 +184,7 @@ async function runCli(argv = process.argv.slice(2)) {
       for (const r of deploy.results) {
         const a = adapterByName(r.tool)!;
         console.log(`  ${a.title.padEnd(12)} ${r.action} ${r.version || ''}${r.detail ? ` — ${r.detail}` : ''}\n    Model: ${modelStatusForTool(a.name, state, storage ? keyRes.available : undefined)}`);
-        const conflicts = findConflictEntries(a, ctx.layout);
+        const conflicts = findConflictEntries(a, ctx.layout, r.program);
         if (conflicts.length) console.log('    Other entries retained:', conflicts.map((c) => c.path).join(', '));
       }
       console.log(`\nAutomatic updates: ${deploy.task.detail}\nCredential storage: ${storage?.detail || 'Not checked'}`);

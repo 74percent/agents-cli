@@ -1,25 +1,46 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppLayout, ToolAdapter } from '../core/contracts.js';
-import { findDbFiles, pathEntry, runVersionCheck } from '../core/system.js';
-import { isExecutableFile, isManagedBound } from './index.js';
+import type { AppLayout, ToolAdapter, ToolStateRecord } from '../core/contracts.js';
+import { findDbFiles, isExecutableFile, isOwnedNativeSymlink, isOwnedWindowsLauncher, pathEntries, pathEntry, pathKey, runVersionCheck } from '../core/system.js';
 
-export function findVendorAgy(layout: AppLayout): string | null {
-  const managed = path.resolve(layout.managedBin('agy'));
-  const isWin = layout.platform === 'win32';
-  for (const candidate of layout.vendorAgyCandidates()) {
-    if (!isExecutableFile(candidate, layout.platform)) continue;
-    if (path.resolve(candidate) === managed) continue;
-    return candidate;
+function realPath(file: string): string | undefined {
+  try { return fs.realpathSync(file); } catch { return undefined; }
+}
+
+// Older installations only recorded the target in the launcher itself.
+function agyTarget(layout: AppLayout, record?: ToolStateRecord): string | undefined {
+  if (record?.boundTarget) return record.boundTarget;
+  const entry = layout.managedBin('agy');
+  if (layout.platform !== 'win32') {
+    return layout.vendorAgyCandidates().find(file =>
+      isOwnedNativeSymlink(entry, file) && (record?.management || isExecutableFile(file, layout.platform)));
   }
-  const exts = isWin ? ['.exe', '.cmd', ''] : [''];
-  for (const dir of (layout.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    if (path.resolve(dir) === path.resolve(layout.binDir)) continue;
-    for (const ext of exts) {
-      const candidate = path.join(dir, `agy${ext}`);
-      if (isExecutableFile(candidate, layout.platform)) return candidate;
-    }
+  return windowsTarget(entry);
+}
+
+function windowsTarget(entry: string): string | undefined {
+  if (!isOwnedWindowsLauncher(entry)) return undefined;
+  return /^"([^"]+)" %\*$/m.exec(fs.readFileSync(entry, 'utf8'))?.[1];
+}
+
+export function findVendorAgy(layout: AppLayout, boundTarget?: string): string | null {
+  const key = (p: string) => pathKey(p, layout.platform);
+  const isAbs = (p: string) => layout.platform === 'win32' ? (path.win32.isAbsolute(p) || path.isAbsolute(p)) : path.isAbsolute(p);
+  const entry = layout.managedBin('agy');
+  const entryKey = key(entry);
+  const binKey = key(layout.binDir);
+  const managed = realPath(entry);
+  const managedKey = managed ? key(managed) : undefined;
+  const exts = layout.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
+  const paths = pathEntries(layout.env.PATH, layout.platform).filter(dir => isAbs(dir) && key(dir) !== binKey);
+  const candidates = [boundTarget, ...layout.vendorAgyCandidates(),
+    ...paths.flatMap(dir => exts.map(ext => path.join(dir, 'agy' + ext)))];
+  for (const file of candidates) {
+    if (!file || !isAbs(file) || key(file) === entryKey || !isExecutableFile(file, layout.platform)) continue;
+    const real = realPath(file);
+    // A PATH alias through our launcher would become a loop after the swap.
+    if (!real || (key(real) === managedKey && !isOwnedNativeSymlink(entry, file))) continue;
+    return file;
   }
   return null;
 }
@@ -35,35 +56,29 @@ export const agyAdapter: ToolAdapter = {
   versionArgs: ['--version'],
 
   resolveBin: findVendorAgy,
+  boundTarget: agyTarget,
   findVendorEntry: findVendorAgy,
   installDir: () => null,
 
   inspect(layout, opts = {}) {
-    const vendor = findVendorAgy(layout);
-    if (!vendor) {
-      return {
-        tool: 'agy',
-        installed: false,
-        healthy: false,
-        bound: isManagedBound(agyAdapter, layout),
-        version: null,
-        program: null,
-        source: 'Native installation (vendor updates)',
-        managedEntry: layout.managedBin('agy'),
-      };
-    }
-    const check = opts.inspectOnly
-      ? { ok: true, version: null }
-      : runVersionCheck(vendor, agyAdapter.versionArgs, { timeout: opts.timeout ?? 7000 });
+    const key = (p: string) => pathKey(p, layout.platform);
+    const vendor = findVendorAgy(layout, opts.boundTarget);
+    const managedEntry = layout.managedBin('agy');
+    const check = vendor && !opts.inspectOnly
+      ? runVersionCheck(vendor, agyAdapter.versionArgs, { timeout: opts.timeout ?? 7000 })
+      : { ok: Boolean(vendor), version: null };
+    const winTarget = layout.platform === 'win32' ? windowsTarget(managedEntry) : undefined;
+    const sameVendor = (other?: string) => Boolean(vendor && other && key(other) === key(vendor));
     return {
       tool: 'agy',
-      installed: true,
+      installed: Boolean(vendor),
       healthy: check.ok,
-      bound: isManagedBound(agyAdapter, layout),
-      version: check.version || opts.fallbackVersion || null,
+      bound: Boolean(vendor && (layout.platform === 'win32'
+        ? sameVendor(winTarget) : isOwnedNativeSymlink(managedEntry, vendor))),
+      version: check.version || (sameVendor(opts.boundTarget) ? opts.fallbackVersion : null) || null,
       program: vendor,
       source: 'Native installation (vendor updates)',
-      managedEntry: layout.managedBin('agy'),
+      managedEntry,
     };
   },
 
@@ -100,12 +115,6 @@ export const agyAdapter: ToolAdapter = {
 
   loginNote: 'Uses vendor authentication. Sign in with agy login.',
   notes: () => [],
-  fallbackProgram(layout) {
-    for (const c of layout.vendorAgyCandidates()) {
-      if (fs.existsSync(c)) return c;
-    }
-    return null;
-  },
   isManagementCommand: () => false,
   applyAntiAutoUpdateEnv: () => {},
   prepareProviderLaunch: null,

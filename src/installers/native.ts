@@ -10,12 +10,16 @@ export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppC
   const { layout, platform, state } = ctx;
   const isWin = layout.platform === 'win32';
   const url = isWin ? adapter.installerUrlWin32 : adapter.installerUrl;
-  const installed = adapter.inspect(layout, { inspectOnly: Boolean(opts.dryRun), fallbackVersion: state.tools?.[adapter.name]?.version });
+  const record = state.tools[adapter.name];
+  const installed = adapter.inspect(layout, {
+    inspectOnly: Boolean(opts.dryRun), fallbackVersion: record?.version,
+    boundTarget: adapter.boundTarget?.(layout, record),
+  });
   if (installed.installed && !installed.healthy) return { tool: adapter.name, ok: false, action: 'Failed', detail: 'Existing vendor entry failed its version check.' };
   if (installed.installed) {
     recordToolState(state, adapter.name, { version: installed.version || null, source: installed.source, lastResult: 'Vendor managed (detected)' });
     if (!opts.dryRun && !opts.scheduled) appendLog(layout, `${adapter.name} reused, vendor managed: ${installed.version || 'unknown'}`);
-    return { tool: adapter.name, ok: true, action: 'Reused', version: installed.version || null, detail: 'Native installation, vendor updates' };
+    return { tool: adapter.name, ok: true, action: 'Reused', program: installed.program ?? undefined, version: installed.version || null, detail: 'Native installation, vendor updates' };
   }
   if (!isWin && !opts.scriptPath) {
     if (layout.platform === 'linux' && isMuslLinux()) {
@@ -51,7 +55,7 @@ export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppC
     if (!check.installed || !check.healthy) throw new Error(`${adapter.name} installed but version check failed`);
     recordToolState(state, adapter.name, { version: check.version || null, source: check.source, lastResult: 'Installed (native)' });
     appendLog(layout, `${adapter.name} installed: ${check.version || 'unknown'}`);
-    return { tool: adapter.name, ok: true, action: 'Installed', version: check.version || null, detail: 'Native installation, vendor updates' };
+    return { tool: adapter.name, ok: true, action: 'Installed', program: check.program ?? undefined, version: check.version || null, detail: 'Native installation, vendor updates' };
   } catch (err) {
     const msg = sanitizeDetail((err as Error).message);
     recordToolState(state, adapter.name, { lastResult: `failed: ${msg}` });

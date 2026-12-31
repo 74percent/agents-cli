@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { downloadFile } from '../dist/core/http.js';
+import { downloadFile, httpRequest } from '../dist/core/http.js';
 import { createProgress } from '../dist/progress.js';
 
 test('interactive progress refreshes in place, fits the terminal and stops cleanly', t => {
@@ -93,4 +95,89 @@ test('download progress counts file bytes and ignores compressed transfer length
   ]);
   await assert.rejects(download(7), /Size mismatch/);
   assert.equal(fs.existsSync(file), false);
+});
+
+function captureBackoff(t) {
+  const delays = [];
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms === 2000 || ms === 5000) {
+      delays.push(ms);
+      return schedule(fn, 0, ...args);
+    }
+    return schedule(fn, ms, ...args);
+  });
+  return delays;
+}
+
+test('downloads restart cleanly after a partial stream and a temporary HTTP error', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agx-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'download');
+  const delays = captureBackoff(t);
+  const notices = [];
+  const bytes = [];
+  let calls = 0;
+  let partial;
+  const server = http.createServer((_, res) => {
+    calls++;
+    if (calls === 1) {
+      partial = res;
+      res.write('bad');
+    } else if (calls === 2) res.writeHead(503).end();
+    else res.end('good');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const result = await downloadFile(`http://127.0.0.1:${server.address().port}/tool`, file, {
+    expectedSize: 4,
+    timeout: 3000,
+    onRetry: (...args) => {
+      assert.equal(fs.existsSync(file), false);
+      notices.push(args);
+    },
+    onProgress: n => {
+      bytes.push(n);
+      if (calls === 1) partial.destroy();
+    },
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [2000, 5000]);
+  assert.deepEqual(notices, [
+    [2, 2],
+    [3, 5],
+  ]);
+  assert.deepEqual(bytes, [3, 4]);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'good');
+  assert.deepEqual(result, { size: 4, sha256: createHash('sha256').update('good').digest('hex') });
+});
+
+test('GET gets a fresh timeout per attempt and stops after three attempts', async t => {
+  const delays = captureBackoff(t);
+  const signals = new Set();
+  t.mock.method(globalThis, 'fetch', async (_, { signal }) => {
+    signals.add(signal);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  });
+  await assert.rejects(httpRequest('https://example.test/latest', { timeout: 5 }), /timed out/);
+  assert.equal(signals.size, 3);
+  assert.deepEqual(delays, [2000, 5000]);
+});
+
+test('permanent errors, validation failures and model requests are never retried', async t => {
+  const delays = captureBackoff(t);
+  const url = 'https://example.test/test';
+  const responses = [404, 200, 503, 0];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    const status = responses.shift();
+    if (!status) throw new TypeError('terminated');
+    return new Response('too long', { status });
+  });
+  assert.equal((await httpRequest(url)).status, 404);
+  await assert.rejects(httpRequest(url, { maxBytes: 1 }), /too large/);
+  const post = { method: 'POST', body: '{}' };
+  assert.equal((await httpRequest(url, post)).status, 503);
+  await assert.rejects(httpRequest(url, post), /terminated/);
+  assert.equal(fetch.mock.callCount(), 4);
+  assert.deepEqual(delays, []);
 });

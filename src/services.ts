@@ -9,6 +9,7 @@ import type {
   PathEntry,
   PlatformDriver,
   Progress,
+  ProviderProfile,
   SchedulerResult,
   ToolActionResult,
   ToolAdapter,
@@ -198,6 +199,10 @@ export async function installOrUpdateTool(
   return runInstaller(adapter, ctx, state, opts);
 }
 
+export function installationCompleted(result: ToolActionResult) {
+  return result.ok && !result.action.startsWith('Deferred') && result.action !== 'Skipped';
+}
+
 async function runInstaller(adapter: ToolAdapter, ctx: AppContext, state: AppState, opts: InstallOptions) {
   const execCtx = { ...ctx, state: opts.dryRun ? structuredClone(state) : state };
   const install =
@@ -206,11 +211,21 @@ async function runInstaller(adapter: ToolAdapter, ctx: AppContext, state: AppSta
       : adapter.kind === 'official'
         ? installOrUpdateOfficialClaude
         : installOrUpdateNpm;
+  const previousVersion = state.tools[adapter.name]?.version;
   const result = await install(adapter, execCtx, opts);
   if (!opts.dryRun) {
     const record = (state.tools[adapter.name] ??= {});
+    const completed = installationCompleted(result);
+    const replaced = completed && !result.action.startsWith('Reused');
+    if (
+      record.verification &&
+      (replaced ||
+        previousVersion !== record.version ||
+        (!completed && !inspectTool(ctx.layout, adapter, record).healthy))
+    ) {
+      delete record.verification;
+    }
     // Preserve a previous opt-out until an explicit reinstall completes.
-    const completed = result.ok && !result.action.startsWith('Deferred');
     if (completed || !isToolDisabled(record)) {
       const unverified = adapter.kind === 'official' && !record.managedVersion && adapter.findVendorEntry?.(ctx.layout);
       if (unverified) delete record.management;
@@ -422,18 +437,23 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   return result;
 }
 
+function modelCheck(name: string, state: Partial<AppState> | null | undefined, provider: ProviderProfile) {
+  const model = state?.defaultModel || provider.defaultModel || DEFAULT_MODEL;
+  const effort = state?.reasoningEffort || provider.defaultEffort || DEFAULT_EFFORT;
+  const saved = state?.tools?.[name]?.verification;
+  const verification =
+    saved?.provider === provider.id && saved.configuredModel === model && saved.configuredEffort === effort
+      ? saved
+      : null;
+  return { model, effort, verification };
+}
+
 export function modelStatusForTool(toolName: string, state?: Partial<AppState> | null, hasKey?: boolean): string {
   if (toolName === 'agy') return 'Uses vendor authentication. Run agy login to sign in.';
   const provider = providerById(state?.provider);
   if (!provider || !provider.requiresCredential) return 'No managed provider configured (pure CLI management mode).';
-  const model = state?.defaultModel || provider.defaultModel || DEFAULT_MODEL;
-  const effort = state?.reasoningEffort || provider.defaultEffort || DEFAULT_EFFORT;
+  const { model, effort, verification: v } = modelCheck(toolName, state, provider);
   if (hasKey === false) return `Unverified (configured: ${model} / ${effort}, ${provider.title} key unavailable)`;
-  const saved = state?.tools?.[toolName]?.verification;
-  const v =
-    saved?.provider === provider.id && saved.configuredModel === model && saved.configuredEffort === effort
-      ? saved
-      : null;
   if (v?.status === 'passed') {
     const describe = (field: string, reported: string | null, configured: string) =>
       reported ? `reported ${field}: ${reported}` : `configured ${field}: ${configured}`;
@@ -490,12 +510,26 @@ export async function verifyOneTool(
   }
 }
 
-export async function verifyAllTools(ctx: AppContext, state: AppState, progress?: Progress): Promise<VerifyResult[]> {
+export async function verifyInstalledTools(
+  ctx: AppContext,
+  state: AppState,
+  installs: ToolActionResult[],
+  progress?: Progress,
+): Promise<VerifyResult[]> {
   const results: VerifyResult[] = [];
-  const targets = ADAPTERS.filter(a => a.kind !== 'native' && !isToolDisabled(state.tools[a.name]));
-  const provider = providerById(state.provider)?.title ?? state.provider;
+  const provider = providerById(state.provider);
+  if (!provider?.requiresCredential) return results;
+  const targets = ADAPTERS.filter(a => {
+    if (a.kind === 'native' || !isToolManaged(state.tools[a.name])) return false;
+    if (!installs.some(r => r.tool === a.name && installationCompleted(r))) return false;
+    if (modelCheck(a.name, state, provider).verification?.status === 'passed') return false;
+    const status = inspectTool(ctx.layout, a, state.tools[a.name]);
+    return status.healthy && status.bound;
+  });
   for (const adapter of targets) {
-    progress?.(`[${results.length + 1}/${targets.length}] Checking ${provider} connectivity with ${adapter.title}`);
+    progress?.(
+      `[${results.length + 1}/${targets.length}] Checking ${provider.title} connectivity with ${adapter.title}`,
+    );
     const r = await verifyOneTool(adapter, ctx);
     results.push(r);
     state.tools[adapter.name] = {
@@ -575,7 +609,7 @@ export function renderInfo(info: NonNullable<ReturnType<typeof buildInfo>>): str
     ...(info.login ? [`  Login          ${info.login}`] : []),
     ...info.notes.map(n => `  Note           ${n}`),
     ...(info.shadowedBy ? [`  PATH selects   ${info.shadowedBy} (bypasses the agx launcher)`] : []),
-    ...(others.length ? [`  PATH conflict  ${others.map(c => c.path).join(', ')}`] : []),
+    ...(others.length ? [`  Other entries  ${others.map(c => c.path).join(', ')}`] : []),
   ];
   const labelWidth = Math.max(...info.paths.map(e => e.label.length)) + 2;
   const cats = new Set(info.paths.map(e => e.category));
@@ -601,7 +635,6 @@ export function buildList(ctx: AppContext, opts: { state?: Partial<AppState>; pa
     if (ts.management === 'removing') status = 'Removal pending';
     else if (isToolDisabled(ts)) status = st.installed ? 'Unbound' : 'Removed';
     if (shadowedBy) status += ' (launcher bypassed)';
-    else if (conflicts.length) status += ' (PATH conflict)';
     const lastResult =
       adapter.kind === 'native' && st.installed && !isToolDisabled(ts)
         ? 'Vendor updates'
@@ -687,6 +720,7 @@ export function buildDoctor(ctx: AppContext, state?: Partial<AppState> | null) {
 }
 
 export function renderDoctor(r: ReturnType<typeof buildDoctor>): string {
+  const bypassed = r.conflicts.filter(c => c.shadowedBy);
   return [
     `Platform       ${r.platform} (${r.arch})`,
     `Node.js        v${r.nodeVersion}`,
@@ -700,13 +734,8 @@ export function renderDoctor(r: ReturnType<typeof buildDoctor>): string {
     `Staging items  ${r.stagingCount}`,
     `Backups        ${r.backupCount}`,
     `Log file       ${r.logFile}`,
-    ...(r.conflicts.length
-      ? [
-          'PATH conflicts:',
-          ...r.conflicts.map(
-            c => `  ${c.tool}: ${c.paths.join(', ')}${c.shadowedBy ? ' (first entry bypasses the agx launcher)' : ''}`,
-          ),
-        ]
+    ...(bypassed.length
+      ? ['PATH conflicts:', ...bypassed.map(c => `  ${c.tool}: ${c.shadowedBy} bypasses the agx launcher`)]
       : []),
   ].join('\n');
 }

@@ -1,5 +1,14 @@
 # Troubleshooting
 
+## A download was interrupted
+
+agx retries interrupted downloads, timeouts, and temporary HTTP errors after
+2 seconds and then 5 seconds. Each attempt starts from the beginning. A size
+or checksum mismatch stops the installation. agx never retries model requests.
+
+If setup still fails, open a new terminal and run the suggested command, such
+as `agx install claude`. Setup skips model checks for failed installations.
+
 ## The shell finds a different installation
 
 Open a new terminal after `agx init`. Compare `agx info codex` with
@@ -9,6 +18,8 @@ and open a new terminal. On Linux and macOS, setup moves its marked block after
 other profile commands and puts `~/.agx/bin` first. On Windows it reorders the
 user PATH only. System PATH entries, aliases, and shell functions may still take
 precedence. Check the command in the affected shell. agx leaves vendor files intact.
+Lower-priority commands appear under `Other entries` in `agx info <tool>`.
+They do not trigger a PATH warning.
 
 If PowerShell blocks a script, use `agx.cmd` explicitly. Before PATH setup,
 run `& "$HOME\.agx\bin\agx.cmd" list` in PowerShell.

@@ -28,7 +28,13 @@ import {
   semverCompare,
   shortOutput,
 } from '../core/system.js';
-import { checkInUseDeferred, recordInstallFailure, recordNetworkFailure, replaceInstallation } from './common.js';
+import {
+  checkInUseDeferred,
+  recordInstallFailure,
+  recordNetworkFailure,
+  retryNotice,
+  replaceInstallation,
+} from './common.js';
 
 interface NpmMeta {
   name?: string;
@@ -151,7 +157,10 @@ export async function installOrUpdateNpm(
       layout.env.NPM_CONFIG_REGISTRY ||
       'https://registry.npmjs.org'
     ).replace(/\/+$/, '');
-    const meta = await fetchJson<NpmMeta>(`${base}/${encodeURIComponent(pkg)}`, { timeout: 30_000 });
+    const meta = await fetchJson<NpmMeta>(`${base}/${encodeURIComponent(pkg)}`, {
+      timeout: 30_000,
+      onRetry: retryNotice(adapter.title, opts),
+    });
     const tag = meta['dist-tags']?.latest;
     if (!isValidVersion(tag)) throw new Error('Missing or invalid npm latest tag');
     const vm = meta.versions?.[tag];

@@ -4,7 +4,7 @@ import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import { checkManager, deployManager, manager } from './deploy.js';
 import type { AppContext, ProviderProfile, ToolActionResult } from './core/contracts.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './core/paths.js';
-import { appendLog, loadState, saveState } from './core/state.js';
+import { appendLog, loadState } from './core/state.js';
 import { LockBusyError, withLock } from './core/lock.js';
 import { createProgress } from './progress.js';
 import { nowIso } from './core/system.js';
@@ -17,6 +17,7 @@ import {
   configureProvider,
   createContext,
   deployAll,
+  installationCompleted,
   modelStatusForTool,
   removeCredential,
   removeTool,
@@ -26,7 +27,7 @@ import {
   runInstallers,
   saveValidatedCredential,
   updateTools,
-  verifyAllTools,
+  verifyInstalledTools,
 } from './services.js';
 
 const HELP = `agx — manage local coding CLIs
@@ -280,8 +281,7 @@ async function runCli(argv = process.argv.slice(2)) {
       });
       let verified = true;
       if (!dryRun && provider.requiresCredential && keyRes.changed && keyRes.available) {
-        verified = (await verifyAllTools(ctx, state, progress?.update)).every(r => r.ok);
-        saveState(ctx.layout, state);
+        verified = (await verifyInstalledTools(ctx, state, deploy.results, progress?.update)).every(r => r.ok);
       }
       return { state, deploy, verified };
     }).finally(() => progress?.stop());
@@ -289,19 +289,26 @@ async function runCli(argv = process.argv.slice(2)) {
     for (const r of deploy.results) {
       const a = adapterByName(r.tool)!;
       console.log('  ' + formatAction(r));
+      if (dryRun || !installationCompleted(r)) continue;
       if (provider.requiresCredential || a.kind === 'native')
         console.log('    Model:', modelStatusForTool(a.name, state, storage ? keyRes.available : undefined));
-      const { conflicts } = inspectCommandPath(a, ctx.layout, r.program);
-      if (conflicts.length) console.log('    Other entries retained:', conflicts.map(c => c.path).join(', '));
+      const { shadowedBy } = inspectCommandPath(a, ctx.layout, r.program);
+      if (shadowedBy) console.log(`    Warning: ${shadowedBy} bypasses the agx launcher.`);
     }
     console.log(`\nAutomatic updates: ${deploy.task.detail}`);
     if (storage) console.log(`Credential storage: ${storage.detail}`);
-    process.exitCode = deploy.results.every(r => r.ok) && deploy.task.ok && !keyRes.saveFailed && verified ? 0 : 1;
+    const failed = deploy.results.filter(r => !r.ok);
+    const setupError = !deploy.task.ok || keyRes.saveFailed || !verified;
+    process.exitCode = failed.length || setupError ? 1 : 0;
     if (!dryRun) {
       if (deploy.pathChanged) console.log('Open a new terminal to use the updated PATH.');
-      console.log(
-        process.exitCode ? 'Setup incomplete. Run agx doctor for details.' : 'Ready. Run agx list to see your tools.',
-      );
+      if (failed.length) {
+        const count = deploy.results.filter(installationCompleted).length;
+        console.log(`\nSetup incomplete. ${count} of ${deploy.results.length} tools installed. Retry with:`);
+        for (const r of failed) console.log(`  agx install ${r.tool}`);
+      }
+      if (setupError) console.log('Run agx doctor for details.');
+      if (!process.exitCode) console.log('Ready. Run agx list to see your tools.');
     }
     return;
   }
@@ -310,11 +317,29 @@ async function runCli(argv = process.argv.slice(2)) {
     const { values, positionals } = parse(rest, { 'dry-run': { type: 'boolean' } });
     if (positionals.length !== 1) fail('Usage: agx install <tool> [--dry-run]', 2);
     const adapter = mustAdapter(positionals[0]);
-    await runLocked(ctx, INSTALL_WAIT_MS, Boolean(values['dry-run']), async () => {
+    const dryRun = Boolean(values['dry-run']);
+    await runLocked(ctx, INSTALL_WAIT_MS, dryRun, async () => {
       const state = loadState(ctx.layout);
-      const [r] = await runInstallers(ctx, state, [adapter], { dryRun: Boolean(values['dry-run']) });
+      const progress = dryRun ? undefined : createProgress();
+      const [r] = await runInstallers(ctx, state, [adapter], { dryRun, progress: progress?.update }).finally(() =>
+        progress?.stop(),
+      );
       console.log(formatAction(r));
       if (!r.ok) process.exitCode = 1;
+      if (dryRun || !installationCompleted(r) || adapter.kind === 'native') return;
+      const provider = providerById(state.provider);
+      if (!provider?.requiresCredential) return;
+      try {
+        if (!ctx.platform.credentials.read(provider.id)?.key) return;
+      } catch {
+        console.error('Model check skipped. Run agx auth status to check credential storage.');
+        return;
+      }
+      const [check] = await verifyInstalledTools(ctx, state, [r], message => console.error(message + '...'));
+      if (check) {
+        console.log('Model:', modelStatusForTool(r.tool, state, true));
+        if (!check.ok) process.exitCode = 1;
+      }
     });
     return;
   }

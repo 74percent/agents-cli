@@ -29,6 +29,7 @@ import {
   checkInUseDeferred,
   recordInstallFailure,
   recordNetworkFailure,
+  retryNotice,
   replaceInstallation,
   RollbackError,
 } from './common.js';
@@ -107,10 +108,11 @@ function platformKey(platform: string = process.platform, arch: string = process
   throw new Error(`Unsupported platform: ${platform} ${arch}`);
 }
 
-async function releaseManifest(version: string, platform: string) {
+async function releaseManifest(version: string, platform: string, onRetry: ReturnType<typeof retryNotice>) {
   type Release = { binary?: string; size?: number; checksum?: string };
   const manifest = await fetchJson<{ platforms?: Record<string, Release> }>(`${BASE}/${version}/manifest.json`, {
     maxBytes: 2 * 1024 * 1024,
+    onRetry,
   });
   const release = manifest.platforms?.[platform];
   if (!release) throw new Error(`Release manifest missing platform ${platform}`);
@@ -192,6 +194,7 @@ export async function installOrUpdateOfficialClaude(
   opts: InstallOptions = {},
 ): Promise<ToolActionResult> {
   const { layout, platform, state } = ctx;
+  const onRetry = retryNotice(adapter.title, opts);
   const previous = state.tools?.claude;
   const versionsDir = layout.claudeVersionsDir();
   checkManagedDirectories(versionsDir, layout.home);
@@ -221,7 +224,7 @@ export async function installOrUpdateOfficialClaude(
 
   let latest: string;
   try {
-    latest = (await fetchText(`${BASE}/latest`, { maxBytes: 4096 })).trim();
+    latest = (await fetchText(`${BASE}/latest`, { maxBytes: 4096, onRetry })).trim();
     if (!isValidVersion(latest) || !/^\d+\.\d+\.\d+$/.test(latest))
       throw new Error(`Invalid release version: ${latest.slice(0, 40)}`);
   } catch (err) {
@@ -272,7 +275,7 @@ export async function installOrUpdateOfficialClaude(
       const version = ownership.managedVersion;
       if (version && /^\d+\.\d+\.\d+$/.test(version) && !ownership.managedSha256) {
         try {
-          ownership.managedSha256 = (await releaseManifest(version, pk)).checksum;
+          ownership.managedSha256 = (await releaseManifest(version, pk, onRetry)).checksum;
         } catch (err) {
           throw new Error(
             `Cannot verify Claude ${version} against its official manifest. Left intact. ${(err as Error).message}`,
@@ -328,7 +331,7 @@ export async function installOrUpdateOfficialClaude(
       };
     }
 
-    const pm = await releaseManifest(latest, pk);
+    const pm = await releaseManifest(latest, pk, onRetry);
     staging = createStage(layout, '.agx-download', versionsDir);
     const stagedBin = path.join(staging, path.basename(layout.claudeVendorEntry()));
     const binName = pm.binary || (layout.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -336,6 +339,7 @@ export async function installOrUpdateOfficialClaude(
     if (opts.progress) opts.progress(message);
     else if (!opts.scheduled) process.stderr.write(`${message}...\n`);
     const dl = await downloadFile(`${BASE}/${latest}/${pk}/${binName}`, stagedBin, {
+      onRetry,
       expectedSize: typeof pm.size === 'number' ? pm.size : null,
       onProgress: (received, total) => opts.progress?.(message, received, total),
     });

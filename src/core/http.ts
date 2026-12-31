@@ -15,6 +15,7 @@ export interface RequestOptions {
   timeout?: number;
   maxBytes?: number;
   redirects?: number;
+  onRetry?: (attempt: number, seconds: number) => void;
 }
 
 function assertHttpUrl(raw: string): URL {
@@ -63,15 +64,52 @@ async function fetchFollowingRedirects(
   }
 }
 
+const RETRY_DELAYS = [2, 5];
+const TRANSIENT_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+function interrupted(error: unknown): boolean {
+  const err = error as NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException };
+  const code = err?.cause?.code ?? err?.code;
+  return code
+    ? /^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|EPIPE|ENETUNREACH|EHOSTUNREACH|UND_ERR_(SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT))$/.test(
+        code,
+      )
+    : err instanceof TypeError && (err.message === 'terminated' || err.message === 'fetch failed');
+}
+
+// Each GET attempt owns a fresh timeout and reads the entire response, including streamed files.
+async function request<T>(url: string, opts: RequestOptions, read: (res: Response) => Promise<T>): Promise<T> {
+  const retry = (opts.method ?? 'GET').toUpperCase() === 'GET' && opts.body === undefined;
+  for (let i = 0; ; i++) {
+    const delay = retry ? RETRY_DELAYS[i] : 0;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeout ?? 30_000);
+    try {
+      const res = await fetchFollowingRedirects(url, opts, controller.signal);
+      if (!delay || !TRANSIENT_STATUS.has(res.status)) return await read(res);
+      await res.body?.cancel().catch(() => {});
+    } catch (err) {
+      const timeout = controller.signal.aborted;
+      if (!timeout && !interrupted(err)) throw err;
+      if (!delay) {
+        if (timeout) throw new Error('Request timed out');
+        if (!i) throw err;
+        throw new Error(`Download interrupted after ${i + 1} attempts`, { cause: err });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    opts.onRetry?.(i + 2, delay);
+    await new Promise(resolve => setTimeout(resolve, delay * 1000));
+  }
+}
+
 export async function httpRequest(
   urlString: string,
   opts: RequestOptions = {},
 ): Promise<{ status: number; headers: Headers; body: Buffer }> {
   const maxBytes = opts.maxBytes ?? 120 * 1024 * 1024;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('Request timed out')), opts.timeout ?? 30_000);
-  try {
-    const res = await fetchFollowingRedirects(urlString, opts, controller.signal);
+  return request(urlString, opts, async res => {
     const reader = res.body?.getReader();
     const chunks: Buffer[] = [];
     let total = 0;
@@ -88,12 +126,7 @@ export async function httpRequest(
       }
     }
     return { status: res.status, headers: res.headers, body: Buffer.concat(chunks) };
-  } catch (err) {
-    if ((err as Error)?.name === 'AbortError') throw new Error('Request timed out');
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 export async function fetchJson<T = unknown>(urlString: string, opts: RequestOptions = {}): Promise<T> {
@@ -127,11 +160,11 @@ export async function downloadFile(
   const expectedSize =
     typeof opts.expectedSize === 'number' && Number.isFinite(opts.expectedSize) ? opts.expectedSize : null;
   const maxBytes = opts.maxBytes ?? (expectedSize ? expectedSize + 1024 * 1024 : 1024 * 1024 * 1024);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('Download timed out')), opts.timeout ?? 10 * 60 * 1000);
-  try {
-    const res = await fetchFollowingRedirects(urlString, opts, controller.signal);
-    if (res.status !== 200) throw new Error(`Download failed: HTTP ${res.status}`);
+  return request(urlString, { timeout: 10 * 60_000, ...opts }, async res => {
+    if (res.status !== 200) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Download failed: HTTP ${res.status}`);
+    }
     if (!res.body) throw new Error('Download returned an empty body');
     // Fetch decodes compressed bodies, so their wire length is not the file size.
     const length =
@@ -146,16 +179,15 @@ export async function downloadFile(
       if (total > maxBytes) nodeStream.destroy(new Error('Download too large'));
       else opts.onProgress?.(total, size);
     });
-    await pipeline(nodeStream, fs.createWriteStream(dest, { mode: opts.mode ?? 0o755 }));
-    if (expectedSize !== null && total !== expectedSize) {
-      throw new Error(`Size mismatch. Expected ${expectedSize}, got ${total}`);
+    try {
+      await pipeline(nodeStream, fs.createWriteStream(dest, { mode: opts.mode ?? 0o755 }));
+      if (expectedSize !== null && total !== expectedSize) {
+        throw new Error(`Size mismatch. Expected ${expectedSize}, got ${total}`);
+      }
+      return { size: total, sha256: hash.digest('hex') };
+    } catch (err) {
+      safeRm(dest);
+      throw err;
     }
-    return { size: total, sha256: hash.digest('hex') };
-  } catch (err) {
-    safeRm(dest);
-    if ((err as Error)?.name === 'AbortError') throw new Error('Download timed out');
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }

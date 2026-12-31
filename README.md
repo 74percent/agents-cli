@@ -23,7 +23,8 @@ and schedules daily tool updates. On Linux, agy needs glibc, Bash, and curl or w
 
 Open a new terminal and run `agx list` to check your tools. Use `agx info claude`
 to locate a launcher, settings, and sessions. If your shell finds a different
-installation, run `agx doctor`.
+installation, run `agx doctor`. If a download fails, retry just that tool with
+`agx install <tool>`, for example `agx install claude`.
 
 ## Updates
 
@@ -81,6 +82,9 @@ enrollment. `removalPending` marks an interrupted removal. See
 Run `agx init` in an interactive terminal to enter a DeepSeek key at the hidden
 prompt. Defaults are `deepseek-flash` and `high` reasoning effort. Validation
 and connectivity checks send requests that may incur API charges.
+With a saved key, `agx install <tool>` checks only that tool. It skips agy and
+reuses a successful check for an unchanged installation and configuration.
+Automatic updates never run model checks.
 
 - `agx init --provider none` turns off managed provider defaults and keeps the saved key.
 - `agx init --no-key` skips the prompt. An existing key can still be used.

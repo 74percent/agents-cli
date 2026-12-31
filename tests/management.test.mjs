@@ -29,6 +29,7 @@ import {
   runInstallers,
   saveValidatedCredential,
   updateTools,
+  verifyInstalledTools,
 } from '../dist/services.js';
 
 function fixture(t, platformName = process.platform, extra = {}) {
@@ -292,14 +293,15 @@ test('a missing program stays enrolled after a failed scheduled repair until rem
   const ctx = fixture(t);
   const { layout } = ctx;
   const state = loadState(layout);
-  state.tools.codex = { management: 'managed', version: '1.0.0' };
+  state.tools.codex = { management: 'managed', version: '1.0.0', verification: { status: 'passed' } };
   state.tools.pi = { management: 'disabled' };
   saveState(layout, state);
-  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   const failed = await updateTools(ctx, [], { scheduled: true });
   assert.equal(failed.results[0].ok, false);
   assert.equal(buildInfo(ctx, 'codex', { state: failed.state }).installed, false);
   assert.equal(failed.state.tools.codex.management, 'managed');
+  assert.equal(failed.state.tools.codex.verification, undefined);
   const again = await updateTools(ctx, [], { scheduled: true });
   assert.deepEqual(
     again.results.map(r => r.tool),
@@ -310,6 +312,35 @@ test('a missing program stays enrolled after a failed scheduled repair until rem
   assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
   assert.equal(loadState(layout).tools.codex.management, 'disabled');
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('model checks only run for successful, bound tools without a matching pass', async t => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  const state = loadState(layout);
+  const claude = { tool: 'claude', ok: true, action: 'Reused' };
+  const other = { management: 'managed', verification: { status: 'failed' } };
+  state.tools.codex = other;
+  state.tools.claude = { management: 'managed' };
+  write(layout.claudeVendorEntry(), 'vendor');
+  const check = result => verifyInstalledTools(ctx, state, [result]);
+  assert.deepEqual(await check(claude), []);
+  if (process.platform === 'win32') {
+    const [cmd, ps1] = layout.managedBinVariants('claude');
+    write(cmd, '@echo off\r\nREM managed by agx\r\necho {"result":"OK"}\r\n');
+    write(ps1, '# managed by agx\n');
+  } else write(layout.managedBin('claude'), '#!/bin/sh\n# managed by agx\necho \'{"result":"OK"}\'\n');
+  for (const action of ['Failed', 'Deferred (in use)', 'Skipped']) {
+    assert.deepEqual(await check({ ...claude, ok: action !== 'Failed', action }), []);
+  }
+  assert.equal(state.tools.claude.verification, undefined);
+  assert.equal((await check(claude))[0]?.ok, true);
+  const saved = loadState(layout).tools;
+  assert.equal(saved.claude.verification.status, 'passed');
+  assert.deepEqual(saved.codex, other);
+  assert.deepEqual(await check(claude), []);
+  state.tools.claude.verification.status = 'failed';
+  assert.equal((await check(claude))[0]?.ok, true);
 });
 
 test('Claude retries busy releases on reuse and leaves changed or unrelated files intact', async t => {
@@ -469,6 +500,15 @@ test('command lookup flags a vendor program only when it wins over the launcher'
   layout.env.PATH = [layout.binDir, path.dirname(vendor)].join(path.delimiter);
   assert.equal(buildInfo(ctx, 'claude', { state }).shadowedBy, null);
   assert.deepEqual(buildDoctor(ctx, state).conflicts, []);
+
+  const other = path.join(layout.home, 'other', path.basename(vendor));
+  write(other, 'another installation');
+  layout.env.PATH += path.delimiter + path.dirname(other);
+  assert.match(renderInfo(buildInfo(ctx, 'claude', { state })), /Other entries.*other/);
+  assert.doesNotMatch(renderList(buildList(ctx, { state })), /PATH conflict|launcher bypassed/);
+  const details = buildDoctor(ctx, state);
+  assert.deepEqual(details.conflicts[0].paths, [other]);
+  assert.doesNotMatch(renderDoctor(details), /PATH conflicts|bypasses/);
 });
 
 test(
@@ -580,7 +620,7 @@ test('an interrupted removal stays opted out across init and automatic repair un
   assert.equal(info.removalPending, true);
   assert.match(info.updater, /Retry agx remove codex/);
   assert.equal(buildList(ctx, { state: pending }).find(row => row.tool === 'codex').status, 'Removal pending');
-  const network = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  const network = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   t.mock.method(ctx.platform.profile, 'ensurePath', () => false);
   assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
   assert.deepEqual((await deployAll(ctx, pending, { noSchedule: true })).results, []);
@@ -663,7 +703,7 @@ test(
     fs.unlinkSync(vendor);
     state.tools.codex = { management: 'managed' };
     saveState(layout, state);
-    t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+    t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
     for (const names of [[], ['codex']]) {
       const result = await updateTools(ctx, names, { scheduled: true });
       assert.deepEqual(

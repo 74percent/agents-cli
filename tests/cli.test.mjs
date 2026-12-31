@@ -265,10 +265,10 @@ test('failed installer responses stop before shell profile backup or execution',
   };
   const { installOrReuseNativeVendor } = await import('../dist/installers/native.js');
   const adapter = { ...adapterByName('agy'), inspect: () => ({ installed: false }), resolveBin: () => null };
-  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   const result = await installOrReuseNativeVendor(adapter, { ...ctx, state });
   assert.equal(result.ok, false);
-  assert.match(result.detail, /503/);
+  assert.match(result.detail, /404/);
   assert.equal(backedUp, false);
 });
 
@@ -987,7 +987,7 @@ test(
 
 test('deployAll dry-run probes concurrently without creating managed directories', t => {
   const { home, env } = fixture(t);
-  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   const layout = createLayout({ home, env });
   const ctx = createContext({ layout });
   const state = {
@@ -1058,7 +1058,7 @@ test('only a real Claude operation sweeps marked Claude work directories', async
   const wrongDir = createStage(layout, '.agx-download', bin);
   const previous = createStage(layout, '.agx-claude', bin);
   write(path.join(previous, 'previous'), 'keep');
-  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   const { installOrUpdateTool } = await import('../dist/services.js');
   const install = (tool, dryRun) => installOrUpdateTool(tool, ctx, loadState(layout), { dryRun });
   await install('claude', true);

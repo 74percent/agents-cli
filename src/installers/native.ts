@@ -13,6 +13,7 @@ import {
   sanitizeDetail,
   shortOutput,
 } from '../core/system.js';
+import { retryNotice } from './common.js';
 
 export async function installOrReuseNativeVendor(
   adapter: ToolAdapter,
@@ -95,7 +96,7 @@ export async function installOrReuseNativeVendor(
     opts.progress?.(`Installing ${adapter.title} via vendor installer`);
     const response = opts.scriptPath
       ? { status: 200, body: fs.readFileSync(opts.scriptPath) }
-      : await httpRequest(url, { maxBytes: 2 * 1024 * 1024 });
+      : await httpRequest(url, { maxBytes: 2 * 1024 * 1024, onRetry: retryNotice(adapter.title, opts) });
     if (response.status !== 200) throw new Error(`Vendor installer returned HTTP ${response.status}`);
     const { body } = response;
     if (!body.length) throw new Error('Vendor installer was empty');

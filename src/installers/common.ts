@@ -1,8 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppLayout, AppState, PlatformDriver, ToolActionResult, ToolStatus } from '../core/contracts.js';
+import type {
+  AppLayout,
+  AppState,
+  InstallOptions,
+  PlatformDriver,
+  ToolActionResult,
+  ToolStatus,
+} from '../core/contracts.js';
 import { appendLog, recordToolState } from '../core/state.js';
 import { safeRm, sanitizeDetail } from '../core/system.js';
+
+export function retryNotice(title: string, opts: InstallOptions) {
+  return (attempt: number, seconds: number) => {
+    if (opts.scheduled) return;
+    const message = `${title} download interrupted. Retrying in ${seconds}s (${attempt}/3)`;
+    if (opts.progress) opts.progress(message);
+    else process.stderr.write(message + '\n');
+  };
+}
 
 export function recordNetworkFailure(
   layout: AppLayout,

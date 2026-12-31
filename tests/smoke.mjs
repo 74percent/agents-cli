@@ -285,7 +285,9 @@ await test('claude official layout info and remove keep config/data', () => {
 
 await test('network error preserves installed old program', async () => {
   const home = makeTemp();
+  let attempts = 0;
   const server = http.createServer((req, res) => {
+    attempts++;
     res.writeHead(500, { 'content-type': 'text/plain' });
     res.end('mock failure');
   });
@@ -306,6 +308,9 @@ await test('network error preserves installed old program', async () => {
       env: { npm_config_registry: `http://127.0.0.1:${port}` },
     });
     assert.equal(res.status, 1);
+    assert.equal(attempts, 3);
+    assert.match(res.stderr, /Retrying in 2s \(2\/3\)/);
+    assert.match(res.stderr, /Retrying in 5s \(3\/3\)/);
     assert.match(res.stdout, /kept current installation|Failed/);
     assert.equal(fs.readFileSync(path.join(app, 'MARKER'), 'utf8'), 'keep');
   } finally {

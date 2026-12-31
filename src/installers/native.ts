@@ -267,7 +267,7 @@ export async function updateNativeVendor(
       program: check.program,
       version: newVersion,
       detail: changed
-        ? `${oldVersion || 'unknown'} → ${newVersion || 'unknown'} (vendor update)`
+        ? `vendor update: ${oldVersion || 'unknown'} → ${newVersion || 'unknown'}`
         : 'Vendor updater reports current version',
     };
   } catch (err) {

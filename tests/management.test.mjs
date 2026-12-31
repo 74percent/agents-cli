@@ -349,6 +349,7 @@ echo 1.0.0
   assert.equal(updated.results[0].ok, true);
   assert.equal(updated.results[0].action, 'Updated');
   assert.equal(updated.results[0].version, '1.1.0');
+  assert.equal(updated.results[0].detail, 'vendor update: 1.0.0 → 1.1.0');
   const after = loadState(layout);
   assert.equal(after.tools.agy.version, '1.1.0');
   assert.equal(after.tools.agy.managedSha256, createHash('sha256').update(fs.readFileSync(entry)).digest('hex'));

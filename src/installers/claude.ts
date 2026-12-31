@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AppContext, AppLayout, AppState, InstallOptions, ManagedRelease, ToolStateRecord, ToolActionResult, ToolAdapter } from '../core/contracts.js';
 import { downloadFile, fetchJson, fetchText } from '../core/http.js';
 import { appendLog, recordToolState } from '../core/state.js';
-import { checkManagedDirectories, isMuslLinux, isValidVersion, nowIso, runVersionCheck, safeRm, sanitizeDetail, semverCompare } from '../core/system.js';
+import { checkManagedDirectories, createStage, isMuslLinux, isValidVersion, nowIso, runVersionCheck, safeRm, sanitizeDetail, semverCompare } from '../core/system.js';
 import { checkInUseDeferred, recordInstallFailure, recordNetworkFailure, replaceInstallation, RollbackError } from './common.js';
 import { uninstallManagedNpmPackage } from './npm.js';
 
@@ -116,8 +116,7 @@ function swapClaudeBinary(
   const target = path.join(layout.claudeVersionsDir(), version);
   const entry = layout.claudeVendorEntry();
   const binDir = path.dirname(entry);
-  fs.mkdirSync(binDir, { recursive: true });
-  const work = fs.mkdtempSync(path.join(binDir, '.agx-claude-'));
+  const work = createStage(layout, '.agx-claude', binDir);
   const next = path.join(work, path.basename(entry));
   let placed = false;
   try {
@@ -235,8 +234,7 @@ export async function installOrUpdateOfficialClaude(adapter: ToolAdapter, ctx: A
     }
 
     const pm = await releaseManifest(latest, pk);
-    fs.mkdirSync(versionsDir, { recursive: true });
-    staging = fs.mkdtempSync(path.join(versionsDir, '.agx-download-'));
+    staging = createStage(layout, '.agx-download', versionsDir);
     const stagedBin = path.join(staging, path.basename(layout.claudeVendorEntry()));
     const binName = pm.binary || (layout.platform === 'win32' ? 'claude.exe' : 'claude');
     process.stderr.write(`Downloading Claude Code ${latest} (${pk})...\n`);

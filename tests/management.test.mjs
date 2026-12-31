@@ -403,8 +403,9 @@ test('a missing native target can be rebound or removed without blocking other u
   }
   const next = layout.vendorAgyCandidates()[0];
   write(next, '#!/bin/sh\necho 1.0.1\n');
-  assert.equal((await install())[0].ok, true);
+  await updateTools(ctx, [], { scheduled: true });
   assert.equal(fs.readlinkSync(entry), next);
+  assert.equal(loadState(layout).tools.agy.boundTarget, next);
   fs.unlinkSync(next);
   assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
   assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);

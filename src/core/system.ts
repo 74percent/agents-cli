@@ -56,10 +56,11 @@ export function buildInstallEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.P
 }
 
 /** The marker only lives in the outer work directory, never in an installed prefix. */
-export function createStage(layout: AppLayout, name: string): string {
-  checkLayoutDirectory(layout, layout.stagingDir);
-  fs.mkdirSync(layout.stagingDir, { recursive: true, mode: 0o700 });
-  const dir = fs.mkdtempSync(path.join(layout.stagingDir, `${name}-`));
+export function createStage(layout: AppLayout, name: string, parentDir: string = layout.stagingDir): string {
+  if (parentDir === layout.stagingDir) checkLayoutDirectory(layout, parentDir);
+  else checkManagedDirectories(parentDir, layout.home);
+  fs.mkdirSync(parentDir, { recursive: true, mode: parentDir === layout.stagingDir ? 0o700 : 0o755 });
+  const dir = fs.mkdtempSync(path.join(parentDir, `${name}-`));
   fs.writeFileSync(path.join(dir, '.agx-stage'), '', { flag: 'wx', mode: 0o600 });
   return dir;
 }

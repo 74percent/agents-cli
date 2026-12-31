@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import { withLock } from '../dist/core/lock.js';
 import { loadState } from '../dist/core/state.js';
-import { checkLayoutDirectory, satisfiesNodeRange } from '../dist/core/system.js';
-import { checkLaunchers, createContext, ensureLaunchers } from '../dist/services.js';
+import { checkLayoutDirectory, createStage, satisfiesNodeRange } from '../dist/core/system.js';
+import { checkLaunchers, cleanupStaging, createContext, ensureLaunchers } from '../dist/services.js';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const ctx = createContext();
@@ -41,8 +41,8 @@ async function deploy() {
   const state = loadState(layout);
   checkExistingLibrary();
   checkLaunchers(ctx, state);
-  checkLayoutDirectory(layout, layout.stagingDir);
-  const stage = fs.mkdtempSync(path.join(layout.stagingDir, 'deploy-'));
+  cleanupStaging(layout);
+  const stage = createStage(layout, 'deploy');
   const next = path.join(stage, 'next');
   const previous = path.join(stage, 'previous');
   let complete = false;

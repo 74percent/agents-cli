@@ -16,8 +16,8 @@ interface VerifyResult {
 import { DEFAULT_EFFORT, DEFAULT_MODEL, UPDATE_INTERVAL_HOURS, createLayout, type LayoutOptions } from './core/paths.js';
 import { appendLog, ensureRootDirs, isToolDisabled, isToolManaged, loadState, readLogPath, saveState } from './core/state.js';
 import {
-  assertManagedLauncher, checkLayoutDirectory, cleanSecretEnv, execAsync, inspectManagedPrefix, isOwnedNativeSymlink,
-  nowIso, pathStatusText, sanitizeDetail, statPath,
+  assertManagedLauncher, checkLayoutDirectory, checkManagedDirectories, cleanSecretEnv, execAsync,
+  inspectManagedPrefix, isOwnedNativeSymlink, nowIso, pathStatusText, sanitizeDetail, statPath,
 } from './core/system.js';
 import { withLock } from './core/lock.js';
 import { createPlatform } from './platform/index.js';
@@ -176,7 +176,8 @@ export function ensureUpdateTask(ctx: AppContext, state: AppState, { intervalHou
 /** Remove orphaned staging entries and stray atomic-write temp files while holding the update lock. */
 export function cleanupStaging(layout: AppLayout): number {
   let removed = 0;
-  const files = [layout.stateFile, ...['agx', ...ADAPTERS.map(a => a.name)].flatMap(layout.managedBinVariants)];
+  const updateScript = path.join(layout.libDir, layout.platform === 'win32' ? 'run-update.cmd' : 'run-update.sh');
+  const files = [layout.stateFile, updateScript, ...['agx', ...ADAPTERS.map(a => a.name)].flatMap(layout.managedBinVariants)];
   if (layout.platform !== 'darwin') files.push(layout.credentialFile());
   const dirs = new Set([layout.stagingDir, ...files.map(file => path.dirname(file))]);
   for (const dir of dirs) {
@@ -185,8 +186,9 @@ export function cleanupStaging(layout: AppLayout): number {
     for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, item.name);
       if (dir === layout.stagingDir) {
-        if (!item.isDirectory() || !/^(codex|pi|opencode|agy)-[a-zA-Z0-9]{6}$/.test(item.name)) continue;
+        if (!item.isDirectory() || !/^(codex|pi|opencode|agy|deploy)-[a-zA-Z0-9]{6}$/.test(item.name)) continue;
         if (!fs.lstatSync(path.join(file, '.agx-stage'), { throwIfNoEntry: false })?.isFile()) continue;
+        if (fs.existsSync(path.join(file, 'previous'))) continue;
         fs.rmSync(file, { recursive: true });
       } else {
         const match = /^(.+)\.tmp-\d+-\d+$/.exec(file);
@@ -194,6 +196,22 @@ export function cleanupStaging(layout: AppLayout): number {
         fs.unlinkSync(file);
       }
       removed++;
+    }
+  }
+  for (const cDir of [layout.claudeVersionsDir(), path.dirname(layout.claudeVendorEntry())]) {
+    if (!fs.lstatSync(cDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    try { checkManagedDirectories(cDir, layout.home); } catch { continue; }
+    for (const item of fs.readdirSync(cDir, { withFileTypes: true })) {
+      if (!item.isDirectory() || item.isSymbolicLink()) continue;
+      const file = path.join(cDir, item.name);
+      if (/^\.agx-(?:download|claude)-[a-zA-Z0-9]{6}$/.test(item.name) &&
+          fs.lstatSync(path.join(file, '.agx-stage'), { throwIfNoEntry: false })?.isFile()) {
+        fs.rmSync(file, { recursive: true });
+        removed++;
+      } else if (/^\.agx-previous-[a-zA-Z0-9]{6}$/.test(item.name) && !fs.readdirSync(file).length) {
+        fs.rmdirSync(file);
+        removed++;
+      }
     }
   }
   return removed;
@@ -242,6 +260,14 @@ export async function updateTools(ctx: AppContext, toolNames: string[] = [], opt
     }
   }
   const results = await runInstallers(ctx, state, active, opts);
+  if (!opts.dryRun && !toolNames.length) {
+    for (const adapter of ADAPTERS) {
+      if (adapter.kind === 'native' && isToolManaged(state.tools[adapter.name])) {
+        try { ensureLaunchers(ctx, state, [adapter]); }
+        catch (err) { appendLog(ctx.layout, `${adapter.name} launcher refresh skipped: ${sanitizeDetail((err as Error).message)}`); }
+      }
+    }
+  }
   return { results: [...skipped, ...results], state };
 }
 

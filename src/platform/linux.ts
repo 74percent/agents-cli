@@ -118,8 +118,9 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         if (!service.available) return null;
         const r = secretTool(['lookup', 'service', SERVICE, 'key', `${providerId}-api-key`]);
         if (!r.error && r.status === 1 && !r.stderr.trim()) return null;
-        if (r.error || r.status !== 0 || !r.stdout.trim()) throw new Error('Secret Service lookup failed');
-        return { key: r.stdout.trim(), backend: 'secret-tool' };
+        const key = r.stdout?.replace(/[\r\n]+$/, '');
+        if (r.error || r.status !== 0 || !key) throw new Error('Secret Service lookup failed');
+        return { key, backend: 'secret-tool' };
       },
       save(key, providerId = 'deepseek') {
         const store = selectStore(providerId);

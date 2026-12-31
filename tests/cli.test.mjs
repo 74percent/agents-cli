@@ -780,7 +780,18 @@ test('cleanup only removes marked work and exact platform temp files', t => {
     const { home, env, write } = fixture(t);
     const layout = createLayout({ home, env, platform });
     const stage = createStage(layout, 'codex');
+    const deployStage = createStage(layout, 'deploy');
+    const deployRetained = createStage(layout, 'deploy');
+    const claudeDl = createStage(layout, '.agx-download', layout.claudeVersionsDir());
+    const claudeBinDir = path.dirname(layout.claudeVendorEntry());
+    const claudeSwap = createStage(layout, '.agx-claude', claudeBinDir);
+    const emptyPrev = path.join(claudeBinDir, '.agx-previous-123456');
+    fs.mkdirSync(emptyPrev, { recursive: true });
+    const updateScript = path.join(layout.libDir, platform === 'win32' ? 'run-update.cmd' : 'run-update.sh');
     const keep = [
+      path.join(deployRetained, 'previous', 'keep'),
+      path.join(layout.claudeVersionsDir(), '.agx-download-123456', 'unmarked'),
+      path.join(claudeBinDir, '.agx-previous-654321', 'previous'),
       path.join(layout.stagingDir, 'codex-123456', 'note'),
       path.join(layout.stagingDir, 'deploy-archive', 'keep'),
       path.join(layout.backupsDir, 'codex-1.0.0-retained', 'previous', 'keep'),
@@ -788,11 +799,16 @@ test('cleanup only removes marked work and exact platform temp files', t => {
       path.join(layout.credsDir, 'deepseek.cred.expected-123-456'),
       path.join(layout.credsDir, platform === 'linux' ? 'deepseek.dpapi.tmp-123-456' : 'deepseek.cred.tmp-123-456'),
     ];
-    const remove = [layout.stateFile + '.tmp-123-456', layout.managedBin('claude') + '.tmp-123-456'];
+    const remove = [
+      layout.stateFile + '.tmp-123-456',
+      updateScript + '.tmp-123-456',
+      layout.managedBin('claude') + '.tmp-123-456',
+    ];
     if (platform !== 'darwin') remove.push(layout.credentialFile() + '.tmp-123-456');
     for (const file of [...keep, ...remove]) write(file, 'fixture');
-    assert.equal(cleanupStaging(layout), remove.length + 1);
-    for (const file of [stage, ...remove]) assert.equal(fs.existsSync(file), false);
+    const stages = [stage, deployStage, claudeDl, claudeSwap, emptyPrev];
+    assert.equal(cleanupStaging(layout), remove.length + stages.length);
+    for (const file of [...stages, ...remove]) assert.equal(fs.existsSync(file), false);
     for (const file of keep) assert.equal(fs.readFileSync(file, 'utf8'), 'fixture');
   }
 });

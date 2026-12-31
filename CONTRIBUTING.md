@@ -29,37 +29,23 @@ only in a disposable account.
 ### Try a local build
 
 ```sh
-npm pack
-npx -y ./74percent-agx-1.0.0.tgz init --provider none --dry-run
+npm run build
+node dist/cli.js init --provider none --dry-run
 ```
 
-Remove `--dry-run` to install the manager and enabled tools. To deploy only the
-manager from a checkout, run `npm run deploy`. To inspect without installing,
-run `node dist/cli.js list` after a build.
+Remove `--dry-run` to install the manager and enabled tools. To deploy the
+manager to `~/.agx` and put its launcher on PATH, run `npm run deploy`. To
+inspect without installing, run `node dist/cli.js list` after a build.
 
-`npm pack` builds two standalone entry points and includes their dependency
-licenses in `dist/NOTICE`. The package has no install scripts or external runtime
-dependencies. Review the file list with `npm pack --dry-run` before publishing.
-For the published CLI, follow the [Quick start](README.md#quick-start).
-
-### Releasing
-
-Create a version tag on `main` and push it:
-
-```sh
-git tag -a v1.2.3 -m "agx 1.2.3"
-git push origin v1.2.3
-```
-
-The Release workflow runs `npm run check`, packages the built CLI and assets,
-writes SHA-256 checksums, and creates a GitHub Release. The curl and PowerShell
-installers always download the latest stable assets (`agx.tar.gz`, `agx.zip`).
+`npm run build` produces two standalone entry points and includes their
+dependency licenses in `dist/NOTICE`. The manager has no external runtime
+dependencies. Review the build output before deploying.
 
 ### Release history
 
-The [npm 1.0.0 package](https://www.npmjs.com/package/@74percent/agx/v/1.0.0)
-was built from [`c0fde94`](https://github.com/74percent/agents-cli/commit/c0fde94b073d4cb714229992307e693d4180db4d).
-The earlier Git tag `v1.0.0` predates npm packaging.
+The project is distributed as source. Build and deploy from a checkout, or
+tag a revision and share the tag for reproducible installs. Earlier revisions
+were also published to the npm registry.
 
 ## Code conventions
 

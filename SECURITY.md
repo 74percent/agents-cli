@@ -19,9 +19,3 @@ The key prompt validates a new key with DeepSeek. During setup, supported CLIs
 can also send short test requests. Never paste an API key into a command line,
 public issue, or screenshot. Review `agx doctor --json` and `agx info` output for
 personal paths before sharing it.
-
-Optional AI recovery sends structured facts to the official DeepSeek endpoint.
-The saved key is used only for authentication. Diagnostic requests exclude
-paths, logs, configuration, environment values and session data. agx accepts
-only a read-only diagnosis identifier. The model cannot supply commands, paths,
-arguments, edits, deletion targets or a different provider.

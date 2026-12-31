@@ -28,7 +28,6 @@ import {
   isPrerelease,
   isValidVersion,
   runVersionCheck,
-  unsuccessfulExit,
   safeRm,
   semverCompare,
   shortOutput,
@@ -110,8 +109,6 @@ export function resolveNpmCommand(env: NodeJS.ProcessEnv, platform: string) {
   return npm ? { cmd: npm, prefixArgs: [] } : null;
 }
 
-export class NpmRemovalFailure extends Error {}
-
 export function uninstallNpm(layout: AppLayout, dir: string, pkg: string, global: boolean) {
   const npm = resolveNpmCommand(layout.env, layout.platform);
   if (!npm) throw new Error(`npm uninstall failed (ENOENT). Check ${dir} before retrying.`);
@@ -133,8 +130,7 @@ export function uninstallNpm(layout: AppLayout, dir: string, pkg: string, global
     { cwd: dir, env: cleanSecretEnv(layout.env), timeout: 120_000, stdio: 'ignore' },
   );
   if (r.error || r.status !== 0) {
-    const Failure = !r.error && unsuccessfulExit(r.status) ? NpmRemovalFailure : Error;
-    throw new Failure(
+    throw new Error(
       `npm uninstall failed (${(r.error as NodeJS.ErrnoException)?.code ?? r.signal ?? r.status}). Check ${dir} before retrying.`,
     );
   }
@@ -337,7 +333,6 @@ export async function installOrUpdateNpm(
       },
     );
     if (!r.ok) {
-      if (unsuccessfulExit(r.status)) await opts.recover?.(adapter, 'npm-install');
       throw new Error(
         `npm install failed: ${r.status === null ? r.error : shortOutput(`${r.stderr} ${r.stdout}`) || r.error}`,
       );
@@ -363,8 +358,6 @@ export async function installOrUpdateNpm(
       // One deterministic retry for a transient command failure without a version.
       if (stageCheck.retryable && !stageCheck.version) stageCheck = verify();
       if (!matches(stageCheck)) {
-        // Only the final failure determines recovery eligibility.
-        if (stageCheck.retryable && !stageCheck.version) await opts.recover?.(adapter, 'stage-version');
         throw new Error(`Staging check failed: ${stageCheck.error || stageCheck.version || 'mismatch'}`);
       }
     }

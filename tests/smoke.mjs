@@ -184,30 +184,6 @@ await test('npm removes its own package, keeps data, and respects opt-out on upd
     assert.match(failure.stderr, /npm uninstall failed/);
     assert.ok(fs.existsSync(entry) && fs.existsSync(pkgDir));
 
-    // An npm exit permits inspection, never another uninstall or a successful exit.
-    const stateFile = path.join(root, 'state.json');
-    const pending = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    fs.writeFileSync(stateFile, JSON.stringify({ ...pending, aiRecovery: true }));
-    fs.mkdirSync(path.join(root, 'credentials'), { recursive: true });
-    fs.writeFileSync(path.join(root, 'credentials', 'deepseek.cred'), 'fixture');
-    fs.writeFileSync(path.join(home, 'systemd-creds'), '#!/bin/sh\necho testing-only\n', { mode: 0o755 });
-    fs.writeFileSync(path.join(home, 'npm'), '#!/bin/sh\necho "$1" >> "$HOME/attempts"\nexit 7\n', { mode: 0o755 });
-    const mock = path.join(home, 'provider.mjs');
-    fs.writeFileSync(
-      mock,
-      `globalThis.fetch=async()=>Response.json({choices:[{message:{content:'{"action":"inspect"}'}}]});`,
-    );
-    const inspected = runCli(['remove', 'codex'], {
-      home,
-      env: { PATH: home + ':/usr/bin:/bin', NODE_OPTIONS: '--import=' + mock },
-    });
-    assert.equal(inspected.status, 1, inspected.stderr);
-    assert.match(inspected.stderr, /Inspected managed files/);
-    assert.match(inspected.stderr, /npm uninstall failed \(7\)/);
-    assert.equal(fs.readFileSync(path.join(home, 'attempts'), 'utf8'), 'uninstall\n');
-    assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).tools.codex.management, 'removing');
-    assert.ok(fs.existsSync(entry) && fs.existsSync(pkgDir));
-
     const result = runCli(['remove', 'codex'], { home });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.existsSync(pkgDir), false);

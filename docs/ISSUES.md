@@ -9,17 +9,6 @@ or checksum mismatch stops the installation. agx never retries model requests.
 If setup still fails, open a new terminal and run the suggested command, such
 as `agx install claude`. Setup skips model checks for failed installations.
 
-## AI recovery
-
-Check `agx auth status` for the preference and saved key. Recovery needs
-both, with DeepSeek active. It skips known restrictions such as a busy tool,
-a version mismatch or uncertain ownership. It never repeats npm operations or
-edits files. Transient staged checks and launcher writes are retried once
-locally before AI is used. AI returns only read-only guidance. If a decision is
-unavailable or a local check still fails, follow the original error and inspect
-`agx info <tool>` or `agx doctor`. An interrupted uninstall stays pending until
-you retry `agx remove <tool>`.
-
 ## Previous installations
 
 Explicit setup and installation can replace verified user-owned global

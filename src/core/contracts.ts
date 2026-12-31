@@ -160,7 +160,6 @@ export interface ToolStateRecord {
 }
 
 export interface AppState {
-  aiRecovery?: boolean;
   provider: string;
   defaultModel: string;
   reasoningEffort: string;
@@ -274,7 +273,6 @@ export type Progress = (message: string, received?: number, total?: number) => v
 
 export interface InstallOptions {
   operation?: 'init' | 'install' | 'update';
-  recover?: import('../recovery.js').Recover;
   progress?: Progress;
   dryRun?: boolean;
   scheduled?: boolean;

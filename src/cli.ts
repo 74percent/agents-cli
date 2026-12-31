@@ -4,10 +4,8 @@ import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import { checkManager, deployManager, manager } from './deploy.js';
 import type { AppContext, ProviderProfile, ToolActionResult } from './core/contracts.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './core/paths.js';
-import { appendLog, loadState, saveState } from './core/state.js';
+import { appendLog, loadState } from './core/state.js';
 import { LockBusyError, withLock } from './core/lock.js';
-import { NpmRemovalFailure } from './installers/npm.js';
-import { createRecovery } from './recovery.js';
 import { createProgress } from './progress.js';
 import { nowIso } from './core/system.js';
 import { adapterByName, listAdapterNames } from './adapters/index.js';
@@ -44,7 +42,6 @@ Manage
   agx update [tool] [--dry-run]
   agx remove <tool> [--dry-run]
   agx auth <status|set|remove> [--provider <id>]
-  agx auth recovery <on|off>   Optional DeepSeek diagnostics (off by default)
 
 Tools: ${listAdapterNames().join(', ')}
 Providers: ${listProviderIds().join(', ')}
@@ -377,16 +374,8 @@ async function runCli(argv = process.argv.slice(2)) {
     const adapter = mustAdapter(positionals[0]);
     await runLocked(ctx, 0, Boolean(values['dry-run']), async () => {
       const dryRun = Boolean(values['dry-run']);
-      try {
-        const r = removeTool(ctx, adapter.name, { dryRun });
-        process.stdout.write(`${adapter.title}: ${r.action} (${r.detail})\n`);
-      } catch (err) {
-        if (err instanceof NpmRemovalFailure && !dryRun) {
-          const recover = createRecovery(ctx, loadState(ctx.layout), { operation: 'remove' });
-          await recover?.(adapter, 'npm-remove');
-        }
-        throw err;
-      }
+      const r = removeTool(ctx, adapter.name, { dryRun });
+      process.stdout.write(`${adapter.title}: ${r.action} (${r.detail})\n`);
     });
     return;
   }
@@ -394,45 +383,12 @@ async function runCli(argv = process.argv.slice(2)) {
   if (cmd === 'auth') {
     const { values, positionals } = parse(rest, { provider: { type: 'string' } });
     const sub = positionals[0] || 'status';
-    if (sub === 'recovery') {
-      const mode = positionals[1];
-      if (positionals.length !== 2 || !['on', 'off'].includes(mode) || values.provider !== undefined)
-        fail('Usage: agx auth recovery <on|off>', 2);
-      if (mode === 'on') {
-        if (!ctx.platform.capabilities.manage || !ctx.platform.capabilities.credentials)
-          fail('AI recovery is unsupported on this platform.', 2);
-        if (!process.stdin.isTTY || !process.stdout.isTTY)
-          fail('Interactive confirmation required for AI recovery.', 2);
-        console.log(
-          'On unresolved failures, share the tool, OS, operation, failure category and boolean checks with DeepSeek.',
-        );
-        console.log(
-          'One diagnostic request per command may incur API charges. No logs, paths or file contents are sent.',
-        );
-        console.log('AI recovery only returns read-only diagnostics and a next step.');
-        const answer = await readHiddenLine('Enable AI recovery? Type yes to confirm (hidden): ');
-        if (answer.cancelled || answer.value.trim().toLowerCase() !== 'yes') {
-          console.log('AI recovery setting unchanged.');
-          if (answer.cancelled) process.exitCode = 130;
-          return;
-        }
-      }
-      await runLocked(ctx, 60_000, false, async () => {
-        const state = loadState(ctx.layout);
-        if (mode === 'on') state.aiRecovery = true;
-        else delete state.aiRecovery;
-        saveState(ctx.layout, state);
-      });
-      console.log(`AI recovery: ${mode}`);
-      return;
-    }
     if (positionals.length > 1 || !['status', 'set', 'remove'].includes(sub))
       fail('Usage: agx auth <status|set|remove> [--provider <id>]', 2);
     const pid = (values.provider as string | undefined) || DEFAULT_PROVIDER;
     const provider = providerById(pid);
     if (!provider || !provider.requiresCredential) fail(`Provider does not use stored credentials: ${pid}`, 2);
     if (sub === 'status') {
-      console.log(`AI recovery: ${loadState(ctx.layout).aiRecovery ? 'on' : 'off'}`);
       const store = ctx.platform.credentials.status();
       if (!store.available) {
         process.stdout.write(`Provider: ${provider.id}\nStore: ${store.detail}\nStatus: unavailable\n`);

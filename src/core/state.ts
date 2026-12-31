@@ -86,7 +86,6 @@ function validState(value: unknown): value is AppState {
     typeof value.updateIntervalHours === 'number' &&
     Number.isFinite(value.updateIntervalHours) &&
     value.updateIntervalHours >= 1 &&
-    (value.aiRecovery === undefined || typeof value.aiRecovery === 'boolean') &&
     (value.updateTask === null || value.updateTask === undefined || isObject(value.updateTask)) &&
     (value.keyValidation === null || value.keyValidation === undefined || isObject(value.keyValidation)) &&
     isObject(value.tools) &&

@@ -882,7 +882,7 @@ function npmFixture(t, tool = 'codex') {
     }),
   );
   install(dir, '1.0.0');
-  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+  t.mock.method(globalThis, 'fetch', async () =>
     Response.json({
       name,
       'dist-tags': { latest: version },
@@ -891,7 +891,7 @@ function npmFixture(t, tool = 'codex') {
   );
   ctx.platform.processes.findUsingPath = () => [];
   t.mock.method(spawn, 'sync', file => ({ status: 0, stdout: fs.readFileSync(file, 'utf8') }));
-  return { ctx, state, dir, entry: bin(dir), log, fetch };
+  return { ctx, state, dir, entry: bin(dir), log };
 }
 
 test('a staged command retries once deterministically without repeating npm', async t => {
@@ -929,57 +929,6 @@ test('a transient launcher write retries once and rechecks ownership', async t =
   fs.writeFileSync(entry, 'foreign');
   await assert.rejects(runInstallers(ctx, state, [adapterByName('codex')], {}), /Unrecognized launcher/);
   assert.equal(fs.readFileSync(entry, 'utf8'), 'foreign');
-});
-
-test('AI recovery is skipped for retained results and ownership failures', async t => {
-  const { ctx, state, fetch } = npmFixture(t);
-  state.aiRecovery = true;
-  ctx.platform.credentials.read = () => ({ key: 'fixture' });
-  const postCount = () => fetch.mock.calls.filter(call => call.arguments[1]?.method === 'POST').length;
-  const entry = ctx.layout.managedBinVariants('codex')[0];
-  ctx.platform.shims.writeToolLauncher = () => {
-    fs.writeFileSync(entry, 'foreign');
-    throw Object.assign(new Error('transient write failure'), { code: 'EIO' });
-  };
-  await assert.rejects(runInstallers(ctx, state, [adapterByName('codex')], {}), /transient write failure/);
-  assert.equal(postCount(), 0);
-  assert.equal(fs.readFileSync(entry, 'utf8'), 'foreign');
-});
-
-test('AI recovery is skipped when a retained result cannot write its launcher', async t => {
-  const { ctx, state, fetch } = npmFixture(t);
-  state.aiRecovery = true;
-  ctx.platform.credentials.read = () => ({ key: 'fixture' });
-  fetch.mock.mockImplementation(async () =>
-    Response.json({
-      name: '@openai/codex',
-      'dist-tags': { latest: '9.0.0-beta.1' },
-      versions: { '9.0.0-beta.1': { name: '@openai/codex', version: '9.0.0-beta.1' } },
-    }),
-  );
-  ctx.platform.shims.writeToolLauncher = () => {
-    throw Object.assign(new Error('transient write failure'), { code: 'EIO' });
-  };
-  await assert.rejects(runInstallers(ctx, state, [adapterByName('codex')], {}), /transient write failure/);
-  assert.equal(fetch.mock.calls.filter(call => call.arguments[1]?.method === 'POST').length, 0);
-});
-
-test('a stage mismatch after retry does not request AI recovery', async t => {
-  const { ctx, state, fetch } = npmFixture(t);
-  state.aiRecovery = true;
-  ctx.platform.credentials.read = () => ({ key: 'fixture' });
-  let checks = 0;
-  const mock = spawn.sync;
-  t.mock.method(spawn, 'sync', file => {
-    if (!file.startsWith(ctx.layout.stagingDir)) return mock(file);
-    checks++;
-    if (checks === 1) return { status: 1, stdout: '' };
-    return { status: 0, stdout: '0.9.0' };
-  });
-  const failed = await runInstallers(ctx, state, [adapterByName('codex')], { operation: 'install' });
-  assert.equal(failed[0].ok, false);
-  assert.match(failed[0].detail, /Staging check failed: 0\.9\.0/);
-  assert.equal(fetch.mock.calls.filter(call => call.arguments[1]?.method === 'POST').length, 0);
 });
 
 test('setup reports enabled tools in order and skips installation when current', async t => {

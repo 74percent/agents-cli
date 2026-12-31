@@ -4,59 +4,40 @@ agx is a small, cross-platform manager for coding agent CLIs. Use the same
 commands on Linux, macOS and Windows to manage agy, Claude Code, Codex,
 OpenCode and Pi. Keep using each agent with its own settings and sessions.
 
-[npm](https://www.npmjs.com/package/@74percent/agx) · [Why agx?](#why-agx) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
+[Why agx?](#why-agx) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
 
-## Quick start
+## Install
 
-On Linux, macOS, or Windows, use **Node.js 22.19.0 or newer** with npm.
-Run this command as your regular user.
+Use **Node.js 22.19.0 or newer** with npm. Clone the repository, build it
+once, and deploy the manager to `~/.agx`.
 
 ```sh
-npx -y @74percent/agx@latest init
+git clone https://github.com/74percent/agents-cli.git
+cd agents-cli
+npm ci --ignore-scripts
+npm run build
+npm run deploy
 ```
+
+Then initialize the tools and PATH from the deployed manager:
+
+```sh
+~/.agx/bin/agx init
+```
+
+On Windows PowerShell, use `& "$HOME\.agx\bin\agx.cmd" init`.
 
 Enter your [DeepSeek API key](#optional-deepseek-setup) at the hidden prompt.
 To keep each tool’s own authentication, append `--provider none`.
 To preview changes first, append `--dry-run`.
 
-Setup installs agx under `~/.agx`, checks enabled tools, configures PATH,
-and schedules daily tool updates. On Linux, agy needs glibc, Bash, and curl or wget.
+Setup installs enabled tools under `~/.agx`, configures PATH, and schedules
+daily tool updates. On Linux, agy needs glibc, Bash, and curl or wget.
 
 Open a new terminal and run `agx list` to check your tools. Use `agx info claude`
 to locate a launcher, settings, and sessions. If your shell finds a different
 installation, run `agx doctor`. If a download fails, retry just that tool with
 `agx install <tool>`, for example `agx install claude`.
-
-### Install from a GitHub Release
-
-If you prefer not to use the npm registry, install a published GitHub Release.
-The installer downloads the release archive, verifies its SHA-256 checksum,
-and runs `agx init`:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh | sh
-```
-
-Pass setup options after `--`:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh |
-  sh -s -- --provider none --no-key
-```
-
-On Windows PowerShell, use the PowerShell installer:
-
-```powershell
-irm https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.ps1 | iex
-```
-
-Both paths require Node.js `>=22.19.0` and npm. Set `AGX_REPO` to install from a
-fork. Releases are published from tags like `v1.2.3` by the Release workflow;
-the latest assets are `agx.tar.gz` and `agx.zip`.
-
-This path replaces only **agx's own** npm distribution. Installing or updating
-Claude, Codex, OpenCode and Pi still uses the npm registry, and agy uses Google's
-installer.
 
 ### What the final check means
 
@@ -125,8 +106,8 @@ Updates never migrate external installations.
 
 - **Tools** update daily by default. Run `agx update` to check now or
   `agx update codex` to update one tool. agy handles its own updates.
-- **agx** upgrades when you rerun the Quick start command. Use the same provider
-  option as before. Once installed, agx runs independently of the npm cache.
+- **agx** upgrades when you repeat the install steps: `git pull`,
+  `npm ci --ignore-scripts`, `npm run build`, then `npm run deploy`.
 
 ## Commands
 
@@ -140,7 +121,6 @@ Updates never migrate external installations.
 | `agx update [tool]` | Check one managed tool or all managed tools |
 | `agx remove <tool>` | Uninstall one managed tool and keep user data |
 | `agx auth <status\|set\|remove> [--provider <id>]` | Check, replace, or clear a saved key |
-| `agx auth recovery <on\|off>` | Enable or disable optional DeepSeek diagnostics |
 
 Add `--dry-run` to `init`, `install`, `update`, or `remove` to preview changes.
 Previews may query release services. They skip installation, credential prompts,
@@ -207,21 +187,6 @@ options. A successful reply alone cannot confirm the model or effort if a CLI om
 
 agx has no plaintext storage fallback. See [credential troubleshooting](docs/ISSUES.md#key-prompt-is-skipped-or-credential-lookup-fails)
 and the [security policy](SECURITY.md) before sharing diagnostics.
-
-### Optional AI recovery
-
-Recovery is off by default. Run `agx auth recovery on` to review and confirm
-what is shared. Check with `agx auth status` or disable with `agx auth recovery off`.
-
-After local checks and one deterministic retry fail for an npm-managed tool,
-agx can ask DeepSeek for a read-only diagnosis and next step during setup,
-installation, manual updates or removal. It sends the tool, OS, operation,
-failure category and boolean checks. One request per command may incur charges.
-
-Transient staged-version and launcher-write failures are retried once locally
-before AI is used. AI never chooses commands, paths or file edits. Previews,
-scheduled jobs and `--provider none` skip recovery. See
-[troubleshooting](docs/ISSUES.md#ai-recovery).
 
 ## License
 

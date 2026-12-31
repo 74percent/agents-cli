@@ -9,8 +9,9 @@ sessions.
 
 ## Problems agx solves
 
-- **Setting up a new machine.** One command installs the enabled tools, puts
-  their launchers on PATH and schedules updates. DeepSeek setup is optional.
+- **Setting up a new machine.** Clone the repository, build it once, and run
+  `init` to install the enabled tools, put their launchers on PATH and
+  schedule updates. DeepSeek setup is optional.
 - **Taking over existing installations.** Reuse working installs, migrate
   verified copies and explain what stays. A user should be able to tell which
   executable the shell will run and why.
@@ -18,12 +19,26 @@ sessions.
   and session paths. Let users repair or remove one tool without reinstalling
   the others or losing their data.
 
+## Installation
+
+agx is distributed as source. Build it once from the repository and deploy
+the manager to `~/.agx`, then initialize the tools:
+
+```sh
+git clone https://github.com/74percent/agents-cli.git
+cd agents-cli
+npm ci --ignore-scripts
+npm run build
+npm run deploy        # copies the manager into ~/.agx
+~/.agx/bin/agx init
+```
+
+Upgrading repeats the same steps. The manager under `~/.agx/lib` is replaced
+only by an explicit build and deploy; it is never updated by `agx update`.
+
 ## Design principles
 
 **Small. Clean. Cross-platform.**
-
-The principles below are ordered by priority. Recovery and package selection
-must respect the limits set by the first three.
 
 ### Small by design
 
@@ -33,9 +48,9 @@ must respect the limits set by the first three.
   dependency or background service.
 - Share lifecycle logic. Keep vendor rules in adapters and system-specific
   behavior in platform integrations.
-- Solve recurring correctness and safety problems in shared code. Avoid
-  machine-specific workarounds. Let AI choose among existing, bounded
-  operations only after deterministic handling runs out of options.
+- Solve recurring correctness and safety problems with deterministic logic.
+  A failure is either retried once locally or reported with a concrete next
+  step; agx never invents a repair.
 
 ### Clean by default
 
@@ -69,39 +84,6 @@ Installation is complete only when the managed launcher can report the
 expected version. Check PATH separately against the invoking environment.
 Distinguish a pending terminal restart, a missing entry and a conflicting
 command. Never infer login or model access from a version string.
-
-### AI-assisted recovery
-
-Keep recovery disabled by default, optional and subject to the three
-principles above. Use the existing provider integration. A successful
-operation needs no AI diagnosis.
-
-- **Ask first.** Before enabling recovery, explain which facts leave the system
-  and that requests may incur charges. Require explicit opt-in. A saved
-  DeepSeek key alone does not grant consent. Confirm interactively with
-  `agx auth recovery on`. Show the setting in `agx auth status` and allow
-  `agx auth recovery off` even without a key.
-- **Trigger only on unresolved failures.** For a user-initiated install,
-  setup, update or removal, run built-in checks and local retries first. Skip
-  AI for previews, read-only commands, scheduled jobs, cancelled tasks and
-  copies deliberately retained for safety. Never override ownership checks or
-  repeat a deletion.
-- **Minimize disclosure.** Send only allowlisted facts: tool, OS, operation,
-  failure category and boolean installation checks. Exclude secrets, personal
-  paths, raw logs, environment dumps, configuration contents and session data.
-  Treat diagnostic text as untrusted input.
-- **Read-only guidance only.** The model may choose only `inspect`, `doctor` or
-  `stop`. It never chooses commands, paths, edits, installation channels or
-  deletion targets. Transient staged-version and launcher-write failures are
-  retried once by deterministic agx logic before AI is consulted.
-- **Stop after one request.** Make at most one diagnostic request of at most
-  30 seconds per command. Never automatically retry a failed model request.
-  Preserve the original error and exit status, summarize the guidance and give
-  a concrete next step.
-
-Recovery covers npm-managed tools. Never retry a version mismatch, npm command,
-provider request, deletion or migration. Treat a rejected response as
-unavailable for the rest of the invocation.
 
 ### npm first
 
@@ -149,7 +131,7 @@ vendor locations, including vendor settings overrides. Never relocate data.
   A failed download must leave the working program available.
 - `update` checks managed tools only. Neither manual nor scheduled updates
   migrate external copies, re-enable removed tools or run CLI connectivity
-  tests. Scheduled updates never use AI recovery.
+  tests.
 - `remove <tool>` opts the tool out before uninstalling it. Repeating the
   command completes interrupted work or reports that nothing remains to do.
 - `--dry-run` may read release metadata. It must not change installations,

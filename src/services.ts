@@ -50,7 +50,6 @@ import { withLock } from './core/lock.js';
 import { createPlatform } from './platform/index.js';
 import { ADAPTERS, adapterByName, inspectCommandPath } from './adapters/index.js';
 import { probeLauncher, checkPath, summarize, type Acceptance } from './acceptance.js';
-import { createRecovery } from './recovery.js';
 import { providerById } from './providers.js';
 import { installOrUpdateNpm, uninstallManagedNpmPackage } from './installers/npm.js';
 
@@ -285,14 +284,13 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
   cleanupStaging(ctx.layout);
   const results: ToolActionResult[] = [];
   const { progress } = opts;
-  const recover = createRecovery(ctx, state, opts);
   const report: Progress | undefined =
     progress && ((message, ...bytes) => progress(`[${results.length + 1}/${adapters.length}] ${message}`, ...bytes));
   for (const adapter of adapters) {
     report?.(`Checking ${adapter.title}`);
     // Publish a verified native version only after the launcher and state are both in place.
     const pending = adapter.kind === 'native' ? structuredClone(state) : state;
-    const result = await runInstaller(adapter, ctx, pending, { ...opts, recover, progress: report });
+    const result = await runInstaller(adapter, ctx, pending, { ...opts, progress: report });
     if (adapter.kind === 'native' && result.ok) bindNative(ctx, pending, adapter, result);
     else saveState(ctx.layout, pending);
     state.tools[adapter.name] = pending.tools[adapter.name];
@@ -315,30 +313,16 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
       const code = (err as NodeJS.ErrnoException)?.code;
       const transient = typeof code === 'string' && transientCodes.includes(code);
       if (!transient || !installationCompleted(result) || result.outcome === 'retained') throw err;
-      let finalError: unknown = err;
-      let retried = false;
-      let ownershipOrVersionFailed = false;
       try {
         checkLaunchers(ctx, state, [adapter]);
         const current = inspectTool(ctx.layout, adapter);
-        if (!current.healthy || current.version !== result.version) {
-          ownershipOrVersionFailed = true;
-        } else {
-          try {
-            write();
-            if (inspectTool(ctx.layout, adapter).bound) retried = true;
-            else ownershipOrVersionFailed = true;
-          } catch (retryErr) {
-            finalError = retryErr;
-          }
+        if (current.healthy && current.version === result.version) {
+          write();
+          if (inspectTool(ctx.layout, adapter).bound) continue;
         }
       } catch {
-        ownershipOrVersionFailed = true;
+        /* retry failed; keep the original error */
       }
-      if (retried) continue;
-      const finalCode = (finalError as NodeJS.ErrnoException)?.code;
-      const finalTransient = typeof finalCode === 'string' && transientCodes.includes(finalCode);
-      if (finalTransient && !ownershipOrVersionFailed) await recover?.(adapter, 'launcher-write');
       throw err;
     }
   }

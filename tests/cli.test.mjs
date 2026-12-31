@@ -454,7 +454,6 @@ test('state preserves opt-outs and rejects invalid enrollment without overwritin
   for (const invalid of [
     { ...state, updateIntervalHours: 0 },
     { ...state, updateIntervalHours: '24' },
-    { ...state, aiRecovery: 'yes' },
     { ...state, defaultModel: '' },
     { ...state, tools: { codex: { boundTarget: 42 } } },
     { ...state, provider: ['deepseek'] },

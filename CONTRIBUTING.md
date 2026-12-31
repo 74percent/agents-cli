@@ -37,8 +37,13 @@ run `node dist/cli.js list` after a build.
 `npm pack` builds two standalone entry points and includes their dependency
 licenses in `dist/NOTICE`. The package has no install scripts or external runtime
 dependencies. Review the file list with `npm pack --dry-run` before publishing.
-Verify npm scope ownership and the release version before the first public
-release, then update the Quick start to use the published package.
+For the published CLI, follow the [Quick start](README.md#quick-start).
+
+### Release history
+
+The [npm 1.0.0 package](https://www.npmjs.com/package/@74percent/agx/v/1.0.0)
+was built from [`c0fde94`](https://github.com/74percent/agents-cli/commit/c0fde94b073d4cb714229992307e693d4180db4d).
+The earlier Git tag `v1.0.0` predates npm packaging.
 
 ## Code conventions
 

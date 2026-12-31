@@ -1,45 +1,36 @@
 # agx
 
-Manage agy, Claude Code, Codex, OpenCode, and Pi on Linux, macOS, and Windows.
-Inspect launchers, find a tool’s settings and sessions, and update
-the tools you manage. Each CLI keeps its own configuration and data.
+Install and update agy, Claude Code, Codex, OpenCode, and Pi from one terminal.
+Each tool keeps its own settings and sessions.
 
-[Quick start](#quick-start) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
+[npm](https://www.npmjs.com/package/@74percent/agx) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
 
 ## Quick start
 
-Use **Node.js 22.19.0 or newer** with npm on Linux, macOS, or Windows.
-Run setup as the user who will use the tools.
-
-**Before the first npm release**, download the agx package from a trusted
-source and run this command in the directory containing the archive.
-
-```sh
-npx -y ./74percent-agx-1.0.0.tgz init
-```
-
-Once the package is published, the same setup works directly from npm.
+On Linux, macOS, or Windows, use **Node.js 22.19.0 or newer** with npm.
+Run this command as your regular user.
 
 ```sh
 npx -y @74percent/agx@latest init
 ```
 
-Enter your [DeepSeek API key](#optional-deepseek-setup) at the hidden prompt,
-or add `--provider none` to use the tools with their own authentication.
-Add `--dry-run` to preview setup without deploying agx.
+Enter your [DeepSeek API key](#optional-deepseek-setup) at the hidden prompt.
+To keep each tool’s own authentication, append `--provider none`.
+To preview changes first, append `--dry-run`.
 
 Setup installs agx under `~/.agx`, checks enabled tools, configures PATH,
-and schedules daily tool updates. Open a new terminal and run
+and schedules daily tool updates. On Linux, agy needs glibc, Bash, and curl or wget.
 
-```sh
-agx list
-agx info codex
-agx doctor
-```
+Open a new terminal and run `agx list` to check your tools. Use `agx info claude`
+to locate a launcher, settings, and sessions. If your shell finds a different
+installation, run `agx doctor`.
 
-Rerun the one-line setup with a newer package to upgrade agx itself.
-Daily commands use the installed copy and work independently of the npm cache.
-See [Contributing](CONTRIBUTING.md#development) to build from source.
+## Updates
+
+- **Tools** update daily by default. Run `agx update` to check now or
+  `agx update codex` to update one tool. agy handles its own updates.
+- **agx** upgrades when you rerun the Quick start command. Use the same provider
+  option as before. Once installed, agx runs independently of the npm cache.
 
 ## Commands
 
@@ -48,17 +39,15 @@ See [Contributing](CONTRIBUTING.md#development) to build from source.
 | `agx list [--paths] [--json]` | Show versions, status, PATH conflicts, and last update results |
 | `agx info <tool> [--json]` | Locate the launcher, executable, settings, sessions, and logs |
 | `agx doctor [--json]` | Check PATH, credential services, recorded schedule, and locks |
-| `agx init [--provider <id>] [--no-key] [--no-schedule]` | Set up enabled tools and optional provider defaults |
+| `agx init [--provider <id>] [--no-key] [--no-schedule]` | Set up agx, enabled tools, and provider defaults |
 | `agx install <tool>` | Install, repair, or re-enable one tool |
 | `agx update [tool]` | Check one managed tool or all managed tools |
 | `agx remove <tool>` | Uninstall a managed npm package or unbind a native tool |
 | `agx auth <status\|set\|remove> [--provider <id>]` | Check, replace, or clear a saved key |
 
 Add `--dry-run` to `init`, `install`, `update`, or `remove` to preview changes.
-During setup, `agx init` shows the current step and elapsed time. Claude Code
-downloads show a percentage when the size is known. Redirected stderr gets one
-line per step. Previews may query release services. They skip installation, credential prompts,
-and scheduling. `--no-schedule` leaves any existing schedule in place.
+Previews may query release services. They skip installation, credential prompts,
+and scheduling. `agx init --no-schedule` leaves any existing schedule in place.
 
 Use `agx --help` for syntax and `agx --version` for the manager version.
 Exit codes are `0` for success, `1` for operational errors, `2` for invalid
@@ -77,7 +66,7 @@ usage, and `130` for a cancelled key prompt.
 agx keeps one active installation per managed tool. It checks the npm `latest`
 tag and skips prereleases and incompatible builds. It stages replacements and
 defers updates when it detects an active process. Unrelated installations stay in
-place. On Linux, the agy installer needs glibc, Bash, and curl or wget.
+place.
 
 Removal drops the agx launcher and opts the tool out of future setup and updates.
 Settings, sessions, and credentials remain in place. Run `agx install <tool>`

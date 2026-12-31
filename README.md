@@ -27,6 +27,30 @@ to locate a launcher, settings, and sessions. If your shell finds a different
 installation, run `agx doctor`. If a download fails, retry just that tool with
 `agx install <tool>`, for example `agx install claude`.
 
+### What the final check means
+
+Setup and installation execute the managed launcher with `--version`. The
+report separates the local runtime, PATH precedence and model connection.
+
+```text
+Agent        Version  Runtime  PATH              Model
+Claude Code  2.1.0    OK       Restart required  Connected
+Codex        1.0.0    OK       OK                Cached
+```
+
+`Connected` means the CLI replied during this command. `Cached` reuses a
+successful check for the same installation and settings. With no saved key
+or with vendor authentication, agx checks local execution only. Open a
+new terminal after PATH changes and run `agx doctor` to check resolution.
+
+### Layout
+
+The fixed root is `~/.agx` (`%USERPROFILE%\.agx` on Windows). Only `bin`
+goes on PATH. `lib` holds the manager, `apps` holds one npm prefix per tool
+and `tmp` holds work, locks and rollback data. Logs, protected credentials
+and management state live in `logs`, `credentials` and `state.json`.
+The installation location is fixed. agx creates its state on first use.
+
 ## Why agx?
 
 Each agent has its own installer, update process and data directories.
@@ -79,12 +103,13 @@ Updates never migrate external installations.
 | --- | --- |
 | `agx list [--paths] [--json]` | Show versions, status, PATH conflicts, and last update results |
 | `agx info <tool> [--json]` | Locate the launcher, executable, settings, sessions, and logs |
-| `agx doctor [--json]` | Check PATH, credential services, recorded schedule, and locks |
+| `agx doctor [--json]` | Run managed launchers locally and check PATH, credentials, schedule and locks |
 | `agx init [--provider <id>] [--no-key] [--no-schedule]` | Set up agx, enabled tools, and provider defaults |
 | `agx install <tool>` | Install, repair, or re-enable one tool |
 | `agx update [tool]` | Check one managed tool or all managed tools |
 | `agx remove <tool>` | Uninstall one managed tool and keep user data |
 | `agx auth <status\|set\|remove> [--provider <id>]` | Check, replace, or clear a saved key |
+| `agx auth recovery <on\|off>` | Enable or disable optional DeepSeek diagnostics |
 
 Add `--dry-run` to `init`, `install`, `update`, or `remove` to preview changes.
 Previews may query release services. They skip installation, credential prompts,
@@ -99,10 +124,14 @@ usage, and `130` for a cancelled key prompt.
 | Tool | Installation and updates | Effect of `agx remove` |
 | --- | --- | --- |
 | `agy` | Vendor installer and vendor updates | Remove the verified agx-installed executable |
-| `claude` | Native Claude Code release verified against the official SHA-256 manifest | Remove the managed entry and verified version files |
+| `claude` | npm · `@anthropic-ai/claude-code` | Run npm uninstall |
 | `codex` | npm · `@openai/codex` | Run npm uninstall |
 | `opencode` | npm · `@opencode/cli` | Run npm uninstall |
 | `pi` | npm · `@earendil-works/pi-coding-agent` | Run npm uninstall |
+
+agx prefers maintained official npm packages. [Anthropic](https://github.com/anthropics/claude-code#readme)
+marks npm installation as deprecated but still publishes current releases.
+agy uses Google's installer. Registry errors never switch installation channels.
 
 agx keeps one active installation per managed tool. It checks the npm `latest`
 tag and skips prereleases and incompatible builds. It stages replacements and
@@ -137,9 +166,7 @@ Automatic updates never run model checks.
   `agx auth remove` to delete it from the store.
 
 agy uses its own login. Other tools may honor existing credentials or explicit
-options. The setup summary labels values returned by a CLI as `reported` and
-requested defaults as `configured`. A successful response alone cannot verify
-the reasoning effort.
+options. A successful reply alone cannot confirm the model or effort if a CLI omits them.
 
 | System | Credential storage | Scheduled updates |
 | --- | --- | --- |
@@ -149,6 +176,21 @@ the reasoning effort.
 
 agx has no plaintext storage fallback. See [credential troubleshooting](docs/ISSUES.md#key-prompt-is-skipped-or-credential-lookup-fails)
 and the [security policy](SECURITY.md) before sharing diagnostics.
+
+### Optional AI recovery
+
+Recovery is off by default. Run `agx auth recovery on` to review and confirm
+what is shared. Check with `agx auth status` or disable with `agx auth recovery off`.
+
+After local checks and one deterministic retry fail for an npm-managed tool,
+agx can ask DeepSeek for a read-only diagnosis and next step during setup,
+installation, manual updates or removal. It sends the tool, OS, operation,
+failure category and boolean checks. One request per command may incur charges.
+
+Transient staged-version and launcher-write failures are retried once locally
+before AI is used. AI never chooses commands, paths or file edits. Previews,
+scheduled jobs and `--provider none` skip recovery. See
+[troubleshooting](docs/ISSUES.md#ai-recovery).
 
 ## License
 

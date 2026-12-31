@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppLayout, ToolAdapter, ToolStateRecord } from '../core/contracts.js';
+import type { AppLayout, ToolAdapter } from '../core/contracts.js';
 import {
   findDbFiles,
   isExecutableFile,
@@ -18,20 +18,6 @@ function realPath(file: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-// Older installations only recorded the target in the launcher itself.
-function agyTarget(layout: AppLayout, record?: ToolStateRecord): string | undefined {
-  if (record?.boundTarget) return record.boundTarget;
-  const entry = layout.managedBin('agy');
-  if (layout.platform !== 'win32') {
-    return layout
-      .vendorAgyCandidates()
-      .find(
-        file => isOwnedNativeSymlink(entry, file) && (record?.management || isExecutableFile(file, layout.platform)),
-      );
-  }
-  return windowsTarget(entry);
 }
 
 function windowsTarget(entry: string): string | undefined {
@@ -77,7 +63,7 @@ export const agyAdapter: ToolAdapter = {
   versionArgs: ['--version'],
 
   resolveBin: findVendorAgy,
-  boundTarget: agyTarget,
+  boundTarget: (_layout, record) => record?.boundTarget,
   findVendorEntry: findVendorAgy,
   installDir: () => null,
 

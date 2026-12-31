@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import spawn from 'cross-spawn';
 import { createLayout } from '../dist/core/paths.js';
+import { createInitialState } from '../dist/core/state.js';
 import { createStage } from '../dist/core/system.js';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agx deploy '));
@@ -53,8 +54,10 @@ try {
   const original = stamp();
   assert.equal(deploy().status, 0);
   assert.equal(stamp(), original, 'An unchanged manager should be reused');
-  fs.writeFileSync(metadata, JSON.stringify({ name: 'agx', version: '1.0.0', type: 'module' }));
+  fs.writeFileSync(metadata, JSON.stringify({ name: pkg.name, version: '0.0.1', type: 'module' }));
   fs.mkdirSync(path.join(layout.libDir, 'core'));
+  assert.match(deploy().stderr, /Cannot confirm ownership/);
+  fs.rmdirSync(path.join(layout.libDir, 'core'));
   const upgrade = deploy();
   assert.equal(upgrade.status, 0, upgrade.stderr);
   assert.equal(JSON.parse(fs.readFileSync(metadata, 'utf8')).name, pkg.name);
@@ -110,7 +113,7 @@ try {
     ['agy', 'claude', 'codex', 'opencode', 'pi'].map(name => [name, { management: 'disabled' }]),
   );
   fs.mkdirSync(target.managedRoot);
-  fs.writeFileSync(target.stateFile, JSON.stringify({ tools }));
+  fs.writeFileSync(target.stateFile, JSON.stringify({ ...createInitialState(), tools }));
   const init = ['init', '--provider', 'none', '--no-schedule'];
   const preview = npx(...init, '--dry-run');
   assert.equal(preview.status, 0, preview.stderr);

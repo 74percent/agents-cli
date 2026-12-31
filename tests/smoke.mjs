@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createInitialState } from '../dist/core/state.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -183,6 +184,30 @@ await test('npm removes its own package, keeps data, and respects opt-out on upd
     assert.match(failure.stderr, /npm uninstall failed/);
     assert.ok(fs.existsSync(entry) && fs.existsSync(pkgDir));
 
+    // An npm exit permits inspection, never another uninstall or a successful exit.
+    const stateFile = path.join(root, 'state.json');
+    const pending = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    fs.writeFileSync(stateFile, JSON.stringify({ ...pending, aiRecovery: true }));
+    fs.mkdirSync(path.join(root, 'credentials'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'credentials', 'deepseek.cred'), 'fixture');
+    fs.writeFileSync(path.join(home, 'systemd-creds'), '#!/bin/sh\necho testing-only\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(home, 'npm'), '#!/bin/sh\necho "$1" >> "$HOME/attempts"\nexit 7\n', { mode: 0o755 });
+    const mock = path.join(home, 'provider.mjs');
+    fs.writeFileSync(
+      mock,
+      `globalThis.fetch=async()=>Response.json({choices:[{message:{content:'{"action":"inspect"}'}}]});`,
+    );
+    const inspected = runCli(['remove', 'codex'], {
+      home,
+      env: { PATH: home + ':/usr/bin:/bin', NODE_OPTIONS: '--import=' + mock },
+    });
+    assert.equal(inspected.status, 1, inspected.stderr);
+    assert.match(inspected.stderr, /Inspected managed files/);
+    assert.match(inspected.stderr, /npm uninstall failed \(7\)/);
+    assert.equal(fs.readFileSync(path.join(home, 'attempts'), 'utf8'), 'uninstall\n');
+    assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).tools.codex.management, 'removing');
+    assert.ok(fs.existsSync(entry) && fs.existsSync(pkgDir));
+
     const result = runCli(['remove', 'codex'], { home });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.existsSync(pkgDir), false);
@@ -206,8 +231,9 @@ await test('remove rejects unknown ownership and honors the update lock', () => 
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"user-project"}');
     assert.match(runCli(['remove', 'pi'], { home }).stderr, /ownership/);
+    fs.mkdirSync(path.join(root, 'tmp', 'update.lock.d'), { recursive: true });
     fs.writeFileSync(
-      path.join(root, 'lock', 'update.lock'),
+      path.join(root, 'tmp', 'update.lock.d', 'owner.json'),
       JSON.stringify({
         pid: process.pid,
         startedAt: Date.now(),
@@ -229,6 +255,10 @@ await test('remove agy preserves a pre-existing executable and user settings', (
     fs.mkdirSync(path.dirname(vendor), { recursive: true });
     fs.writeFileSync(vendor, '#!/bin/sh\necho 1.6.6\n', { mode: 0o755 });
     fs.symlinkSync(vendor, path.join(cliRoot, 'bin', 'agy'));
+    fs.writeFileSync(
+      path.join(cliRoot, 'state.json'),
+      JSON.stringify({ ...createInitialState(), tools: { agy: { management: 'managed', boundTarget: vendor } } }),
+    );
     const dataDir = path.join(home, '.gemini', 'antigravity-cli');
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(path.join(dataDir, 'settings.json'), '{}\n');
@@ -265,11 +295,10 @@ await test('Claude removal keeps an unowned installation and settings', () => {
     const infoRes = runCli(['info', 'claude', '--json'], { home });
     assert.equal(infoRes.status, 0);
     const info = JSON.parse(infoRes.stdout);
-    assert.equal(info.installed, true);
-    assert.equal(info.version, null); // Listing never executes vendor programs.
-    assert.match(info.source, /downloads\.claude\.ai/);
-    assert.equal(info.installDir, versionsDir);
-
+    assert.equal(info.installed, false);
+    assert.equal(info.version, null);
+    assert.equal(info.installDir, path.join(home, '.agx', 'apps', 'claude'));
+    assert.ok(info.paths.some(item => item.path === entry));
     const removeRes = runCli(['remove', 'claude'], { home });
     assert.equal(removeRes.status, 0);
     assert.match(removeRes.stdout, /external installation retained/);
@@ -320,7 +349,7 @@ await test('init and install distinguish retained copies, failed cleanup and cac
         configuredEffort: 'high',
       },
     };
-    put('.agx/state.json', { schemaVersion: 3, tools });
+    put('.agx/state.json', { ...createInitialState(), tools });
     const invoke = (...args) => runCliAsync(args, { home, env });
     const setup = await invoke('init', '--no-schedule', '--no-key');
     assert.equal(setup.status, 0, setup.stderr + setup.stdout);
@@ -328,11 +357,29 @@ await test('init and install distinguish retained copies, failed cleanup and cac
     assert.doesNotMatch(setup.stdout, /retry agx install|Setup incomplete/i);
     put('.agx/credentials/deepseek.cred', 'fixture');
     put('bin/systemd-creds', '#!/bin/sh\necho testing-only\n');
+    assert.match(setup.stdout, /OpenCode\s+2\.0\.0\s+OK\s+Restart required\s+No key/);
+    env.PATH = path.join(home, '.agx/bin') + ':' + env.PATH;
     const install = await invoke('install', 'opencode');
     assert.equal(install.status, 0, install.stderr + install.stdout);
-    assert.match(install.stdout, /Model: Connected/);
+    assert.match(install.stdout, /OpenCode\s+2\.0\.0\s+OK\s+OK\s+Cached/);
+    assert.match(install.stdout, /1\/1 managed launchers runnable/);
     assert.doesNotMatch(install.stderr, /Checking DeepSeek connectivity/);
     assert.equal(fs.readFileSync(old, 'utf8'), 'old');
+    const conflict = put('bin/opencode', '#!/bin/sh\nexit 75\n');
+    const shadowed = runCli(['doctor', '--json'], {
+      home,
+      env: { ...env, PATH: path.dirname(conflict) + ':' + env.PATH },
+    });
+    assert.equal(shadowed.status, 1);
+    const row = JSON.parse(shadowed.stdout).runtime[0];
+    assert.equal(row.runtime, 'OK');
+    assert.equal(row.path, 'Conflict');
+    fs.unlinkSync(conflict);
+    const real = put(app + '.bin/opencode', '#!/bin/sh\necho 9.9.9\n');
+    const mismatch = runCli(['doctor', '--json'], { home, env });
+    assert.equal(mismatch.status, 1);
+    assert.equal(JSON.parse(mismatch.stdout).runtime[0].runtime, 'Mismatch');
+    fs.writeFileSync(real, '#!/bin/sh\n[ "$1" = --version ] || exit 9\necho 2.0.0\n');
     const pkg = 'old/lib/node_modules/' + name;
     put(pkg + '/package.json', { name, version: '1.0.0', bin: { opencode: 'index.js' } });
     const target = put(pkg + '/index.js', 'old');
@@ -349,6 +396,14 @@ await test('init and install distinguish retained copies, failed cleanup and cac
       assert.match(failure.stdout, /retry agx install opencode/);
       assert.ok(fs.existsSync(target));
     }
+    fs.unlinkSync(path.join(home, 'bin/npm'));
+    const current = JSON.parse(fs.readFileSync(path.join(home, '.agx/state.json'), 'utf8'));
+    delete current.tools.opencode.verification;
+    put('.agx/state.json', current);
+    const rejected = await invoke('init', '--no-schedule', '--no-key');
+    assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+    assert.match(rejected.stdout, /OpenCode\s+2\.0\.0\s+OK\s+OK\s+Failed/);
+    assert.doesNotMatch(rejected.stdout, /Setup complete/);
   } finally {
     server.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -373,7 +428,10 @@ await test('network error preserves installed old program', async () => {
     fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"@openai/codex","version":"0.180.0"}\n');
     const fakeBin = path.join(app, 'node_modules', '.bin', 'codex');
     fs.writeFileSync(fakeBin, '#!/bin/sh\necho 0.180.0\n', { mode: 0o755 });
-    fs.writeFileSync(path.join(home, '.agx', 'state.json'), '{"tools":{"codex":{"installed":true}}}');
+    fs.writeFileSync(
+      path.join(home, '.agx', 'state.json'),
+      JSON.stringify({ ...createInitialState(), tools: { codex: { management: 'managed' } } }),
+    );
     fs.writeFileSync(path.join(app, 'MARKER'), 'keep');
     const res = await runCliAsync(['update', 'codex'], {
       home,
@@ -422,7 +480,10 @@ await test('in-use tool defers update and keeps old program', async () => {
     fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"@openai/codex","version":"0.180.0"}\n');
     const fakeBin = path.join(app, 'node_modules', '.bin', 'codex');
     fs.writeFileSync(fakeBin, '#!/bin/sh\necho 0.180.0\n', { mode: 0o755 });
-    fs.writeFileSync(path.join(home, '.agx', 'state.json'), '{"tools":{"codex":{"installed":true}}}');
+    fs.writeFileSync(
+      path.join(home, '.agx', 'state.json'),
+      JSON.stringify({ ...createInitialState(), tools: { codex: { management: 'managed' } } }),
+    );
     fs.writeFileSync(path.join(app, 'MARKER'), 'keep');
     sleeper = spawn('sleep', ['5'], { cwd: app, stdio: 'ignore' });
     await sleep(200);

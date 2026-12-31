@@ -28,7 +28,6 @@ export const piAdapter: ToolAdapter = {
   title: 'Pi',
   kind: 'npm',
   pkg: '@earendil-works/pi-coding-agent',
-  legacyPkg: '@mariozechner/pi-coding-agent',
   binName: 'pi',
   versionArgs: ['--version'],
 

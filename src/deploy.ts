@@ -49,27 +49,11 @@ function checkExistingLibrary(layout: AppLayout, allowTemps = false) {
   });
   if (generatedOnly) return temps;
   const manifest = path.join(layout.libDir, 'package.json');
-  const known = new Set([
-    ...runtime,
-    // The original source deployment included unbundled modules and source maps.
-    'adapters',
-    'core',
-    'installers',
-    'platform',
-    'cli.js.map',
-    'launcher.js.map',
-    ...['providers', 'services', 'progress'].flatMap(name => [name + '.js', name + '.js.map']),
-    'run-update.cmd',
-    'run-update.sh',
-    'package.json',
-    'package-lock.json',
-    'assets',
-    'node_modules',
-  ]);
+  const known = new Set([...runtime, 'run-update.cmd', 'run-update.sh', 'package.json', 'assets']);
   if (
     entries.some(e => e.isSymbolicLink() || !known.has(e.name)) ||
     !fs.existsSync(manifest) ||
-    !['agx', manager.name].includes(JSON.parse(fs.readFileSync(manifest, 'utf8')).name)
+    JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== manager.name
   ) {
     throw new Error(`Cannot confirm ownership of ${layout.libDir}. Inspect the directory before deploying again.`);
   }

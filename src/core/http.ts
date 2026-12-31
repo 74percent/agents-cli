@@ -97,7 +97,7 @@ async function request<T>(
       const timeout = controller.signal.aborted;
       if (!timeout && !interrupted(err)) throw err;
       if (!delay) {
-        if (timeout) throw new Error('Request timed out');
+        if (timeout) throw new Error(`${operation} timed out`);
         if (!i) throw err;
         throw new Error(`${operation} interrupted after ${i + 1} attempts`, { cause: err });
       }

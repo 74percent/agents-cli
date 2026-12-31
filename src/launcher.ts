@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { createLayout } from './core/paths.js';
 import { loadState } from './core/state.js';
-import { spawnInteractive } from './core/system.js';
+import { isolatedEnv, safeRm, spawnInteractive } from './core/system.js';
 import { createPlatform } from './platform/index.js';
 import { adapterByName, anyConfigArg, isInfoOnlyArgs } from './adapters/index.js';
 import { providerById } from './providers.js';
@@ -30,8 +30,19 @@ export async function runLaunchedTool(toolName: string, userArgs: string[] = pro
   const infoOnly = isInfoOnlyArgs(userArgs);
   const redirected = !infoOnly ? adapter.redirectUpdateCommand?.(userArgs) : null;
   if (redirected) return spawnInteractive(layout.managedBin('agx'), redirected, env, { onWarn: warn });
-  if (infoOnly || adapter.isManagementCommand(userArgs))
+  if (infoOnly) {
+    adapter.applyAntiAutoUpdateEnv(env);
+    const isolated = isolatedEnv(env);
+    try {
+      return spawnInteractive(binPath, userArgs, isolated.env, { onWarn: warn });
+    } finally {
+      safeRm(isolated.home);
+    }
+  }
+  if (adapter.isManagementCommand(userArgs)) {
+    adapter.applyAntiAutoUpdateEnv(env);
     return spawnInteractive(binPath, userArgs, env, { onWarn: warn });
+  }
 
   adapter.applyAntiAutoUpdateEnv(env);
   let stateProvider: string | null = null;

@@ -4,11 +4,13 @@ import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import { checkManager, deployManager, manager } from './deploy.js';
 import type { AppContext, ProviderProfile, ToolActionResult } from './core/contracts.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './core/paths.js';
-import { appendLog, loadState } from './core/state.js';
+import { appendLog, loadState, saveState } from './core/state.js';
 import { LockBusyError, withLock } from './core/lock.js';
+import { NpmRemovalFailure } from './installers/npm.js';
+import { createRecovery } from './recovery.js';
 import { createProgress } from './progress.js';
 import { nowIso } from './core/system.js';
-import { adapterByName, inspectCommandPath, listAdapterNames } from './adapters/index.js';
+import { adapterByName, listAdapterNames } from './adapters/index.js';
 import { listProviderIds, providerById } from './providers.js';
 import {
   buildDoctor,
@@ -17,9 +19,8 @@ import {
   configureProvider,
   createContext,
   deployAll,
-  installationCompleted,
+  acceptInstallation,
   migrateInstallations,
-  modelStatusForTool,
   removeCredential,
   removeTool,
   renderDoctor,
@@ -28,7 +29,6 @@ import {
   runInstallers,
   saveValidatedCredential,
   updateTools,
-  verifyInstalledTools,
 } from './services.js';
 
 const HELP = `agx — manage local coding CLIs
@@ -44,11 +44,12 @@ Manage
   agx update [tool] [--dry-run]
   agx remove <tool> [--dry-run]
   agx auth <status|set|remove> [--provider <id>]
+  agx auth recovery <on|off>   Optional DeepSeek diagnostics (off by default)
 
 Tools: ${listAdapterNames().join(', ')}
 Providers: ${listProviderIds().join(', ')}
 Run init to set up agx and enabled tools under your user account.
-Init and install migrate verified copies of supported tools.
+Init and install prefer maintained npm packages and migrate verified copies.
 Use remove to uninstall managed programs and keep settings and sessions.
 Use --dry-run to preview changes. Use --version to print the agx version.
 `;
@@ -264,7 +265,7 @@ async function runCli(argv = process.argv.slice(2)) {
     }
     const progress = dryRun ? undefined : createProgress();
     progress?.update('Acquiring update lock');
-    const { state, deploy, verified } = await runLocked(ctx, INSTALL_WAIT_MS, dryRun, async () => {
+    const { deploy, checks } = await runLocked(ctx, INSTALL_WAIT_MS, dryRun, async () => {
       const state = loadState(ctx.layout);
       if (!dryRun) {
         progress?.update('Setting up agx');
@@ -278,42 +279,33 @@ async function runCli(argv = process.argv.slice(2)) {
       );
       state.updateIntervalHours = UPDATE_INTERVAL_HOURS;
       const deploy = await deployAll(ctx, state, {
+        operation: cmd,
         dryRun,
         progress: progress?.update,
         noSchedule: Boolean(values['no-schedule']),
       });
-      let verified = true;
-      if (!dryRun && provider.requiresCredential && keyRes.changed && keyRes.available) {
-        verified = (await verifyInstalledTools(ctx, state, deploy.results, progress?.update)).every(r => r.ok);
-      }
-      return { state, deploy, verified };
+      const checks = dryRun
+        ? undefined
+        : await acceptInstallation(ctx, state, deploy.results, progress?.update, deploy.originalPath);
+      return { deploy, checks };
     }).finally(() => progress?.stop());
     console.log('\nDeployment');
-    for (const r of deploy.results) {
-      const a = adapterByName(r.tool)!;
-      console.log('  ' + formatAction(r));
-      if (dryRun || !installationCompleted(r)) continue;
-      if (provider.requiresCredential || a.kind === 'native')
-        console.log('    Model:', modelStatusForTool(a.name, state, storage ? keyRes.available : undefined));
-      const { shadowedBy } = inspectCommandPath(a, ctx.layout, r.program);
-      if (shadowedBy) console.log(`    Warning: ${shadowedBy} bypasses the agx launcher.`);
-    }
+    for (const r of deploy.results) console.log('  ' + formatAction(r));
+    if (checks) console.log('\n' + checks.text);
     console.log(`\nAutomatic updates: ${deploy.task.detail}`);
     if (storage) console.log(`Credential storage: ${storage.detail}`);
     const failed = deploy.results.filter(r => !r.ok);
-    const setupError = !deploy.task.ok || keyRes.saveFailed || !verified;
+    const setupError = !deploy.task.ok || keyRes.saveFailed || checks?.failed;
     const pending = deploy.results.filter(r => r.migrationPending);
     process.exitCode = failed.length || pending.length || setupError ? 1 : 0;
     if (!dryRun) {
-      if (deploy.pathChanged) console.log('Open a new terminal to use the updated PATH.');
       if (failed.length) {
-        const count = deploy.results.filter(installationCompleted).length;
-        console.log(`\nSetup incomplete. ${count} of ${deploy.results.length} tools installed. Retry with:`);
+        console.log('\nSetup incomplete. Retry with:');
         for (const r of failed) console.log(`  agx install ${r.tool}`);
       }
       for (const r of pending) console.log(`Check the previous installation, then retry agx install ${r.tool}.`);
       if (setupError) console.log('Run agx doctor for details.');
-      if (!process.exitCode) console.log('Ready. Run agx list to see your tools.');
+      if (!process.exitCode && !checks?.restart) console.log('Setup complete. Run agx list to see your tools.');
     }
     return;
   }
@@ -326,30 +318,26 @@ async function runCli(argv = process.argv.slice(2)) {
     await runLocked(ctx, INSTALL_WAIT_MS, dryRun, async () => {
       const state = loadState(ctx.layout);
       const progress = dryRun ? undefined : createProgress();
-      const opts = { dryRun, progress: progress?.update, migrate: true };
+      const opts = { operation: 'install' as const, dryRun, progress: progress?.update };
       let r: ToolActionResult;
+      let checks;
       try {
-        [r] = await runInstallers(ctx, state, [adapter], opts);
-        migrateInstallations(ctx, [r], opts);
+        if (!dryRun) {
+          checkManager(ctx);
+          deployManager(ctx, state);
+        }
+        const results = await runInstallers(ctx, state, [adapter], opts);
+        [r] = results;
+        migrateInstallations(ctx, results, opts);
+        if (!dryRun) checks = await acceptInstallation(ctx, state, results, progress?.update);
       } finally {
         progress?.stop();
       }
       console.log(formatAction(r));
-      if (!r.ok || r.migrationPending) process.exitCode = 1;
+      if (checks) console.log('\n' + checks.text);
+      if (!r.ok || r.migrationPending || checks?.failed) process.exitCode = 1;
       if (r.migrationPending && !dryRun)
         console.log(`Check the previous installation, then retry agx install ${r.tool}.`);
-      if (dryRun || !installationCompleted(r) || adapter.kind === 'native') return;
-      const provider = providerById(state.provider);
-      if (!provider?.requiresCredential) return;
-      try {
-        if (!ctx.platform.credentials.read(provider.id)?.key) return;
-      } catch {
-        console.error('Model check skipped. Run agx auth status to check credential storage.');
-        return;
-      }
-      const [check] = await verifyInstalledTools(ctx, state, [r], message => console.error(message + '...'));
-      console.log('Model:', modelStatusForTool(r.tool, state, true));
-      if (check && !check.ok) process.exitCode = 1;
     });
     return;
   }
@@ -364,11 +352,15 @@ async function runCli(argv = process.argv.slice(2)) {
       scheduled ? 0 : INSTALL_WAIT_MS,
       Boolean(values['dry-run']),
       async () => {
-        const { results } = await updateTools(ctx, positionals, { scheduled, dryRun: Boolean(values['dry-run']) });
+        const { results } = await updateTools(ctx, positionals, {
+          operation: cmd,
+          scheduled,
+          dryRun: Boolean(values['dry-run']),
+        });
         if (!results.length && !scheduled)
           console.log('No managed packages to update. Run agx list to see tool status.');
         for (const r of results) {
-          const line = formatAction(r);
+          const line = formatAction(r) + (r.runtime ? ` [Runtime: ${r.runtime.runtime}, PATH: ${r.runtime.path}]` : '');
           if (scheduled && !values['dry-run']) appendLog(ctx.layout, line);
           else process.stdout.write(`${line}\n`);
         }
@@ -384,8 +376,17 @@ async function runCli(argv = process.argv.slice(2)) {
     if (positionals.length !== 1) fail('Usage: agx remove <tool> [--dry-run]', 2);
     const adapter = mustAdapter(positionals[0]);
     await runLocked(ctx, 0, Boolean(values['dry-run']), async () => {
-      const r = removeTool(ctx, adapter.name, { dryRun: Boolean(values['dry-run']) });
-      process.stdout.write(`${adapter.title}: ${r.action} (${r.detail})\n`);
+      const dryRun = Boolean(values['dry-run']);
+      try {
+        const r = removeTool(ctx, adapter.name, { dryRun });
+        process.stdout.write(`${adapter.title}: ${r.action} (${r.detail})\n`);
+      } catch (err) {
+        if (err instanceof NpmRemovalFailure && !dryRun) {
+          const recover = createRecovery(ctx, loadState(ctx.layout), { operation: 'remove' });
+          await recover?.(adapter, 'npm-remove');
+        }
+        throw err;
+      }
     });
     return;
   }
@@ -393,12 +394,45 @@ async function runCli(argv = process.argv.slice(2)) {
   if (cmd === 'auth') {
     const { values, positionals } = parse(rest, { provider: { type: 'string' } });
     const sub = positionals[0] || 'status';
+    if (sub === 'recovery') {
+      const mode = positionals[1];
+      if (positionals.length !== 2 || !['on', 'off'].includes(mode) || values.provider !== undefined)
+        fail('Usage: agx auth recovery <on|off>', 2);
+      if (mode === 'on') {
+        if (!ctx.platform.capabilities.manage || !ctx.platform.capabilities.credentials)
+          fail('AI recovery is unsupported on this platform.', 2);
+        if (!process.stdin.isTTY || !process.stdout.isTTY)
+          fail('Interactive confirmation required for AI recovery.', 2);
+        console.log(
+          'On unresolved failures, share the tool, OS, operation, failure category and boolean checks with DeepSeek.',
+        );
+        console.log(
+          'One diagnostic request per command may incur API charges. No logs, paths or file contents are sent.',
+        );
+        console.log('AI recovery only returns read-only diagnostics and a next step.');
+        const answer = await readHiddenLine('Enable AI recovery? Type yes to confirm (hidden): ');
+        if (answer.cancelled || answer.value.trim().toLowerCase() !== 'yes') {
+          console.log('AI recovery setting unchanged.');
+          if (answer.cancelled) process.exitCode = 130;
+          return;
+        }
+      }
+      await runLocked(ctx, 60_000, false, async () => {
+        const state = loadState(ctx.layout);
+        if (mode === 'on') state.aiRecovery = true;
+        else delete state.aiRecovery;
+        saveState(ctx.layout, state);
+      });
+      console.log(`AI recovery: ${mode}`);
+      return;
+    }
     if (positionals.length > 1 || !['status', 'set', 'remove'].includes(sub))
       fail('Usage: agx auth <status|set|remove> [--provider <id>]', 2);
     const pid = (values.provider as string | undefined) || DEFAULT_PROVIDER;
     const provider = providerById(pid);
     if (!provider || !provider.requiresCredential) fail(`Provider does not use stored credentials: ${pid}`, 2);
     if (sub === 'status') {
+      console.log(`AI recovery: ${loadState(ctx.layout).aiRecovery ? 'on' : 'off'}`);
       const store = ctx.platform.credentials.status();
       if (!store.available) {
         process.stdout.write(`Provider: ${provider.id}\nStore: ${store.detail}\nStatus: unavailable\n`);
@@ -460,6 +494,7 @@ async function runCli(argv = process.argv.slice(2)) {
     const { values, positionals } = parse(rest, { json: { type: 'boolean' } });
     if (positionals.length) fail('Usage: agx doctor [--json]', 2);
     const report = buildDoctor(ctx, loadState(ctx.layout));
+    if (report.runtime.some(r => r.runtime !== 'OK' || r.path !== 'OK')) process.exitCode = 1;
     process.stdout.write((values.json ? JSON.stringify(report, null, 2) : renderDoctor(report)) + '\n');
     return;
   }

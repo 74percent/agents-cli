@@ -17,7 +17,6 @@ export const opencodeAdapter: ToolAdapter = {
   title: 'OpenCode',
   kind: 'npm',
   pkg: '@opencode/cli',
-  legacyPkg: 'opencode-ai',
   binName: 'opencode',
   versionArgs: ['--version'],
 

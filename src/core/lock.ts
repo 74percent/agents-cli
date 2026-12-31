@@ -160,9 +160,7 @@ export async function acquireLock(
 ): Promise<() => Promise<void>> {
   ensureRootDirs(layout);
   const lockEntry = path.join(layout.lockDir, 'update.lock.d');
-  const legacyReclaim = path.join(layout.lockDir, 'update.reclaim.d');
   const ownerFile = path.join(lockEntry, 'owner.json');
-  const legacyFile = path.join(layout.lockDir, 'update.lock');
   const nonce = crypto.randomBytes(16).toString('hex');
   const start = Date.now();
 
@@ -180,19 +178,12 @@ export async function acquireLock(
     try {
       // Without a kernel mutex we can still create a fresh lock atomically,
       // but no observation of a stale path is safe enough to evict its owner.
-      for (const [entry, ownerPath] of [
-        [legacyFile, legacyFile],
-        [lockEntry, ownerFile],
-      ]) {
-        const st = fs.lstatSync(entry, { throwIfNoEntry: false });
-        if (!st) continue;
-        const owner = readOwner(ownerPath);
+      const st = fs.lstatSync(lockEntry, { throwIfNoEntry: false });
+      if (st) {
+        const owner = readOwner(ownerFile);
         const alive = owner ? pidAlive(owner.pid) : Date.now() - st.mtimeMs <= staleMs;
         if (alive || !usingKernel) throw new LockBusyError();
-        fs.rmSync(entry, { recursive: entry === lockEntry, force: true });
-      }
-      if (usingKernel && fs.lstatSync(legacyReclaim, { throwIfNoEntry: false })) {
-        safeRm(legacyReclaim);
+        fs.rmSync(lockEntry, { recursive: true });
       }
 
       fs.mkdirSync(lockEntry, { mode: 0o700 });

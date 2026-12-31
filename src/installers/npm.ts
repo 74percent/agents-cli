@@ -20,10 +20,15 @@ import {
   execAsync,
   findExecutable,
   inspectManagedPrefix,
+  readInstallationFile as read,
+  installationMetadata as metadata,
+  matchesSymlink,
+  checkManagedDirectories,
+  UnverifiedInstallation,
   isPrerelease,
   isValidVersion,
-  nowIso,
   runVersionCheck,
+  unsuccessfulExit,
   safeRm,
   semverCompare,
   shortOutput,
@@ -35,6 +40,51 @@ import {
   retryNotice,
   replaceInstallation,
 } from './common.js';
+
+import { inspectNpmTool, npmBinPath } from '../adapters/index.js';
+const stat = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
+export function isProject(prefix: string, win: boolean) {
+  return (win ? [prefix] : [prefix, path.join(prefix, 'lib')]).some(
+    dir => stat(path.join(dir, 'package.json')) || stat(path.join(dir, 'package-lock.json')),
+  );
+}
+
+// npm can unlink every command in the bin map, including OpenCode's second entry.
+export function globalPackage(layout: AppLayout, prefix: string, pkg: string, tool: string) {
+  const win = layout.platform === 'win32';
+  const dir = path.join(prefix, win ? '' : 'lib', 'node_modules', pkg);
+  const binDir = win ? prefix : path.join(prefix, 'bin');
+  if (!stat(dir)) return;
+  checkManagedDirectories(dir, layout.home);
+  checkManagedDirectories(binDir, layout.home);
+  const data = metadata(path.join(dir, 'package.json'));
+  if (data.name !== pkg || !isValidVersion(data.version) || !data.bin?.[tool])
+    throw new UnverifiedInstallation('unrecognized package');
+  const entries: string[] = [];
+  for (const [name, target] of Object.entries(data.bin)) {
+    if (typeof target !== 'string' || (name !== tool && !(tool === 'opencode' && name === 'opencode2')))
+      throw new UnverifiedInstallation('unexpected bin map');
+    const file = path.resolve(dir, target);
+    checkManagedDirectories(path.dirname(file), dir);
+    if (!stat(file)?.isFile()) throw new UnverifiedInstallation('missing package executable');
+    const bin = path.join(binDir, name);
+    if (!win) {
+      if (!matchesSymlink(layout, bin, file)) throw new UnverifiedInstallation(`unrecognized link ${bin}`);
+      entries.push(bin);
+      continue;
+    }
+    const rel = path.relative(prefix, file).replaceAll('\\', '/');
+    for (const ext of ['.cmd', '.ps1', '']) {
+      const entry = bin + ext;
+      if (ext !== '.cmd' && !stat(entry)) continue;
+      const shim = read(entry).replaceAll('\\', '/');
+      if (!shim.includes((ext === '.cmd' ? '%dp0%/' : '$basedir/') + rel + '"'))
+        throw new UnverifiedInstallation(`unrecognized shim ${entry}`);
+      entries.push(entry);
+    }
+  }
+  return { dir, entries, version: data.version };
+}
 
 interface NpmMeta {
   name?: string;
@@ -60,6 +110,8 @@ export function resolveNpmCommand(env: NodeJS.ProcessEnv, platform: string) {
   return npm ? { cmd: npm, prefixArgs: [] } : null;
 }
 
+export class NpmRemovalFailure extends Error {}
+
 export function uninstallNpm(layout: AppLayout, dir: string, pkg: string, global: boolean) {
   const npm = resolveNpmCommand(layout.env, layout.platform);
   if (!npm) throw new Error(`npm uninstall failed (ENOENT). Check ${dir} before retrying.`);
@@ -81,7 +133,8 @@ export function uninstallNpm(layout: AppLayout, dir: string, pkg: string, global
     { cwd: dir, env: cleanSecretEnv(layout.env), timeout: 120_000, stdio: 'ignore' },
   );
   if (r.error || r.status !== 0) {
-    throw new Error(
+    const Failure = !r.error && unsuccessfulExit(r.status) ? NpmRemovalFailure : Error;
+    throw new Failure(
       `npm uninstall failed (${(r.error as NodeJS.ErrnoException)?.code ?? r.signal ?? r.status}). Check ${dir} before retrying.`,
     );
   }
@@ -122,7 +175,7 @@ function swapStaging(
   const dest = layout.appDir(adapter.name);
   inspectManagedPrefix(layout, adapter.name, adapter.pkg!);
   if (fs.existsSync(dest)) {
-    const allowed = new Set(['package.json', 'package-lock.json', 'node_modules', '.npm-cache']);
+    const allowed = new Set(['package.json', 'package-lock.json', 'node_modules']);
     if (fs.readdirSync(dest).some(f => !allowed.has(f)))
       throw new Error(`Unexpected files in ${dest}. Move them before updating.`);
   }
@@ -130,7 +183,7 @@ function swapStaging(
   fs.mkdirSync(layout.backupsDir, { recursive: true, mode: 0o700 });
   const prefix = path.join(layout.backupsDir, `${adapter.name}-${oldVersion || 'old'}-`);
   replaceInstallation(stagingPath, dest, prefix, () => {
-    const check = runVersionCheck(adapter.resolveBin(layout), adapter.versionArgs);
+    const check = runVersionCheck(npmBinPath(layout, adapter.name, adapter.binName), adapter.versionArgs);
     if (!check.ok || !check.version || semverCompare(check.version, version) !== 0) {
       throw new Error(`Post-install check failed: ${check.error || check.version || 'mismatch'}`);
     }
@@ -145,10 +198,12 @@ export async function installOrUpdateNpm(
 ): Promise<ToolActionResult> {
   const { layout, platform, state } = ctx;
   const pkg = adapter.pkg!;
-  const current = adapter.inspect(layout, { inspectOnly: true, fallbackVersion: state.tools?.[adapter.name]?.version });
+  const current = inspectNpmTool(adapter, layout);
   let healthy = current.installed && current.healthy;
   if (healthy && !opts.dryRun) {
-    const c = runVersionCheck(adapter.resolveBin(layout), adapter.versionArgs, { timeout: 20_000 });
+    const c = runVersionCheck(npmBinPath(layout, adapter.name, adapter.binName), adapter.versionArgs, {
+      timeout: 20_000,
+    });
     healthy =
       c.ok && Boolean(c.version) && Boolean(current.version) && semverCompare(c.version!, current.version!) === 0;
   }
@@ -180,12 +235,13 @@ export async function installOrUpdateNpm(
     const action = current.installed && healthy ? 'Reused (skipped prerelease)' : 'Pending (latest is a prerelease)';
     recordToolState(state, adapter.name, {
       version: current.version || null,
-      source: current.source,
+
       lastResult: action,
     });
     return {
       tool: adapter.name,
       ok: Boolean(current.installed && healthy),
+      outcome: current.installed && healthy ? 'retained' : 'failed',
       action,
       version: current.version || null,
       detail: `latest=${latest} is a prerelease`,
@@ -196,13 +252,14 @@ export async function installOrUpdateNpm(
     const action = current.installed && healthy ? 'Reused (incompatible platform)' : 'Pending (incompatible platform)';
     recordToolState(state, adapter.name, {
       version: current.version || null,
-      source: current.source,
+
       lastResult: action,
     });
     if (!opts.dryRun) appendLog(layout, `${adapter.name} ${action}: ${compat}`);
     return {
       tool: adapter.name,
       ok: Boolean(current.installed && healthy),
+      outcome: current.installed && healthy ? 'retained' : 'failed',
       action,
       version: current.version || null,
       detail: compat,
@@ -211,15 +268,14 @@ export async function installOrUpdateNpm(
   if (current.installed && healthy && current.version && semverCompare(current.version, latest) >= 0) {
     recordToolState(state, adapter.name, {
       version: current.version,
-      source: current.source,
-      pkg,
+
       lastResult: 'Reused',
-      lastError: null,
     });
     if (!opts.dryRun && !opts.scheduled) appendLog(layout, `${adapter.name} reused: ${current.version}`);
     return {
       tool: adapter.name,
       ok: true,
+      outcome: 'reused',
       action: 'Reused',
       version: current.version,
       detail: `Current release: ${latest}`,
@@ -229,6 +285,7 @@ export async function installOrUpdateNpm(
     return {
       tool: adapter.name,
       ok: true,
+      outcome: 'preview',
       action: current.installed ? 'Would update' : 'Would install',
       version: latest,
       detail: `${current.version || 'not installed'} → ${latest}`,
@@ -279,10 +336,12 @@ export async function installOrUpdateNpm(
         maxBuffer: 60 * 1024 * 1024,
       },
     );
-    if (!r.ok)
+    if (!r.ok) {
+      if (unsuccessfulExit(r.status)) await opts.recover?.(adapter, 'npm-install');
       throw new Error(
         `npm install failed: ${r.status === null ? r.error : shortOutput(`${r.stderr} ${r.stdout}`) || r.error}`,
       );
+    }
     opts.progress?.(`Verifying ${adapter.title}`);
     const stageVer = (
       JSON.parse(fs.readFileSync(path.join(staging, 'node_modules', ...pkg.split('/'), 'package.json'), 'utf8')) as {
@@ -296,9 +355,17 @@ export async function installOrUpdateNpm(
       '.bin',
       adapter.binName + (layout.platform === 'win32' ? '.cmd' : ''),
     );
-    const stageCheck = runVersionCheck(stageBin, adapter.versionArgs, { timeout: 25_000 });
-    if (!stageCheck.ok || !stageCheck.version || semverCompare(stageCheck.version, latest) !== 0) {
-      throw new Error(`Staging check failed: ${stageCheck.error || stageCheck.version || 'mismatch'}`);
+    const verify = () => runVersionCheck(stageBin, adapter.versionArgs, { timeout: 25_000 });
+    const matches = (check: ReturnType<typeof verify>) =>
+      check.ok && !!check.version && semverCompare(check.version, latest) === 0;
+    const stageCheck = verify();
+    if (!matches(stageCheck)) {
+      // One deterministic retry for a transient command failure without a version.
+      const retry = stageCheck.retryable && !stageCheck.version && verify();
+      if (!retry || !matches(retry)) {
+        if (stageCheck.retryable && !stageCheck.version) await opts.recover?.(adapter, 'stage-version');
+        throw new Error(`Staging check failed: ${stageCheck.error || stageCheck.version || 'mismatch'}`);
+      }
     }
     const deferred = checkBusy();
     if (deferred) return deferred;
@@ -306,16 +373,14 @@ export async function installOrUpdateNpm(
     const action = !current.installed ? 'Installed' : current.version === latest ? 'Reinstalled' : 'Updated';
     recordToolState(state, adapter.name, {
       version: finalVer,
-      source: current.source,
-      pkg,
+
       lastResult: action,
-      lastError: null,
-      installedAt: current.installed ? state.tools?.[adapter.name]?.installedAt : nowIso(),
     });
     appendLog(layout, `${adapter.name} ${action}: ${current.version || 'none'} -> ${finalVer}`);
     return {
       tool: adapter.name,
       ok: true,
+      outcome: 'installed',
       action,
       version: finalVer,
       detail: `${current.version || 'not installed'} → ${finalVer}`,

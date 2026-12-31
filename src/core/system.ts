@@ -111,6 +111,26 @@ export function safeRm(target: string | null | undefined): void {
   }
 }
 
+/** A disposable user environment for read-only CLI probes. */
+export function isolatedEnv(base: NodeJS.ProcessEnv, prefix = 'agx-probe-') {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return {
+    home,
+    env: {
+      ...base,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CONFIG_HOME: path.join(home, '.config'),
+      XDG_DATA_HOME: path.join(home, '.local', 'share'),
+      XDG_CACHE_HOME: path.join(home, '.cache'),
+      XDG_STATE_HOME: path.join(home, '.local', 'state'),
+      APPDATA: path.join(home, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+      DISABLE_AUTOUPDATER: '1',
+    },
+  };
+}
+
 export function fileSha256(filePath: string): string | null {
   let fd: number | undefined;
   try {
@@ -311,10 +331,60 @@ export function ensureFileContent(file: string, content: string, mode: number): 
 // --- Ownership ---
 const lstat = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
 
+// Map the physical spelling of HOME back to the configured home. Child links
+// still go through the same directory checks as every other installation.
+export function underHome(layout: AppLayout, file: string) {
+  const absolute = path.resolve(file);
+  const local = path.relative(layout.home, absolute);
+  if (!path.isAbsolute(local) && !local.split(path.sep).includes('..')) return absolute;
+  try {
+    const home = fs.realpathSync(layout.home);
+    const relative = path.relative(home, fs.realpathSync(absolute));
+    if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) return absolute;
+    // Only the home component may be an alias. Preserve child paths for ownership checks.
+    let parent = absolute;
+    if (relative) for (const _ of relative.split(path.sep)) parent = path.dirname(parent);
+    if (fs.realpathSync(parent) === home) return path.resolve(layout.home, path.relative(parent, absolute));
+  } catch {
+    // Missing and inaccessible paths cannot establish an alias.
+  }
+  return absolute;
+}
+
+export function samePath(layout: AppLayout, a: string, b: string) {
+  return pathKey(underHome(layout, a), layout.platform) === pathKey(underHome(layout, b), layout.platform);
+}
+
+export function matchesSymlink(layout: AppLayout, bin: string, file: string) {
+  return lstat(bin)?.isSymbolicLink() && samePath(layout, path.resolve(path.dirname(bin), fs.readlinkSync(bin)), file);
+}
+
+export class UnverifiedInstallation extends Error {}
+
+export function readInstallationFile(file: string) {
+  const info = lstat(file);
+  if (!info?.isFile() || info.size > 1024 * 1024) throw new UnverifiedInstallation(`Cannot verify ${file}`);
+  return fs
+    .readFileSync(file, 'utf8')
+    .replace(/^\uFEFF/, '')
+    .trim();
+}
+
+export function installationMetadata(file: string) {
+  const raw = readInstallationFile(file);
+  try {
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  throw new UnverifiedInstallation(`unrecognized metadata at ${file}`);
+}
+
 export function checkManagedDirectories(dir: string, home: string): void {
   const relative = path.relative(home, dir);
   if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) {
-    throw new Error('Expected a directory under the user home.');
+    throw new UnverifiedInstallation('Expected a directory under the user home.');
   }
   let current = home;
   for (const part of relative.split(path.sep)) {
@@ -323,7 +393,7 @@ export function checkManagedDirectories(dir: string, home: string): void {
     const item = lstat(current);
     if (!item) return;
     if (!item.isDirectory() || item.isSymbolicLink()) {
-      throw new Error(`Refusing to modify a linked or non-directory path: ${current}`);
+      throw new UnverifiedInstallation(`Refusing to modify a linked or non-directory path: ${current}`);
     }
   }
 }
@@ -671,6 +741,11 @@ export function spawnInteractive(
   });
 }
 
+// Signals and conventional signal exit codes must never trigger recovery.
+export function unsuccessfulExit(status: number | null) {
+  return status !== null && status > 0 && status < 128;
+}
+
 export function runVersionCheck(
   binPath: string | null | undefined,
   args: string[] = ['--version'],
@@ -693,6 +768,7 @@ export function runVersionCheck(
       LOCALAPPDATA: path.join(tempHome, 'AppData', 'Local'),
       NO_COLOR: '1',
       TERM: 'dumb',
+      DISABLE_AUTOUPDATER: '1',
     };
     const r = spawn.sync(binPath, args, {
       cwd: tempHome,
@@ -704,7 +780,14 @@ export function runVersionCheck(
     });
     const output = `${r.stdout || ''}\n${r.stderr || ''}`.trim();
     if (r.error) return { ok: false, version: parseVersion(output), output, error: r.error.message };
-    if (r.status !== 0) return { ok: false, version: parseVersion(output), output, error: `exit code ${r.status}` };
+    if (r.status !== 0)
+      return {
+        ok: false,
+        version: parseVersion(output),
+        output,
+        error: `exit code ${r.status}`,
+        retryable: unsuccessfulExit(r.status),
+      };
     return { ok: true, version: parseVersion(output), output, error: null };
   } finally {
     safeRm(tempHome);

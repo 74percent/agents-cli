@@ -9,10 +9,10 @@ import type {
   ToolStatus,
 } from '../core/contracts.js';
 import { appendLog, recordToolState } from '../core/state.js';
-import { checkManagedDirectories, createStage, safeRm, sanitizeDetail } from '../core/system.js';
+import { checkManagedDirectories, safeRm, sanitizeDetail, UnverifiedInstallation } from '../core/system.js';
 
 // Bind each ownership check to a snapshot taken before reading the file.
-export function nativeRemoval(layout: AppLayout, file: string, owned: () => boolean, restore?: string) {
+export function nativeRemoval(layout: AppLayout, file: string, owned: () => boolean) {
   const dir = path.dirname(file);
   const before = fs.lstatSync(file, { bigint: true });
   function unchanged() {
@@ -23,30 +23,16 @@ export function nativeRemoval(layout: AppLayout, file: string, owned: () => bool
   }
   function verify() {
     unchanged();
-    if (!owned()) throw new Error(`Unrecognized or modified native file. Left intact: ${file}`);
+    if (!owned()) throw new UnverifiedInstallation(`Unrecognized or modified native file. Left intact: ${file}`);
     unchanged();
   }
   verify();
   return {
     file,
-    restore,
     unchanged,
     remove() {
-      if (!restore) {
-        verify();
-        fs.unlinkSync(file);
-        return;
-      }
-      // Replace the shared entry in one rename, keeping either command runnable.
-      const work = createStage(layout, '.agx-claude', dir);
-      try {
-        const link = path.join(work, path.basename(file));
-        fs.symlinkSync(restore, link);
-        verify();
-        fs.renameSync(link, file);
-      } finally {
-        safeRm(work);
-      }
+      verify();
+      fs.unlinkSync(file);
     },
   };
 }
@@ -76,12 +62,11 @@ export function recordNetworkFailure(
       : 'Pending (network unavailable)';
   recordToolState(state, toolName, {
     version: current.version || null,
-    source: current.source,
+
     lastResult: action,
-    lastError: detail,
   });
   if (!dryRun) appendLog(layout, `${toolName} ${action}: ${detail}`);
-  return { tool: toolName, ok: false, action, version: current.version || null, detail };
+  return { tool: toolName, outcome: 'failed', ok: false, action, version: current.version || null, detail };
 }
 
 export function checkInUseDeferred(
@@ -98,12 +83,18 @@ export function checkInUseDeferred(
     const detail = `Process ${inUse.map(x => x.pid).join(', ')} is using the installation`;
     recordToolState(state, toolName, {
       version: current.version || null,
-      source: current.source,
+
       lastResult: 'Deferred (in use)',
-      lastError: detail,
     });
     appendLog(layout, `${toolName} deferred: ${detail}`);
-    return { tool: toolName, ok: true, action: 'Deferred (in use)', version: current.version || null, detail };
+    return {
+      tool: toolName,
+      outcome: 'deferred',
+      ok: true,
+      action: 'Deferred (in use)',
+      version: current.version || null,
+      detail,
+    };
   }
   return null;
 }
@@ -167,10 +158,9 @@ export function recordInstallFailure(
         : 'Failed';
   recordToolState(state, toolName, {
     version: current.version || null,
-    source: current.source,
+
     lastResult: action,
-    lastError: detail,
   });
   appendLog(layout, `${toolName} ${action}: ${detail}`);
-  return { tool: toolName, ok: false, action, version: current.version || null, detail };
+  return { tool: toolName, outcome: 'failed', ok: false, action, version: current.version || null, detail };
 }

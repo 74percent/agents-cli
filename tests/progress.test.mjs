@@ -159,7 +159,7 @@ test('GET gets a fresh timeout per attempt and stops after three attempts', asyn
     signals.add(signal);
     return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
   });
-  await assert.rejects(httpRequest('https://example.test/latest', { timeout: 5 }), /timed out/);
+  await assert.rejects(httpRequest('https://example.test/latest', { timeout: 5 }), /Request timed out/);
   assert.equal(signals.size, 3);
   assert.deepEqual(delays, [2000, 5000]);
 });
@@ -194,4 +194,20 @@ test('an undefined file timeout keeps the ten-minute default', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response('ok'));
   await downloadFile('https://example.test/download', path.join(dir, 'data'), { timeout: undefined });
   assert.equal(seen[0], 600000);
+});
+
+test('download timeouts identify the file operation', async t => {
+  const delays = captureBackoff(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agx-timeout-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async (_, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+  );
+  await assert.rejects(
+    downloadFile('https://example.test/file', path.join(dir, 'file'), { timeout: 5 }),
+    /Download timed out/,
+  );
+  assert.deepEqual(delays, [2000, 5000]);
 });

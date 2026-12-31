@@ -28,14 +28,11 @@ export function createLayout({
   const lib = path.join(root, 'lib');
   const assets = path.join(lib, 'assets');
   const apps = path.join(root, 'apps');
-  const config = path.join(root, 'config');
+
   const creds = path.join(root, 'credentials');
   const state = path.join(root, 'state.json');
   const logs = path.join(root, 'logs');
-  const staging = path.join(root, 'staging');
-  const backups = path.join(root, 'backups');
-  const lock = path.join(root, 'lock');
-
+  const tmp = path.join(root, 'tmp');
   const isWin = platform === 'win32';
   const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
@@ -55,13 +52,13 @@ export function createLayout({
     libDir: lib,
     assetsDir: assets,
     appsDir: apps,
-    configDir: config,
+
     credsDir: creds,
     stateFile: state,
     logsDir: logs,
-    stagingDir: staging,
-    backupsDir: backups,
-    lockDir: lock,
+    stagingDir: tmp,
+    backupsDir: path.join(tmp, 'rollback'),
+    lockDir: tmp,
     managedBin: (toolName: string) => path.join(bin, isWin ? `${toolName}.cmd` : toolName),
     managedBinVariants: (toolName: string) =>
       isWin ? [path.join(bin, `${toolName}.cmd`), path.join(bin, `${toolName}.ps1`)] : [path.join(bin, toolName)],

@@ -20,7 +20,7 @@ import {
 import { DEFAULT_EFFORT, DEFAULT_MODEL, createLayout } from '../dist/core/paths.js';
 import { httpRequest } from '../dist/core/http.js';
 import { LockBusyError, acquireLock } from '../dist/core/lock.js';
-import { MAX_LOG_BYTES, appendLog, loadState, migrateState, saveState } from '../dist/core/state.js';
+import { MAX_LOG_BYTES, appendLog, loadState, saveState } from '../dist/core/state.js';
 import { isOfficialDeepSeekUrl, deepseekProvider, noneProvider } from '../dist/providers.js';
 import { ADAPTERS, adapterByName, anyConfigArg } from '../dist/adapters/index.js';
 import { createPlatform } from '../dist/platform/index.js';
@@ -181,38 +181,31 @@ test(
       assert.equal(result.version, version);
       const cacheDir = path.join(ctx.layout.appDir('codex'), '.npm-cache');
       assert.ok(!fs.existsSync(cacheDir));
-      // Reproduce the cache left by older releases on the first upgrade.
-      if (version === '1.2.3') write(path.join(cacheDir, 'log'), 'old cache');
     }
   },
 );
 
-test('Claude preview skips legacy cleanup and process checks', async t => {
+test('Claude preview uses npm metadata and leaves native installations alone', async t => {
   const { home, env, write } = fixture(t);
   const ctx = createContext({ home, env, platformName: 'win32' });
   const state = loadState(ctx.layout);
   const { installOrUpdateTool } = await import('../dist/services.js');
-  state.tools.claude = { management: 'managed', version: '1.2.3' };
   write(ctx.layout.claudeVendorEntry(), 'fixture');
-  const legacy = path.join(ctx.layout.appDir('claude'), 'node_modules', '@anthropic-ai', 'claude-code', 'package.json');
-  write(legacy, '{}');
-  const before = JSON.stringify(state);
-  const { createHash } = await import('node:crypto');
-  const checksum = createHash('sha256').update('fixture').digest('hex');
-  t.mock.method(globalThis, 'fetch', async input =>
-    String(input).endsWith('/latest')
-      ? new Response('1.2.3')
-      : Response.json({ platforms: { ['win32-' + process.arch]: { checksum } } }),
+  const name = '@anthropic-ai/claude-code',
+    version = '2.0.0';
+  const before = structuredClone(state);
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ name, 'dist-tags': { latest: version }, versions: { [version]: { name, version } } }),
   );
   const probe = t.mock.method(ctx.platform.processes, 'findUsingPath', () => []);
   const result = await installOrUpdateTool('claude', ctx, state, { dryRun: true });
-  assert.equal(result.action, 'Would reuse');
+  assert.equal(result.action, 'Would install');
   assert.equal(probe.mock.callCount(), 0);
-  assert.equal(JSON.stringify(state), before);
-  assert.ok(fs.existsSync(legacy));
+  assert.deepEqual(state, before);
+  assert.equal(fs.readFileSync(ctx.layout.claudeVendorEntry(), 'utf8'), 'fixture');
 });
 
-test('removal ignores a legacy root outside the user profile', t => {
+test('removal respects the fixed installation root', t => {
   const { home, env, write } = fixture(t);
   const account = path.join(home, 'account');
   const custom = path.join(home, 'tools');
@@ -382,29 +375,30 @@ test('unreadable state is preserved instead of resetting opt-outs', t => {
   assert.equal(fs.readFileSync(state, 'utf8'), '{');
 });
 
-test('state migrates v1 schemas in memory without losing opt-outs', t => {
-  const { home, env } = fixture(t);
+test('state preserves opt-outs and rejects invalid enrollment without overwriting it', t => {
+  const { home, env, write } = fixture(t);
   const layout = createLayout({ home, env });
-  const v1 = { schemaVersion: 1, tools: { codex: { disabled: true, installed: false } } };
-  const migrated = migrateState(v1);
-  assert.equal(migrated.schemaVersion, 3);
-  assert.equal(migrated.provider, 'deepseek');
-  assert.deepEqual(migrated.tools.codex, { management: 'disabled' });
-  saveState(layout, migrated);
-  assert.equal(loadState(layout).tools.codex.management, 'disabled');
-  const v2 = migrateState({
-    schemaVersion: 2,
-    tools: {
-      pi: { managed: true, installed: false, bound: true },
-      agy: { removalPending: true, disabled: true, managed: false },
-      codex: { installed: true, version: '1.2.3' },
-    },
-  });
-  assert.deepEqual(v2.tools, {
-    pi: { management: 'managed' },
-    agy: { management: 'removing' },
-    codex: { management: 'managed', version: '1.2.3' },
-  });
+  const state = loadState(layout);
+  state.tools.codex = { management: 'disabled' };
+  saveState(layout, state);
+  assert.deepEqual(loadState(layout), state);
+  const data = JSON.stringify({ ...state, tools: { codex: { management: 'invalid' } } });
+  write(layout.stateFile, data);
+  assert.throws(() => loadState(layout), /Cannot load/);
+  assert.equal(fs.readFileSync(layout.stateFile, 'utf8'), data);
+  for (const invalid of [
+    { ...state, updateIntervalHours: 0 },
+    { ...state, updateIntervalHours: '24' },
+    { ...state, aiRecovery: 'yes' },
+    { ...state, defaultModel: '' },
+    { ...state, tools: { codex: { boundTarget: 42 } } },
+    { ...state, tools: { codex: { verification: { status: 'maybe' } } } },
+  ]) {
+    const raw = JSON.stringify(invalid);
+    write(layout.stateFile, raw);
+    assert.throws(() => loadState(layout), /Cannot load/);
+    assert.equal(fs.readFileSync(layout.stateFile, 'utf8'), raw);
+  }
 });
 
 test('atomic directory lock prevents concurrent acquisition and recovers stale locks', async t => {
@@ -417,14 +411,9 @@ test('atomic directory lock prevents concurrent acquisition and recovers stale l
   await release2();
 
   const lockEntry = path.join(layout.lockDir, 'update.lock.d');
-  const staleReclaim = path.join(layout.lockDir, 'update.reclaim.d');
   fs.mkdirSync(lockEntry, { recursive: true });
-  fs.mkdirSync(staleReclaim, { recursive: true });
   fs.writeFileSync(path.join(lockEntry, 'owner.json'), JSON.stringify({ pid: 999999, nonce: 'dead' }));
-  const past = new Date(Date.now() - 120_000);
-  fs.utimesSync(staleReclaim, past, past);
   const release3 = await acquireLock(layout, { waitMs: 0 });
-  assert.equal(fs.existsSync(staleReclaim), false);
   await release3();
 });
 
@@ -642,25 +631,6 @@ test(
   },
 );
 
-test('systemd-creds reads legacy items without rewriting them', { skip: !linux }, t => {
-  const { home, env, write } = fixture(t);
-  const layout = createLayout({ home, env });
-  const file = layout.credentialFile();
-  write(file, 'legacy ciphertext');
-  write(
-    path.join(home, 'systemd-creds'),
-    `#!/bin/sh
-[ "$1" = decrypt ] && [ "$3" = --name=agents-deepseek ] || exit 1
-printf fixture
-`,
-  );
-  const { credentials } = createPlatform(layout);
-  assert.deepEqual(credentials.read(), { key: 'fixture', backend: 'systemd-creds' });
-  assert.equal(fs.readFileSync(file, 'utf8'), 'legacy ciphertext');
-  assert.equal(credentials.remove(), true);
-  assert.equal(fs.existsSync(file), false);
-});
-
 test('systemd credential replacement is atomic and preserves a previous key on failure', { skip: !linux }, t => {
   const { home, env, write } = fixture(t);
   const layout = createLayout({ home, env });
@@ -757,16 +727,12 @@ test('matchesWindowsProcessPath handles spaces, slashes, siblings, apostrophes, 
   );
 });
 
-test('acquireLock serializes multi-process stale-lock and stale-reclaim recovery with zero overlap', async t => {
+test('acquireLock serializes multi-process stale-lock recovery with zero overlap', async t => {
   const { home, env } = fixture(t);
   const layout = createLayout({ home, env });
   const lockEntry = path.join(layout.lockDir, 'update.lock.d');
-  const staleReclaim = path.join(layout.lockDir, 'update.reclaim.d');
   fs.mkdirSync(lockEntry, { recursive: true });
-  fs.mkdirSync(staleReclaim, { recursive: true });
   fs.writeFileSync(path.join(lockEntry, 'owner.json'), JSON.stringify({ pid: 999999, nonce: 'dead' }));
-  const past = new Date(Date.now() - 120_000);
-  fs.utimesSync(staleReclaim, past, past);
   const eventsFile = path.join(home, 'events.jsonl');
   const lockUrl = new URL('../dist/core/lock.js', import.meta.url).href;
   const pathsUrl = new URL('../dist/core/paths.js', import.meta.url).href;
@@ -804,7 +770,6 @@ test('acquireLock serializes multi-process stale-lock and stale-reclaim recovery
     maxActive = Math.max(maxActive, active);
   }
   assert.equal(maxActive, 1, `expected mutual exclusion, saw ${maxActive} concurrent holders`);
-  assert.equal(fs.existsSync(staleReclaim), false);
 });
 
 test('acquireLock recovers cleanly when lock holder is killed abruptly', async t => {
@@ -842,38 +807,15 @@ test('acquireLock recovers cleanly when lock holder is killed abruptly', async t
   await release();
 });
 
-test('removeTool keeps an unverified Claude binary without retaining invalid ownership', t => {
+test('a vendor Claude binary cannot satisfy a missing managed package', t => {
   const { home, env, write } = fixture(t);
-  const layout = createLayout({ home, env });
-  const ctx = createContext({ layout });
-  const entry = layout.claudeVendorEntry();
-  write(entry, '#!/bin/sh\necho 1.0.1\n');
+  const ctx = createContext({ home, env });
+  const entry = ctx.layout.claudeVendorEntry();
+  write(entry, 'external');
   fs.chmodSync(entry, 0o755);
-  saveState(layout, {
-    schemaVersion: 2,
-    provider: 'deepseek',
-    defaultModel: DEFAULT_MODEL,
-    reasoningEffort: DEFAULT_EFFORT,
-    updateIntervalHours: 24,
-    tools: {
-      claude: {
-        installed: true,
-        version: '1.0.1',
-        managedVersion: '1.0.1',
-        managedSha256: 'abc123',
-      },
-    },
-    updateTask: null,
-    keyValidation: null,
-  });
-  const res = removeTool(ctx, 'claude');
-  assert.equal(res.vendorKept, true);
-  const after = loadState(layout).tools.claude;
-  assert.equal(after.management, 'disabled');
-  assert.equal(Object.hasOwn(after, 'bound'), false);
-  assert.equal(after.managedVersion, undefined);
-  assert.equal(after.managedSha256, undefined);
-  assert.ok(fs.existsSync(entry));
+  assert.notEqual(adapterByName('claude').resolveBin(ctx.layout), entry);
+  assert.equal(removeTool(ctx, 'claude').vendorKept, true);
+  assert.equal(fs.readFileSync(entry, 'utf8'), 'external');
 });
 
 test('httpRequest strips Authorization header across cross-origin redirects', async () => {
@@ -992,7 +934,6 @@ test('deployAll dry-run probes concurrently without creating managed directories
   const layout = createLayout({ home, env });
   const ctx = createContext({ layout });
   const state = {
-    schemaVersion: 2,
     provider: 'none',
     defaultModel: DEFAULT_MODEL,
     reasoningEffort: DEFAULT_EFFORT,
@@ -1046,34 +987,10 @@ test('cleanup only removes marked work and exact platform temp files', t => {
   }
 });
 
-test('only a real Claude operation sweeps marked Claude work directories', async t => {
-  const { home, env, write } = fixture(t);
-  const ctx = createContext({ home, env });
-  const { layout } = ctx;
-  const versions = layout.claudeVersionsDir();
-  const bin = path.dirname(layout.claudeVendorEntry());
-  const download = createStage(layout, '.agx-download', versions);
-  const swap = createStage(layout, '.agx-claude', bin);
-  const unmarked = path.join(bin, '.agx-previous-123456');
-  fs.mkdirSync(unmarked);
-  const wrongDir = createStage(layout, '.agx-download', bin);
-  const previous = createStage(layout, '.agx-claude', bin);
-  write(path.join(previous, 'previous'), 'keep');
-  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
-  const { installOrUpdateTool } = await import('../dist/services.js');
-  const install = (tool, dryRun) => installOrUpdateTool(tool, ctx, loadState(layout), { dryRun });
-  await install('claude', true);
-  await install('codex', false);
-  for (const dir of [download, swap]) assert.ok(fs.existsSync(dir));
-  await install('claude', false);
-  for (const dir of [download, swap]) assert.equal(fs.existsSync(dir), false);
-  for (const dir of [unmarked, wrongDir, previous]) assert.ok(fs.existsSync(dir));
-});
-
 test('all platforms use the same fixed root regardless of the environment', t => {
   const { home } = fixture(t);
   for (const platform of ['win32', 'linux', 'darwin']) {
-    const layout = createLayout({ home, env: { AGX_HOME: path.join(home, 'legacy') }, platform });
+    const layout = createLayout({ home, env: { AGX_HOME: path.join(home, 'other') }, platform });
     assert.equal(layout.managedRoot, path.join(home, '.agx'));
     assert.equal(layout.binDir, path.join(home, '.agx', 'bin'));
   }

@@ -9,31 +9,33 @@ or checksum mismatch stops the installation. agx never retries model requests.
 If setup still fails, open a new terminal and run the suggested command, such
 as `agx install claude`. Setup skips model checks for failed installations.
 
+## AI recovery
+
+Check `agx auth status` for the preference and saved key. Recovery needs
+both, with DeepSeek active. It skips known restrictions such as a busy tool,
+a version mismatch or uncertain ownership. It never repeats npm operations or
+edits files. Transient staged checks and launcher writes are retried once
+locally before AI is used. AI returns only read-only guidance. If a decision is
+unavailable or a local check still fails, follow the original error and inspect
+`agx info <tool>` or `agx doctor`. An interrupted uninstall stays pending until
+you retry `agx remove <tool>`.
+
 ## Previous installations
 
-Run `agx init --dry-run` to preview changes. Setup checks the active npm prefix
-and user-owned npm prefixes on PATH. It matches the package and all of its
-launchers, including older packages such as `opencode-ai` and
-`@mariozechner/pi-coding-agent`. Linked packages, local dependencies, and
-system installations are left alone.
+Explicit setup and installation can replace verified user-owned global
+npm packages and recognized Pi and OpenCode copies. A working managed
+launcher must report the expected version before external cleanup.
+Unknown packages and layouts stay in place. External native Claude files
+are outside agx ownership. Inspect them with `agx info claude`.
 
-Claude uses its verified native release. If npm also uses `~/.local/bin/claude`,
-agx verifies the old link before switching it to the native release. agy uses
-vendor updates. Pi's official `releases-v1` installer keeps programs under
-`install` next to user data.
-Only recognized releases, metadata, and launchers are removed. Standalone
-OpenCode is removed only if the binary matches the managed package.
-Settings, sessions, extensions and login files are left in their original locations.
+## Reading the installation report
 
-A `Retained` message means setup can succeed without removing that copy.
-Examples include different OpenCode builds, unknown files in a Pi release,
-and a `PI_CODING_AGENT_DIR` outside your home. Pi releases may use either
-the current or legacy package name. agx leaves an uncertain tree intact.
-
-`Migration failed` means an operation needs attention. Close a busy tool,
-inspect remaining entries with `agx info <tool>`, then run
-`agx install <tool>` to retry. If an entry belongs to another package manager,
-use that manager to remove it after confirming the managed command works.
+`Restart required` means the current PATH does not yet select the configured
+launcher. Start a new terminal and run `agx doctor`. For a conflict check
+`agx info <tool>`. `Mismatch` means the launcher reported a different
+version. Run `agx install <tool>` to repair it. `No key` skips connectivity.
+`Cached` reuses a previous success. If a check fails, verify the credential
+store with `agx auth status` and retry the affected install.
 
 ## The shell finds a different installation
 
@@ -50,13 +52,6 @@ They do not trigger a PATH warning.
 If PowerShell blocks a script, use `agx.cmd` explicitly. Before PATH setup,
 run `& "$HOME\.agx\bin\agx.cmd" list` in PowerShell.
 
-agx ignores the former `AGX_HOME` setting. It leaves old directories untouched.
-Redeploy under the current user profile and run `~/.agx/bin/agx init` (on Windows,
-`%USERPROFILE%\.agx\bin\agx.cmd init`). Check for stale PATH entries or scheduled
-tasks that still refer to an older installation. On Linux and macOS,
-agx replaces its marked PATH block and preserves surrounding profile text. If markers
-are incomplete or duplicated, inspect the indicated file before retrying.
-
 ## A version is missing or outdated
 
 Read-only inspection uses npm manifests and the last recorded native version.
@@ -69,11 +64,6 @@ to check the new version. On musl Linux the vendor installer is unsupported.
 
 If an update reports an incomplete rollback, keep the backup at the path in the
 error message. Check the active installation with `agx info <tool>` before retrying.
-agx leaves unrecognized Claude launchers and changed release files in place.
-If an older installation lacks a recorded checksum and its official manifest is
-unavailable, retry when the service recovers or update Claude with its vendor
-installer before running `agx install claude` again.
-
 ## Automatic updates are unavailable
 
 The schedule in `agx doctor` reflects the last registration attempt. Check the
@@ -113,11 +103,9 @@ To manage tools without provider defaults, run `agx init --provider none`.
 
 ## A tool uses a different model or account
 
-The `agx init` summary labels each value separately. For example,
-`reported model: deepseek-flash, configured effort: high` means the CLI returned
-the model but omitted the effort. `Last check passed` refers to an earlier test
-when the current run skipped the credential check. If the key is unavailable,
-agx displays `Unverified` even if a previous check passed.
+A fresh `Connected` result confirms a CLI response. It cannot guarantee the
+model or reasoning effort if the CLI omits those fields. A cached result
+does not test the current network. A missing key skips the check.
 
 Check Pi’s `auth.json` and any existing Anthropic credentials in the environment.
 If agx detects an incompatible endpoint override, the launcher skips the managed
@@ -138,15 +126,7 @@ evict an existing lock, even when it appears stale.
 Run `agx remove <tool> --dry-run` to see which files would be removed.
 agx uses npm uninstall for managed packages. For native tools it checks the
 recorded path and SHA-256 before deleting individual installation files.
-It leaves other installations and unverified binaries in place. Older agy
-installs without a saved checksum are only unbound. If the vendor updater
-has replaced the recorded binary, agx reports the change and leaves it intact.
-
-If an older agx release only unbound Claude, repeat `agx remove claude` to
-clean up files with matching installation records. A reused release stays
-in place. If the record lacks proof that agx created the entry, the entry
-stays too. After an interrupted migration, removing native Claude restores
-the previous shared npm command if the package can still be verified.
+It leaves other installations and unverified binaries in place.
 
 If Bash still tries a
 removed launcher, run `hash -r` or start a new shell. Use `agx info <tool>`

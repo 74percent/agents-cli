@@ -20,6 +20,7 @@ import {
   deployAll,
   ensureLaunchers,
   installOrUpdateTool,
+  acceptInstallation,
   modelStatusForTool,
   removeCredential,
   removeTool,
@@ -44,7 +45,7 @@ function write(file, text) {
   fs.writeFileSync(file, text, { mode: 0o700 });
 }
 
-test('directory-only fallback never evicts a stale directory or legacy file', async t => {
+test('directory-only fallback never evicts a stale directory', async t => {
   const { layout } = fixture(t);
   const original = Object.getOwnPropertyDescriptor(process, 'platform');
   Object.defineProperty(process, 'platform', { value: 'no-kernel-lock' });
@@ -52,7 +53,7 @@ test('directory-only fallback never evicts a stale directory or legacy file', as
     const release = await acquireLock(layout, { waitMs: 0 });
     await assert.rejects(acquireLock(layout, { waitMs: 0 }), LockBusyError);
     await release();
-    for (const name of ['update.lock.d/owner.json', 'update.lock']) {
+    for (const name of ['update.lock.d/owner.json']) {
       const owner = path.join(layout.lockDir, name);
       write(owner, '{"pid":0,"nonce":"stale"}');
       const attempts = await Promise.allSettled([0, 1].map(() => acquireLock(layout, { waitMs: 0 })));
@@ -318,11 +319,16 @@ test('model checks only run for successful, bound tools without a matching pass'
   const ctx = fixture(t);
   const { layout } = ctx;
   const state = loadState(layout);
-  const claude = { tool: 'claude', ok: true, action: 'Reused' };
+  const claude = { tool: 'claude', ok: true, outcome: 'reused', action: 'Reused' };
   const other = { management: 'managed', verification: { status: 'failed' } };
   state.tools.codex = other;
   state.tools.claude = { management: 'managed' };
-  write(layout.claudeVendorEntry(), 'vendor');
+  const pkg = adapterByName('claude').pkg;
+  write(
+    path.join(layout.appDir('claude'), 'node_modules', pkg, 'package.json'),
+    JSON.stringify({ name: pkg, version: '1.2.3' }),
+  );
+  write(adapterByName('claude').resolveBin(layout), 'fixture');
   const check = result => verifyInstalledTools(ctx, state, [result]);
   assert.deepEqual(await check(claude), []);
   if (process.platform === 'win32') {
@@ -330,8 +336,8 @@ test('model checks only run for successful, bound tools without a matching pass'
     write(cmd, '@echo off\r\nREM managed by agx\r\necho {"result":"OK"}\r\n');
     write(ps1, '# managed by agx\n');
   } else write(layout.managedBin('claude'), '#!/bin/sh\n# managed by agx\necho \'{"result":"OK"}\'\n');
-  for (const action of ['Failed', 'Deferred (in use)', 'Skipped']) {
-    assert.deepEqual(await check({ ...claude, ok: action !== 'Failed', action }), []);
+  for (const outcome of ['failed', 'deferred', 'skipped', 'preview']) {
+    assert.deepEqual(await check({ ...claude, ok: outcome !== 'failed', outcome }), []);
   }
   assert.equal(state.tools.claude.verification, undefined);
   assert.equal((await check(claude))[0]?.ok, true);
@@ -343,109 +349,16 @@ test('model checks only run for successful, bound tools without a matching pass'
   assert.equal((await check(claude))[0]?.ok, true);
 });
 
-test('Claude removal finishes an old unbind and retries interrupted cleanup without deleting user files', async t => {
-  const ctx = fixture(t);
-  const { layout, platform } = ctx;
-  const entry = layout.claudeVendorEntry();
-  const version = '1.2.3';
-  const dir = layout.claudeVersionsDir();
-  const file = path.join(dir, version);
-  const other = path.join(dir, '0.1.0');
-  const old = path.join(dir, '1.2.2');
-  const settings = path.join(layout.claudeHome(), 'settings.json');
-  const hash = value => createHash('sha256').update(value).digest('hex');
-  write(file, version);
-  write(old, 'old');
-  write(other, 'keep');
-  write(settings, 'keep');
-  fs.mkdirSync(path.dirname(entry), { recursive: true });
-  if (layout.platform === 'win32') write(entry, version);
-  else fs.symlinkSync(file, entry);
-  const state = loadState(layout);
-  state.tools.claude = {
-    management: 'disabled',
-    managedVersion: version,
-    managedSha256: hash(version),
-    pendingCleanup: [
-      { version: '1.2.2', sha256: hash('old') },
-      { version: '../settings.json', sha256: hash('keep') },
-    ],
-  };
-  saveState(layout, state);
-  const remove = dryRun => removeTool(ctx, 'claude', { dryRun });
-  const preview = remove(true);
-  assert.ok(preview.detail.includes(file) && preview.detail.includes(entry));
-  assert.deepEqual(loadState(layout), state);
-  platform.processes.findUsingPath = target => (target === old ? [{ pid: 123 }] : []);
-  assert.throws(() => remove(), /in use/);
-  assert.equal(loadState(layout).tools.claude.management, 'removing');
-  assert.ok(fs.existsSync(entry) && fs.existsSync(old));
-  platform.processes.findUsingPath = () => [];
-  const unlink = fs.unlinkSync;
-  const failure = t.mock.method(fs, 'unlinkSync', candidate => {
-    if (candidate === file) throw new Error('interrupted');
-    unlink(candidate);
-  });
-  assert.throws(() => remove(), /interrupted/);
-  failure.mock.restore();
-  assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);
-  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
-  assert.equal(remove().action, 'Uninstalled');
-  assert.ok(!fs.existsSync(file) && !fs.existsSync(old));
-  const disabled = loadState(layout);
-  assert.equal(remove().action, 'Not managed');
-  assert.deepEqual(loadState(layout), disabled);
-  assert.equal(disabled.tools.claude.management, 'disabled');
-  for (const kept of [other, settings]) assert.equal(fs.readFileSync(kept, 'utf8'), 'keep');
-});
-
-test('Claude separates ownership of its entry from a reused version file', t => {
-  const ctx = fixture(t);
-  const { layout, platform } = ctx;
-  const state = loadState(layout);
-  const entry = layout.claudeVendorEntry();
-  const file = path.join(layout.claudeVersionsDir(), '1.2.3');
-  write(file, 'existing');
-  fs.mkdirSync(path.dirname(entry), { recursive: true });
-  if (layout.platform === 'win32') write(entry, 'existing');
-  else fs.symlinkSync(file, entry);
-  platform.processes.findUsingPath = () => [];
-  for (const createdEntry of [undefined, false, true]) {
-    state.tools.claude = {
-      management: 'managed',
-      managedVersion: '1.2.3',
-      managedSha256: createHash('sha256').update('existing').digest('hex'),
-      reusedRelease: true,
-      createdEntry,
-    };
-    saveState(layout, state);
-    platform.shims.writeToolLauncher(adapterByName('claude'));
-    const removed = removeTool(ctx, 'claude');
-    assert.equal(removed.action, createdEntry ? 'Uninstalled' : 'Unbound');
-    assert.equal(fs.existsSync(entry), !createdEntry);
-    assert.equal(fs.readFileSync(file, 'utf8'), 'existing');
-  }
-});
-
 test('native removal refuses changed files even when the path is unchanged', t => {
   const ctx = fixture(t, 'win32');
   const { layout } = ctx;
   const state = loadState(layout);
   const hash = createHash('sha256').update('owned').digest('hex');
   const agy = layout.vendorAgyCandidates()[0];
-  const entry = layout.claudeVendorEntry();
-  const version = path.join(layout.claudeVersionsDir(), '1.2.3');
   write(agy, 'changed');
-  write(entry, 'owned');
-  write(version, 'changed');
   state.tools.agy = { management: 'managed', boundTarget: agy, managedSha256: hash };
-  state.tools.claude = { management: 'managed', managedVersion: '1.2.3', managedSha256: hash };
   saveState(layout, state);
-  for (const tool of ['agy', 'claude']) {
-    for (const dryRun of [true, false]) assert.throws(() => removeTool(ctx, tool, { dryRun }), /modified/);
-  }
-  assert.equal(fs.readFileSync(entry, 'utf8'), 'owned');
-  assert.equal(fs.readFileSync(version, 'utf8'), 'changed');
+  for (const dryRun of [true, false]) assert.throws(() => removeTool(ctx, 'agy', { dryRun }), /modified/);
   assert.equal(fs.readFileSync(agy, 'utf8'), 'changed');
   assert.deepEqual(loadState(layout), state);
 });
@@ -499,53 +412,6 @@ test('managed agy removal drops the verified executable and launchers, leaving o
   assert.equal(removeTool(ctx, 'agy').action, 'Not managed');
   assert.equal(loadState(layout).tools.agy.lastResult, 'Uninstalled');
   for (const file of [alternative, data]) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
-});
-
-test('Claude retries busy releases on reuse and leaves changed or unrelated files intact', async t => {
-  const ctx = fixture(t, 'win32');
-  const { layout } = ctx;
-  let state = loadState(layout);
-  let version = '1.0.0';
-  const hash = value => createHash('sha256').update(value).digest('hex');
-  const dir = layout.claudeVersionsDir();
-  const old = path.join(dir, version);
-  ctx.platform.processes.findUsingPath = () => [];
-  t.mock.method(globalThis, 'fetch', async input => {
-    const url = new URL(input);
-    if (url.pathname.endsWith('/latest')) return new Response(version);
-    if (url.pathname.endsWith('/manifest.json')) {
-      return Response.json({
-        platforms: { ['win32-' + process.arch]: { checksum: hash(version), size: version.length } },
-      });
-    }
-    return new Response(version);
-  });
-  t.mock.method(spawn, 'sync', file => ({ status: 0, stdout: fs.readFileSync(file, 'utf8'), stderr: '' }));
-  assert.equal((await installOrUpdateTool('claude', ctx, state)).ok, true);
-  write(path.join(dir, '0.9.0'), 'unrelated');
-  const unlink = fs.unlinkSync;
-  const busy = t.mock.method(fs, 'unlinkSync', file => {
-    if (file === old) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
-    return unlink(file);
-  });
-  version = '1.0.1';
-  const upgraded = await installOrUpdateTool('claude', ctx, state);
-  assert.equal(upgraded.ok, true, upgraded.detail);
-  assert.match(upgraded.detail, /cleanup pending/);
-  assert.deepEqual(state.tools.claude.pendingCleanup, [{ version: '1.0.0', sha256: hash('1.0.0') }]);
-  busy.mock.restore();
-  saveState(layout, state);
-  state = loadState(layout);
-  await installOrUpdateTool('claude', ctx, state, { dryRun: true });
-  assert.ok(fs.existsSync(old));
-  assert.equal((await installOrUpdateTool('claude', ctx, state)).action, 'Reused');
-  assert.equal(fs.existsSync(old), false);
-  assert.deepEqual(state.tools.claude.pendingCleanup, []);
-  write(path.join(dir, '1.0.1'), 'replaced');
-  version = '1.0.2';
-  assert.equal((await installOrUpdateTool('claude', ctx, state)).ok, true);
-  assert.equal(fs.readFileSync(path.join(dir, '1.0.1'), 'utf8'), 'replaced');
-  assert.equal(fs.readFileSync(path.join(dir, '0.9.0'), 'utf8'), 'unrelated');
 });
 
 test('new profiles and stale PATH blocks preserve user content and are idempotent', t => {
@@ -656,7 +522,10 @@ test('command lookup flags a vendor program only when it wins over the launcher'
   assert.match(buildList(ctx, { state }).find(row => row.tool === 'claude').status, /launcher bypassed/);
   layout.env.PATH = [layout.binDir, path.dirname(vendor)].join(path.delimiter);
   assert.equal(buildInfo(ctx, 'claude', { state }).shadowedBy, null);
-  assert.deepEqual(buildDoctor(ctx, state).conflicts, []);
+  assert.equal(
+    buildDoctor(ctx, state).conflicts.some(c => c.shadowedBy),
+    false,
+  );
 
   const other = path.join(layout.home, 'other', path.basename(vendor));
   write(other, 'another installation');
@@ -664,7 +533,7 @@ test('command lookup flags a vendor program only when it wins over the launcher'
   assert.match(renderInfo(buildInfo(ctx, 'claude', { state })), /Other entries.*other/);
   assert.doesNotMatch(renderList(buildList(ctx, { state })), /PATH conflict|launcher bypassed/);
   const details = buildDoctor(ctx, state);
-  assert.deepEqual(details.conflicts[0].paths, [other]);
+  assert.deepEqual(details.conflicts[0].paths, [vendor, other]);
   assert.doesNotMatch(renderDoctor(details), /PATH conflicts|bypasses/);
 });
 
@@ -698,18 +567,12 @@ test('auth remove still clears the credential when state.json is corrupt', async
   assert.match(stateWarning, /Cannot load/);
 });
 
-test('deferred reinstall keeps a previously disabled tool opted out until it completes', async t => {
-  const ctx = fixture(t, 'win32');
-  const { layout } = ctx;
-  const state = loadState(layout);
+test('deferred npm reinstall keeps Claude opted out until it completes', async t => {
+  const { ctx, state } = npmFixture(t, 'claude');
   state.tools.claude = { management: 'disabled', version: '1.0.0' };
-  saveState(layout, state);
-  write(layout.claudeVendorEntry(), 'binary');
-  ctx.platform.processes.findUsingPath = () => [{ pid: 4242, exe: 'claude.exe' }];
-  t.mock.method(globalThis, 'fetch', async () => new Response('1.0.1'));
-  t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0', stderr: '' }));
-  const res = await installOrUpdateTool('claude', ctx, state);
-  assert.equal(res.action, 'Deferred (in use)');
+  ctx.platform.processes.findUsingPath = () => [{ pid: 123 }];
+  const result = await installOrUpdateTool('claude', ctx, state);
+  assert.equal(result.action, 'Deferred (in use)');
   assert.equal(state.tools.claude.management, 'disabled');
 });
 
@@ -816,15 +679,20 @@ test('preview and execution reject launcher conflicts before the first download'
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('an older state can unbind a missing default vendor executable', { skip: process.platform === 'win32' }, t => {
-  const ctx = fixture(t, 'linux');
-  const { layout } = ctx;
-  write(layout.stateFile, JSON.stringify({ schemaVersion: 2, tools: { agy: { installed: true } } }));
-  fs.mkdirSync(layout.binDir);
-  fs.symlinkSync(layout.vendorAgyCandidates()[0], layout.managedBin('agy'));
-  assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
-  assert.equal(fs.lstatSync(layout.managedBin('agy'), { throwIfNoEntry: false }), undefined);
-});
+test(
+  'missing recorded vendor targets can be unbound without touching other files',
+  { skip: process.platform === 'win32' },
+  t => {
+    const ctx = fixture(t);
+    const { layout } = ctx;
+    const target = layout.vendorAgyCandidates()[0];
+    const state = loadState(layout);
+    state.tools.agy = { management: 'managed', boundTarget: target };
+    saveState(layout, state);
+    fs.symlinkSync(target, layout.managedBin('agy'));
+    assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
+  },
+);
 
 test('native symlinks pointing elsewhere are preserved', { skip: process.platform === 'win32' }, async t => {
   const ctx = fixture(t, 'linux');
@@ -980,14 +848,14 @@ test('a failed first binding leaves no orphaned launchers', async t => {
   }
 });
 
-function npmFixture(t) {
+function npmFixture(t, tool = 'codex') {
   const ctx = fixture(t, 'win32');
   const { layout } = ctx;
-  const dir = layout.appDir('codex');
+  const dir = layout.appDir(tool);
   const state = loadState(layout);
-  const name = '@openai/codex';
+  const name = adapterByName(tool).pkg;
   const version = '1.2.3';
-  const bin = prefix => path.join(prefix, 'node_modules', '.bin', 'codex.cmd');
+  const bin = prefix => path.join(prefix, 'node_modules', '.bin', tool + '.cmd');
   const install = (prefix, version) => {
     write(path.join(prefix, 'node_modules', name, 'package.json'), JSON.stringify({ name, version }));
     write(bin(prefix), version);
@@ -1007,7 +875,7 @@ function npmFixture(t) {
   write(
     path.join(dir, 'package.json'),
     JSON.stringify({
-      name: 'agx-codex',
+      name: 'agx-' + tool,
       private: true,
       description: 'Managed by agx',
       dependencies: { [name]: '1.0.0' },
@@ -1025,6 +893,43 @@ function npmFixture(t) {
   t.mock.method(spawn, 'sync', file => ({ status: 0, stdout: fs.readFileSync(file, 'utf8') }));
   return { ctx, state, dir, entry: bin(dir), log };
 }
+
+test('a staged command retries once deterministically without repeating npm', async t => {
+  const { ctx, state, log } = npmFixture(t);
+  let checks = 0;
+  const mock = spawn.sync;
+  t.mock.method(spawn, 'sync', file => {
+    if (file === ctx.layout.managedBin('codex')) return { status: 0, stdout: '1.2.3', stderr: '' };
+    if (!file.startsWith(ctx.layout.stagingDir)) return mock(file);
+    checks++;
+    if (checks % 2 === 1) return { status: 1, stdout: '' };
+    return checks === 2 ? { status: 0, stdout: '0.9.0' } : mock(file);
+  });
+  const install = async () => (await runInstallers(ctx, state, [adapterByName('codex')], { operation: 'install' }))[0];
+  const failed = await install();
+  assert.equal(failed.ok, false);
+  assert.match(failed.detail, /Staging check failed: exit code 1/);
+  assert.equal(failed.version, '1.0.0');
+  assert.equal((await install()).outcome, 'installed');
+  assert.equal(checks, 4);
+  assert.equal(fs.readFileSync(log, 'utf8'), 'xx');
+});
+
+test('a transient launcher write retries once and rechecks ownership', async t => {
+  const { ctx, state } = npmFixture(t);
+  const write = ctx.platform.shims.writeToolLauncher;
+  const entry = ctx.layout.managedBinVariants('codex')[0];
+  let attempts = 0;
+  ctx.platform.shims.writeToolLauncher = adapter => {
+    if (++attempts === 1) throw Object.assign(new Error('original IO failure'), { code: 'EIO' });
+    return write(adapter);
+  };
+  await runInstallers(ctx, state, [adapterByName('codex')], {});
+  assert.equal(attempts, 2);
+  fs.writeFileSync(entry, 'foreign');
+  await assert.rejects(runInstallers(ctx, state, [adapterByName('codex')], {}), /Unrecognized launcher/);
+  assert.equal(fs.readFileSync(entry, 'utf8'), 'foreign');
+});
 
 test('setup reports enabled tools in order and skips installation when current', async t => {
   const { ctx, state } = npmFixture(t);
@@ -1079,7 +984,8 @@ test('failed npm replacement reports the actual installation and preserves an un
   const rename = fs.renameSync;
   let blockRestore = false;
   t.mock.method(fs, 'renameSync', (from, to) => {
-    if (to === dir && from.startsWith(ctx.layout.stagingDir)) throw new Error('placement failed');
+    if (to === dir && from.startsWith(ctx.layout.stagingDir) && !from.startsWith(ctx.layout.backupsDir))
+      throw new Error('placement failed');
     if (blockRestore && to === dir && from.startsWith(ctx.layout.backupsDir)) throw new Error('restore failed');
     return rename(from, to);
   });
@@ -1102,7 +1008,7 @@ test('rollback never removes an unexpected destination', async t => {
   const rename = fs.renameSync;
   const note = path.join(dir, 'keep');
   t.mock.method(fs, 'renameSync', (from, to) => {
-    if (to === dir && from.startsWith(ctx.layout.stagingDir)) {
+    if (to === dir && from.startsWith(ctx.layout.stagingDir) && !from.startsWith(ctx.layout.backupsDir)) {
       write(note, 'unrelated');
       throw new Error('occupied');
     }
@@ -1113,156 +1019,78 @@ test('rollback never removes an unexpected destination', async t => {
   assert.equal(fs.readFileSync(note, 'utf8'), 'unrelated');
 });
 
-test('Claude preserves unrelated releases and entries and rolls back a failed switch', async t => {
-  const ctx = fixture(t, 'win32');
-  const { layout } = ctx;
-  const state = loadState(layout);
-  let latest = '1.0.0';
-  const entry = layout.claudeVendorEntry();
-  const target = path.join(layout.claudeVersionsDir(), latest);
-  ctx.platform.processes.findUsingPath = () => [];
-  t.mock.method(globalThis, 'fetch', async input => {
-    const url = new URL(input);
-    if (url.pathname.endsWith('/latest')) return new Response(latest);
-    if (url.pathname.endsWith('/manifest.json')) {
-      const checksum = createHash('sha256').update(latest).digest('hex');
-      return Response.json({ platforms: { ['win32-' + process.arch]: { checksum } } });
-    }
-    return new Response(latest);
-  });
-  let failSwitch = false;
-  t.mock.method(spawn, 'sync', file => {
-    const stdout = fs.readFileSync(file, 'utf8');
-    return { status: failSwitch && file === entry && stdout === latest ? 1 : 0, stdout };
-  });
+test('every maintained npm tool uses the same installation channel', () => {
+  for (const [tool, pkg] of Object.entries({
+    claude: '@anthropic-ai/claude-code',
+    codex: '@openai/codex',
+    opencode: '@opencode/cli',
+    pi: '@earendil-works/pi-coding-agent',
+  })) {
+    const adapter = adapterByName(tool);
+    assert.equal(adapter.kind, 'npm');
+    assert.equal(adapter.pkg, pkg);
+  }
+  assert.equal(adapterByName('agy').kind, 'native');
+});
+
+test('Claude reuses npm and leaves an unowned native installation intact', async t => {
+  const { ctx, state, entry, log } = npmFixture(t, 'claude');
+  const vendor = ctx.layout.claudeVendorEntry();
+  write(vendor, 'custom');
   const install = () => installOrUpdateTool('claude', ctx, state);
-  write(entry, 'custom');
-  assert.match((await install()).detail, /modified Claude entry/);
-  assert.equal(fs.readFileSync(entry, 'utf8'), 'custom');
-  fs.unlinkSync(entry);
-  write(target, 'keep');
-  assert.match((await install()).detail, /modified Claude release/);
-  assert.equal(fs.readFileSync(target, 'utf8'), 'keep');
-  assert.equal(fs.existsSync(entry), false);
-  write(target, latest);
-  const before = fs.statSync(target);
-  assert.equal((await install()).ok, true);
-  assert.equal(fs.statSync(target).ino, before.ino);
-  latest = '1.0.1';
-  failSwitch = true;
-  assert.equal((await install()).ok, false);
-  assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.0');
-  assert.equal(fs.readFileSync(target, 'utf8'), '1.0.0');
-  assert.deepEqual(fs.readdirSync(layout.claudeVersionsDir()), ['1.0.0']);
-  assert.deepEqual(fs.readdirSync(path.dirname(entry)), ['claude.exe']);
-  failSwitch = false;
-  assert.equal((await install()).ok, true);
-  assert.equal(fs.readFileSync(target, 'utf8'), '1.0.0');
-  // A failed historical lookup never authorizes replacement, even if both local copies agree.
-  delete state.tools.claude.managedSha256;
-  delete state.tools.claude.reusedRelease;
-  const origFetch = globalThis.fetch;
-  latest = '1.0.3';
-  for (const status of [404, 503]) {
-    globalThis.fetch = async input =>
-      new URL(input).pathname.endsWith('/1.0.1/manifest.json') ? new Response('', { status }) : origFetch(input);
-    const blocked = await install();
-    assert.equal(blocked.ok, false);
-    assert.match(blocked.detail, /official manifest/);
-    assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.1');
-    assert.equal(fs.readFileSync(path.join(layout.claudeVersionsDir(), '1.0.1'), 'utf8'), '1.0.1');
-  }
-  globalThis.fetch = origFetch;
-  latest = '1.0.4';
-  state.tools.claude.managedSha256 = createHash('sha256').update('1.0.1').digest('hex');
-  write(entry, 'modified');
-  assert.match((await install()).detail, /modified Claude entry/);
-  assert.equal(fs.readFileSync(entry, 'utf8'), 'modified');
+  assert.equal((await install()).action, 'Updated');
+  assert.equal((await install()).action, 'Reused');
+  assert.equal(fs.readFileSync(log, 'utf8'), 'x');
+  assert.equal(fs.readFileSync(vendor, 'utf8'), 'custom');
+  const info = buildInfo(ctx, 'claude', { state });
+  assert.equal(info.program, entry);
+  assert.match(info.source, /npm @anthropic-ai/);
+  assert.equal(info.installDir, ctx.layout.appDir('claude'));
 });
 
-test('Claude adopts verified entries and retains pre-existing releases across updates', async t => {
-  let latest = '1.2.3';
-  const hash = value => createHash('sha256').update(value).digest('hex');
-  const platforms = ['win32', ...(process.platform === 'win32' ? [] : ['linux'])];
-  t.mock.method(globalThis, 'fetch', async input => {
-    const url = new URL(input);
-    if (url.pathname.endsWith('/latest')) return new Response(latest);
-    if (!url.pathname.endsWith('/manifest.json')) return new Response(latest);
-    const version = url.pathname.split('/').at(-2);
-    const keys = ['win32-' + process.arch, 'linux-' + process.arch, 'linux-' + process.arch + '-musl'];
-    return Response.json({ platforms: Object.fromEntries(keys.map(key => [key, { checksum: hash(version) }])) });
-  });
-  t.mock.method(spawn, 'sync', file => ({ status: 0, stdout: fs.readFileSync(file, 'utf8'), stderr: '' }));
-  for (const platform of platforms) {
-    latest = '1.2.3';
-    const ctx = fixture(t, platform);
-    const { layout } = ctx;
-    const state = loadState(layout);
-    const entry = layout.claudeVendorEntry();
-    const old = path.join(layout.claudeVersionsDir(), latest);
-    const install = dryRun => installOrUpdateTool('claude', ctx, state, { dryRun });
-    ctx.platform.processes.findUsingPath = () => [];
-    write(old, latest);
-    fs.mkdirSync(path.dirname(entry), { recursive: true });
-    if (platform === 'win32') write(entry, latest);
-    else fs.symlinkSync(old, entry);
-    assert.equal((await install(false)).action, 'Reused');
-    assert.equal(state.tools.claude.managedSha256, hash(latest));
-    assert.equal(state.tools.claude.reusedRelease, true);
-    saveState(layout, state);
-    latest = '1.2.4';
-    assert.equal((await install(true)).action, 'Would update');
-    const result = await updateTools(ctx, ['claude'], { scheduled: true });
-    assert.equal(result.results[0].action, 'Updated');
-    assert.equal(fs.readFileSync(entry, 'utf8'), latest);
-    assert.equal(fs.readFileSync(old, 'utf8'), '1.2.3');
-    assert.equal(result.state.tools.claude.reusedRelease, false);
-    write(entry, '1.2.4 modified');
-    const preview = await installOrUpdateTool('claude', ctx, result.state, { dryRun: true });
-    assert.equal(preview.ok, false);
-    assert.equal(preview.action, 'Blocked');
-  }
-});
-
-test('unverified external Claude installations stay outside scheduled updates', async t => {
+test('an npm registry failure keeps the existing native Claude command without changing channels', async t => {
   const ctx = fixture(t, 'win32');
   const { layout } = ctx;
   const state = loadState(layout);
-  write(layout.claudeVendorEntry(), 'locally modified');
-  t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0' }));
-  const fetch = t.mock.method(globalThis, 'fetch', async input =>
-    String(input).endsWith('/latest')
-      ? new Response('1.0.0')
-      : Response.json({ platforms: { ['win32-' + process.arch]: { checksum: '0'.repeat(64) } } }),
-  );
+  write(layout.claudeVendorEntry(), 'user copy');
+  const network = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   const [attempt] = await runInstallers(ctx, state, [adapterByName('claude')], {});
   assert.equal(attempt.ok, false);
+  assert.equal(network.mock.callCount(), 1);
+  assert.match(
+    decodeURIComponent(String(network.mock.calls[0].arguments[0])),
+    /registry\.npmjs\.org\/@anthropic-ai\/claude-code/,
+  );
   assert.equal(buildInfo(ctx, 'claude', { state: loadState(layout) }).managed, false);
-  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
-  assert.equal(fetch.mock.callCount(), 2);
-  assert.equal(fs.readFileSync(layout.claudeVendorEntry(), 'utf8'), 'locally modified');
+  assert.equal(fs.readFileSync(layout.claudeVendorEntry(), 'utf8'), 'user copy');
   assert.equal(fs.existsSync(layout.managedBin('claude')), false);
 });
 
-test('Claude defers when a process starts during download', async t => {
-  const ctx = fixture(t, 'win32');
-  const { layout } = ctx;
-  let downloading = false;
-  ctx.platform.processes.findUsingPath = () => (downloading ? [{ pid: 123 }] : []);
-  t.mock.method(globalThis, 'fetch', async input => {
-    const url = new URL(input);
-    if (url.pathname.endsWith('/latest')) return new Response('1.2.3');
-    if (url.pathname.endsWith('/manifest.json')) {
-      const checksum = createHash('sha256').update('1.2.3').digest('hex');
-      return Response.json({ platforms: { ['win32-' + process.arch]: { checksum } } });
-    }
-    downloading = true;
-    return new Response('1.2.3');
-  });
-  const result = await installOrUpdateTool('claude', ctx, loadState(layout));
+test('Claude npm defers when a process starts during staging', async t => {
+  const { ctx, state, entry } = npmFixture(t, 'claude');
+  let checks = 0;
+  ctx.platform.processes.findUsingPath = () => (++checks === 1 ? [] : [{ pid: 1 }]);
+  const result = await installOrUpdateTool('claude', ctx, state);
   assert.equal(result.action, 'Deferred (in use)');
-  assert.deepEqual(fs.readdirSync(layout.claudeVersionsDir()), []);
-  assert.equal(fs.existsSync(layout.claudeVendorEntry()), false);
+  assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.0');
+});
+
+test('provider none reports npm tools as not checked instead of vendor', async t => {
+  const ctx = fixture(t, 'linux');
+  const state = { ...loadState(ctx.layout), provider: 'none' };
+  write(ctx.layout.managedBin('codex'), '#!/bin/sh\n# managed by agx\necho 1.0.0\n');
+  ctx.layout.env.PATH = ctx.layout.binDir + ':' + ctx.layout.env.PATH;
+  const result = {
+    tool: 'codex',
+    ok: true,
+    outcome: 'reused',
+    action: 'Reused',
+    runtime: { tool: 'codex', version: '1.0.0', runtime: 'OK', path: 'OK' },
+  };
+  const checks = await acceptInstallation(ctx, state, [result]);
+  assert.equal(checks.failed, false);
+  assert.match(checks.text, /Codex\s+1\.0\.0\s+OK\s+OK\s+Not checked/);
+  assert.doesNotMatch(checks.text, /Vendor/);
 });
 
 test('verified tools keep reported and configured settings distinct', t => {

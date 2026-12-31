@@ -1,8 +1,7 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import type { AppLayout, ToolAdapter } from '../core/contracts.js';
-import { isExecutableFile, isValidVersion, pathEntry, runVersionCheck, sourceEnvOr } from '../core/system.js';
-import { leadingCommand, isManagedBound } from './index.js';
+import { isExecutableFile, pathEntry, sourceEnvOr } from '../core/system.js';
+import { leadingCommand, inspectNpmTool, npmBinPath } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
   'auth',
@@ -23,81 +22,17 @@ export function findVendorClaude(layout: AppLayout): string | null {
   return isExecutableFile(entry, layout.platform) ? entry : null;
 }
 
-export function findLegacyClaudeNpmBin(layout: AppLayout): string | null {
-  const ext = layout.platform === 'win32' ? '.cmd' : '';
-  const bin = path.join(layout.appDir('claude'), 'node_modules', '.bin', `claude${ext}`);
-  return isExecutableFile(bin, layout.platform) ? bin : null;
-}
-
-function legacyClaudeNpmVersion(layout: AppLayout): string | null {
-  try {
-    const p = path.join(layout.appDir('claude'), 'node_modules', '@anthropic-ai', 'claude-code', 'package.json');
-    const data = JSON.parse(fs.readFileSync(p, 'utf8')) as { version?: string };
-    return isValidVersion(data.version) ? data.version : null;
-  } catch {
-    return null;
-  }
-}
-
 export const claudeAdapter: ToolAdapter = {
   name: 'claude',
   title: 'Claude Code',
-  kind: 'official',
-  pkg: null,
-  legacyPkg: '@anthropic-ai/claude-code',
+  kind: 'npm',
+  pkg: '@anthropic-ai/claude-code',
   binName: 'claude',
   versionArgs: ['--version'],
-
   findVendorEntry: findVendorClaude,
-  findLegacyNpmBin: findLegacyClaudeNpmBin,
-  resolveBin: layout => findVendorClaude(layout) || findLegacyClaudeNpmBin(layout),
-  installDir: layout => layout.claudeVersionsDir(),
-
-  inspect(layout, opts = {}) {
-    const vendor = findVendorClaude(layout);
-    if (!vendor) {
-      const legacy = findLegacyClaudeNpmBin(layout);
-      if (legacy) {
-        const check = opts.inspectOnly
-          ? { ok: true, version: null }
-          : runVersionCheck(legacy, claudeAdapter.versionArgs, { timeout: opts.timeout ?? 15_000 });
-        return {
-          tool: 'claude',
-          installed: true,
-          healthy: check.ok,
-          bound: isManagedBound(claudeAdapter, layout),
-          version: legacyClaudeNpmVersion(layout) || check.version || null,
-          program: legacy,
-          legacyNpm: true,
-          source: 'npm @anthropic-ai/claude-code (legacy install, pending native migration)',
-          managedEntry: layout.managedBin('claude'),
-        };
-      }
-      return {
-        tool: 'claude',
-        installed: false,
-        healthy: false,
-        bound: isManagedBound(claudeAdapter, layout),
-        version: null,
-        program: layout.claudeVendorEntry(),
-        source: 'Native download (downloads.claude.ai/claude-code-releases)',
-        managedEntry: layout.managedBin('claude'),
-      };
-    }
-    const check = opts.inspectOnly
-      ? { ok: true, version: null }
-      : runVersionCheck(vendor, claudeAdapter.versionArgs, { timeout: opts.timeout ?? 15_000 });
-    return {
-      tool: 'claude',
-      installed: true,
-      healthy: check.ok,
-      bound: isManagedBound(claudeAdapter, layout),
-      version: check.version || opts.fallbackVersion || null,
-      program: vendor,
-      source: 'Native download (downloads.claude.ai/claude-code-releases)',
-      managedEntry: layout.managedBin('claude'),
-    };
-  },
+  resolveBin: layout => npmBinPath(layout, 'claude'),
+  installDir: layout => layout.appDir('claude'),
+  inspect: layout => inspectNpmTool(claudeAdapter, layout),
 
   describePaths(layout, cwd) {
     const dir = layout.claudeHome();
@@ -135,7 +70,7 @@ export const claudeAdapter: ToolAdapter = {
     ];
   },
 
-  notes: () => ['Native builds use the vendor release manifest and SHA-256 verification.'],
+  notes: () => [],
   isManagementCommand: args => {
     const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));

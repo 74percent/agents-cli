@@ -180,12 +180,9 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         if (hasFile(file)) {
           const bin = find('systemd-creds');
           if (!bin) throw new NoSecureStoreError('Stored credentials require systemd-creds --user.');
-          // Legacy items remain readable until the next explicit save.
-          for (const prefix of ['agx', 'agents']) {
-            const r = runTool(bin, ['decrypt', '--user', `--name=${prefix}-${providerId}`, file, '-']);
-            const key = r.stdout?.replace(/[\r\n]+$/, '');
-            if (!r.error && r.status === 0 && key) return { key, backend: 'systemd-creds' };
-          }
+          const r = runTool(bin, ['decrypt', '--user', `--name=agx-${providerId}`, file, '-']);
+          const key = r.stdout?.replace(/[\r\n]+$/, '');
+          if (!r.error && r.status === 0 && key) return { key, backend: 'systemd-creds' };
           throw new Error(`Unable to decrypt the stored ${providerId} key`);
         }
         const service = keyring(providerId);

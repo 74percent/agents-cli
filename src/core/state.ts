@@ -4,20 +4,14 @@ import type { AppLayout, AppState, ToolStateRecord } from './contracts.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './paths.js';
 import { checkLayoutDirectory, nowIso, safeRm, writeFileAtomic } from './system.js';
 
-export const STATE_SCHEMA_VERSION = 3;
 export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 export const MAX_LOG_FILES = 3;
 
 export function ensureRootDirs(layout: AppLayout): void {
-  const privateDirs = [
-    layout.managedRoot,
-    layout.credsDir,
-    layout.backupsDir,
-    layout.logsDir,
-    layout.stagingDir,
-    layout.lockDir,
-  ];
-  const publicDirs = [layout.binDir, layout.libDir, layout.assetsDir, layout.appsDir, layout.configDir];
+  const privateDirs = [layout.managedRoot, layout.stagingDir, layout.logsDir];
+  const publicDirs = [layout.binDir, layout.libDir, layout.appsDir];
+  checkLayoutDirectory(layout, layout.backupsDir);
+  checkLayoutDirectory(layout, layout.credsDir);
   const dirs = [...privateDirs, ...publicDirs];
   for (const dir of dirs) checkLayoutDirectory(layout, dir);
   for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
@@ -37,7 +31,6 @@ export function ensureRootDirs(layout: AppLayout): void {
 
 export function createInitialState(): AppState {
   return {
-    schemaVersion: STATE_SCHEMA_VERSION,
     provider: DEFAULT_PROVIDER,
     defaultModel: DEFAULT_MODEL,
     reasoningEffort: DEFAULT_EFFORT,
@@ -49,58 +42,66 @@ export function createInitialState(): AppState {
   };
 }
 
-type LegacyRecord = ToolStateRecord & {
-  managed?: boolean;
-  disabled?: boolean;
-  removalPending?: boolean;
-  installed?: boolean;
-  bound?: boolean;
-};
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const optionalString = (value: unknown) => value === undefined || typeof value === 'string';
 
-export function migrateState(raw: Partial<AppState> & { tools: Record<string, LegacyRecord> }): AppState {
-  const tools: AppState['tools'] = {};
-  for (const [name, item] of Object.entries(raw.tools)) {
-    const { managed, disabled, removalPending, installed, bound: _bound, ...record } = item;
-    if (!record.management && (raw.schemaVersion ?? 1) < STATE_SCHEMA_VERSION) {
-      if (removalPending) record.management = 'removing';
-      else if (disabled) record.management = 'disabled';
-      else if (managed ?? Boolean(installed || record.installedAt || record.managedVersion))
-        record.management = 'managed';
-    }
-    tools[name] = record;
-  }
-  return {
-    schemaVersion: STATE_SCHEMA_VERSION,
-    provider: raw.provider || DEFAULT_PROVIDER,
-    defaultModel: raw.defaultModel || DEFAULT_MODEL,
-    reasoningEffort: raw.reasoningEffort || DEFAULT_EFFORT,
-    updateIntervalHours: raw.updateIntervalHours || UPDATE_INTERVAL_HOURS,
-    tools,
-    updateTask: raw.updateTask ?? null,
-    keyValidation: raw.keyValidation ?? null,
-    createdAt: raw.createdAt,
-  };
+function validVerification(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isObject(value)) return false;
+  if (value.status !== undefined && !['passed', 'failed'].includes(String(value.status))) return false;
+  return (
+    optionalString(value.provider) &&
+    optionalString(value.configuredModel) &&
+    optionalString(value.configuredEffort) &&
+    optionalString(value.detail) &&
+    optionalString(value.at) &&
+    (value.model === undefined || value.model === null || typeof value.model === 'string') &&
+    (value.effort === undefined || value.effort === null || typeof value.effort === 'string')
+  );
+}
+
+function validToolRecord(value: unknown): value is ToolStateRecord {
+  if (!isObject(value)) return false;
+  if (value.management !== undefined && !['managed', 'disabled', 'removing'].includes(String(value.management)))
+    return false;
+  return (
+    (value.boundTarget === undefined || typeof value.boundTarget === 'string') &&
+    (value.version === undefined || value.version === null || typeof value.version === 'string') &&
+    (value.managedSha256 === undefined || value.managedSha256 === null || typeof value.managedSha256 === 'string') &&
+    optionalString(value.lastResult) &&
+    optionalString(value.lastUpdateAt) &&
+    validVerification(value.verification)
+  );
+}
+
+function validState(value: unknown): value is AppState {
+  if (!isObject(value)) return false;
+  return (
+    ['deepseek', 'none'].includes(String(value.provider)) &&
+    typeof value.defaultModel === 'string' &&
+    Boolean(value.defaultModel.trim()) &&
+    typeof value.reasoningEffort === 'string' &&
+    Boolean(value.reasoningEffort.trim()) &&
+    typeof value.updateIntervalHours === 'number' &&
+    Number.isFinite(value.updateIntervalHours) &&
+    value.updateIntervalHours >= 1 &&
+    (value.aiRecovery === undefined || typeof value.aiRecovery === 'boolean') &&
+    (value.updateTask === null || value.updateTask === undefined || isObject(value.updateTask)) &&
+    (value.keyValidation === null || value.keyValidation === undefined || isObject(value.keyValidation)) &&
+    isObject(value.tools) &&
+    Object.values(value.tools).every(validToolRecord)
+  );
 }
 
 export function loadState(layout: AppLayout): AppState {
   try {
-    const data = JSON.parse(fs.readFileSync(layout.stateFile, 'utf8')) as unknown;
-    if (
-      !data ||
-      typeof data !== 'object' ||
-      Array.isArray(data) ||
-      !('tools' in data) ||
-      !(data as { tools: unknown }).tools ||
-      typeof (data as { tools: unknown }).tools !== 'object' ||
-      Array.isArray((data as { tools: unknown }).tools)
-    ) {
-      throw new Error('Expected a tools object');
-    }
-    return migrateState(data as Partial<AppState> & { tools: Record<string, ToolStateRecord> });
+    const state = JSON.parse(fs.readFileSync(layout.stateFile, 'utf8')) as unknown;
+    if (!validState(state)) throw new Error('Invalid enrollment');
+    return state;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT')
       throw new Error(`Cannot load ${layout.stateFile}. Check or restore the file before retrying.`);
-    }
     return createInitialState();
   }
 }

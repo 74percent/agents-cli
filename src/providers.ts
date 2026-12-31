@@ -50,6 +50,17 @@ function openCodeConfigFiles(layout: AppLayout, cwd?: string): string[] {
   return files;
 }
 
+export function deepseekChat(key: string, body: Record<string, unknown>, timeout: number, maxBytes: number) {
+  return httpRequest('https://api.deepseek.com/chat/completions', {
+    method: 'POST',
+    timeout,
+    maxBytes,
+    redirects: 0,
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 export const deepseekProvider: ProviderProfile = {
   id: 'deepseek',
   title: 'DeepSeek',
@@ -116,20 +127,19 @@ export const deepseekProvider: ProviderProfile = {
   async validateCredential(key, { model = DEFAULT_MODEL, effort = DEFAULT_EFFORT } = {}) {
     let res;
     try {
-      res = await httpRequest('https://api.deepseek.com/chat/completions', {
-        method: 'POST',
-        timeout: 25_000,
-        maxBytes: 2 * 1024 * 1024,
-        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({
+      res = await deepseekChat(
+        key,
+        {
           model,
           messages: [{ role: 'user', content: 'Reply with the single word OK.' }],
           max_tokens: 128,
           stream: false,
           thinking: { type: 'enabled' },
           reasoning_effort: effort,
-        }),
-      });
+        },
+        25_000,
+        2 * 1024 * 1024,
+      );
     } catch (err) {
       const e = err as Error & { code?: string; cause?: { code?: string } };
       const code = e?.cause?.code || e?.code;

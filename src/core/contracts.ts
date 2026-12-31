@@ -1,4 +1,4 @@
-export type ToolKind = 'npm' | 'official' | 'native';
+export type ToolKind = 'npm' | 'native';
 
 export interface ShellProfile {
   file: string;
@@ -14,7 +14,6 @@ export interface AppLayout {
   libDir: string;
   assetsDir: string;
   appsDir: string;
-  configDir: string;
   credsDir: string;
   stateFile: string;
   logsDir: string;
@@ -70,13 +69,21 @@ export interface ToolStatus {
   bound: boolean;
   version: string | null;
   program: string | null;
-  legacyNpm?: boolean;
   source: string;
   managedEntry: string;
 }
 
+export interface RuntimeCheck {
+  tool: string;
+  version: string | null;
+  runtime: 'OK' | 'Missing' | 'Failed' | 'Mismatch' | 'Skipped';
+  path: 'OK' | 'Restart required' | 'Missing' | 'Conflict';
+  conflict?: string | null;
+}
 export interface ToolActionResult {
+  outcome: 'installed' | 'reused' | 'retained' | 'preview' | 'deferred' | 'skipped' | 'failed';
   migrationPending?: boolean;
+  runtime?: RuntimeCheck;
   tool: string;
   ok: boolean;
   action: string;
@@ -133,28 +140,13 @@ export interface AppContext {
   platform: PlatformDriver;
 }
 
-export interface ManagedRelease {
-  version: string;
-  sha256: string;
-}
-
 export interface ToolStateRecord {
   management?: 'managed' | 'disabled' | 'removing';
   boundTarget?: string;
-  pendingCleanup?: ManagedRelease[];
   version?: string | null;
-  managedVersion?: string | null;
   managedSha256?: string | null;
-  /** The entry is managed, but its version file predated this installation. */
-  reusedRelease?: boolean;
-  /** agx created the entry even though the version file already existed. */
-  createdEntry?: boolean;
-  source?: string;
-  pkg?: string | null;
   lastResult?: string;
-  lastError?: string | null;
   lastUpdateAt?: string;
-  installedAt?: string;
   verification?: {
     provider?: string;
     configuredModel?: string;
@@ -168,7 +160,7 @@ export interface ToolStateRecord {
 }
 
 export interface AppState {
-  schemaVersion: number;
+  aiRecovery?: boolean;
   provider: string;
   defaultModel: string;
   reasoningEffort: string;
@@ -245,7 +237,6 @@ export interface ToolAdapter {
   title: string;
   kind: ToolKind;
   pkg: string | null;
-  legacyPkg?: string;
   binName: string;
   installerUrl?: string;
   installerUrlWin32?: string;
@@ -254,7 +245,6 @@ export interface ToolAdapter {
   resolveBin: (layout: AppLayout) => string | null;
   boundTarget?: (layout: AppLayout, record?: ToolStateRecord) => string | undefined;
   findVendorEntry?: (layout: AppLayout, boundTarget?: string) => string | null;
-  findLegacyNpmBin?: (layout: AppLayout) => string | null;
   fallbackProgram?: (layout: AppLayout) => string | null;
   installDir: (layout: AppLayout) => string | null;
   inspect: (
@@ -283,7 +273,8 @@ export interface ToolAdapter {
 export type Progress = (message: string, received?: number, total?: number) => void;
 
 export interface InstallOptions {
-  migrate?: boolean;
+  operation?: 'init' | 'install' | 'update';
+  recover?: import('../recovery.js').Recover;
   progress?: Progress;
   dryRun?: boolean;
   scheduled?: boolean;

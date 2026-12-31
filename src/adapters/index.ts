@@ -59,7 +59,7 @@ export function isManagedBound(adapter: ToolAdapter, layout: AppLayout): boolean
 }
 
 export function inspectNpmTool(adapter: ToolAdapter, layout: AppLayout): ToolStatus {
-  const binPath = adapter.resolveBin(layout);
+  const binPath = npmBinPath(layout, adapter.name, adapter.binName);
   let version: string | null = null;
   if (adapter.pkg) {
     try {
@@ -136,7 +136,7 @@ export function inspectCommandPath(adapter: ToolAdapter, layout: AppLayout, targ
       /* missing target */
     }
   }
-  return { conflicts: [...entries.values()], shadowedBy };
+  return { conflicts: [...entries.values()], shadowedBy, selected: Boolean(first && launchers.has(first)) };
 }
 
 export const ADAPTERS: ToolAdapter[] = [agyAdapter, claudeAdapter, codexAdapter, opencodeAdapter, piAdapter];

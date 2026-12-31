@@ -49,9 +49,11 @@ import {
 import { withLock } from './core/lock.js';
 import { createPlatform } from './platform/index.js';
 import { ADAPTERS, adapterByName, inspectCommandPath } from './adapters/index.js';
+import { probeLauncher, checkPath, summarize, type Acceptance } from './acceptance.js';
+import { createRecovery } from './recovery.js';
 import { providerById } from './providers.js';
 import { installOrUpdateNpm, uninstallManagedNpmPackage } from './installers/npm.js';
-import { claudeRemovalFiles, installOrUpdateOfficialClaude } from './installers/claude.js';
+
 import { migrateCopies, npmPrefixes } from './installers/migrate.js';
 import { agyRemovalFiles, installOrReuseNativeVendor } from './installers/native.js';
 
@@ -171,19 +173,24 @@ function bindNative(ctx: AppContext, state: AppState, adapter: ToolAdapter, veri
     if (!verified && sameTarget(record.boundTarget, target)) return;
     const version = verified || sameTarget(previous, target) ? record.version : null;
     const next = { ...record, boundTarget: target, version };
-    if (verified?.action !== 'Installed' && !sameTarget(record.boundTarget, target)) delete next.managedSha256;
+    if (verified?.outcome !== 'installed' && !sameTarget(record.boundTarget, target)) delete next.managedSha256;
     saveState(layout, { ...state, tools: { ...state.tools, [adapter.name]: next } });
     state.tools[adapter.name] = next;
   });
 }
 
-export function ensureLaunchers(ctx: AppContext, state: AppState, targets: readonly ToolAdapter[] = ADAPTERS): void {
+function prepareLaunchers(ctx: AppContext, state: AppState, targets: readonly ToolAdapter[]) {
   const active = targets.filter(a => isToolManaged(state.tools[a.name]));
   checkLaunchers(ctx, state, active);
   const { layout, platform } = ctx;
   ensureRootDirs(layout);
   platform.shims.writeCoreLaunchers();
-  for (const adapter of active) {
+  return active;
+}
+
+export function ensureLaunchers(ctx: AppContext, state: AppState, targets: readonly ToolAdapter[] = ADAPTERS): void {
+  const { layout, platform } = ctx;
+  for (const adapter of prepareLaunchers(ctx, state, targets)) {
     if (adapter.kind === 'native') bindNative(ctx, state, adapter);
     else if (adapter.inspect(layout, { inspectOnly: true }).healthy) platform.shims.writeToolLauncher(adapter);
   }
@@ -202,23 +209,18 @@ export async function installOrUpdateTool(
 }
 
 export function installationCompleted(result: ToolActionResult) {
-  return result.ok && !result.action.startsWith('Deferred') && result.action !== 'Skipped';
+  return result.ok && (result.outcome === 'installed' || result.outcome === 'reused' || result.outcome === 'retained');
 }
 
 async function runInstaller(adapter: ToolAdapter, ctx: AppContext, state: AppState, opts: InstallOptions) {
   const execCtx = { ...ctx, state: opts.dryRun ? structuredClone(state) : state };
-  const install =
-    adapter.kind === 'native'
-      ? installOrReuseNativeVendor
-      : adapter.kind === 'official'
-        ? installOrUpdateOfficialClaude
-        : installOrUpdateNpm;
+  const install = adapter.kind === 'native' ? installOrReuseNativeVendor : installOrUpdateNpm;
   const previousVersion = state.tools[adapter.name]?.version;
   const result = await install(adapter, execCtx, opts);
   if (!opts.dryRun) {
     const record = (state.tools[adapter.name] ??= {});
     const completed = installationCompleted(result);
-    const replaced = completed && !result.action.startsWith('Reused');
+    const replaced = result.outcome === 'installed';
     if (
       record.verification &&
       (replaced ||
@@ -227,12 +229,7 @@ async function runInstaller(adapter: ToolAdapter, ctx: AppContext, state: AppSta
     ) {
       delete record.verification;
     }
-    // Preserve a previous opt-out until an explicit reinstall completes.
-    if (completed || !isToolDisabled(record)) {
-      const unverified = adapter.kind === 'official' && !record.managedVersion && adapter.findVendorEntry?.(ctx.layout);
-      if (unverified) delete record.management;
-      else record.management = 'managed';
-    }
+    if (completed) record.management = 'managed';
   }
   return result;
 }
@@ -258,7 +255,7 @@ export function ensureUpdateTask(
 /** Remove orphaned staging entries and stray atomic-write temp files while holding the update lock. */
 export function cleanupStaging(layout: AppLayout): number {
   checkLayoutDirectory(layout, layout.stagingDir);
-  let removed = sweepStages(layout.stagingDir, /^(codex|pi|opencode|agy)-[a-zA-Z0-9]{6}$/);
+  let removed = sweepStages(layout.stagingDir, /^(claude|codex|pi|opencode|agy)-[a-zA-Z0-9]{6}$/);
   const updateScript = path.join(layout.libDir, layout.platform === 'win32' ? 'run-update.cmd' : 'run-update.sh');
   const files = [
     layout.stateFile,
@@ -288,31 +285,88 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
   cleanupStaging(ctx.layout);
   const results: ToolActionResult[] = [];
   const { progress } = opts;
+  const recover = createRecovery(ctx, state, opts);
   const report: Progress | undefined =
     progress && ((message, ...bytes) => progress(`[${results.length + 1}/${adapters.length}] ${message}`, ...bytes));
   for (const adapter of adapters) {
     report?.(`Checking ${adapter.title}`);
     // Publish a verified native version only after the launcher and state are both in place.
     const pending = adapter.kind === 'native' ? structuredClone(state) : state;
-    const result = await runInstaller(adapter, ctx, pending, { ...opts, progress: report });
+    const result = await runInstaller(adapter, ctx, pending, { ...opts, recover, progress: report });
     if (adapter.kind === 'native' && result.ok) bindNative(ctx, pending, adapter, result);
     else saveState(ctx.layout, pending);
     state.tools[adapter.name] = pending.tools[adapter.name];
     results.push(result);
   }
   progress?.('Configuring launchers');
-  ensureLaunchers(
+  const targets = prepareLaunchers(
     ctx,
     state,
-    adapters.filter(a => a.kind !== 'native'),
+    adapters.filter(a => a.kind === 'npm'),
   );
+  for (const adapter of targets) {
+    if (!inspectTool(ctx.layout, adapter).healthy) continue;
+    const result = results.find(r => r.tool === adapter.name)!;
+    const write = () => ctx.platform.shims.writeToolLauncher(adapter);
+    try {
+      write();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const transient =
+        Boolean(code) &&
+        ['EIO', 'EAGAIN', 'ETXTBSY', 'EINTR'].includes(code!) &&
+        installationCompleted(result) &&
+        result.outcome !== 'retained';
+      let retried = false;
+      if (transient) {
+        try {
+          checkLaunchers(ctx, state, [adapter]);
+          const current = inspectTool(ctx.layout, adapter);
+          if (current.healthy && current.version === result.version) {
+            write();
+            retried = inspectTool(ctx.layout, adapter).bound;
+          }
+        } catch {
+          /* retry failed; keep the original error */
+        }
+      }
+      if (!retried) {
+        await recover?.(adapter, 'launcher-write');
+        throw err;
+      }
+    }
+  }
+  if (opts.operation)
+    for (const result of results) {
+      if (!installationCompleted(result)) continue;
+      const adapter = adapterByName(result.tool)!;
+      progress?.(`Checking ${adapter.title} launcher`);
+      result.runtime = probeLauncher(ctx.layout, adapter, result.version, state.tools[result.tool]);
+      if (result.runtime.runtime !== 'OK') {
+        const record = state.tools[result.tool];
+        const check = result.runtime;
+        const reason = `launcher ${check.runtime}, PATH ${check.path}${check.conflict ? `: ${check.conflict}` : ''}`;
+        delete record.verification;
+        record.lastResult = 'Launcher check failed';
+        Object.assign(result, {
+          ok: false,
+          outcome: 'failed',
+          action: 'Launcher check failed',
+          detail: [result.detail, reason].filter(Boolean).join('; '),
+        });
+        saveState(ctx.layout, state);
+      }
+    }
   return results;
 }
 
 // Only explicit setup can migrate outside installations. Updates never opt in.
 export function migrateInstallations(ctx: AppContext, results: ToolActionResult[], opts: InstallOptions) {
   const eligible = results.filter(
-    r => installationCompleted(r) && adapterByName(r.tool)?.kind !== 'native' && !r.action.startsWith('Reused ('),
+    r =>
+      r.ok &&
+      (r.outcome === 'installed' || r.outcome === 'reused' || (opts.dryRun && r.outcome === 'preview')) &&
+      adapterByName(r.tool)?.kind === 'npm',
   );
   if (!eligible.length || opts.scheduled) return;
   opts.progress?.('Checking previous installations');
@@ -329,7 +383,8 @@ export function migrateInstallations(ctx: AppContext, results: ToolActionResult[
 
 export async function deployAll(ctx: AppContext, state: AppState, opts: InstallOptions = {}) {
   const enabled = ADAPTERS.filter(a => !isToolDisabled(state.tools[a.name]));
-  const results = await runInstallers(ctx, state, enabled, { ...opts, migrate: !opts.scheduled });
+  const results = await runInstallers(ctx, state, enabled, opts);
+  const originalPath = ctx.layout.env.PATH || '';
   let pathChanged = false;
   if (!opts.dryRun) {
     opts.progress?.('Configuring PATH');
@@ -348,7 +403,7 @@ export async function deployAll(ctx: AppContext, state: AppState, opts: InstallO
       : ensureUpdateTask(ctx, state, { intervalHours: state.updateIntervalHours || UPDATE_INTERVAL_HOURS });
   if (opts.noSchedule && !opts.dryRun) saveState(ctx.layout, state);
   migrateInstallations(ctx, results, opts);
-  return { results, task, state, pathChanged };
+  return { results, task, state, pathChanged, originalPath };
 }
 
 export async function updateTools(ctx: AppContext, toolNames: string[] = [], opts: InstallOptions = {}) {
@@ -366,7 +421,7 @@ export async function updateTools(ctx: AppContext, toolNames: string[] = [], opt
           : !isToolManaged(rec)
             ? 'Not managed. Use agx install to opt in.'
             : 'Vendor managed';
-      if (toolNames.length) skipped.push({ tool: name, action: 'Skipped', ok: true, detail });
+      if (toolNames.length) skipped.push({ tool: name, outcome: 'skipped', action: 'Skipped', ok: true, detail });
     } else {
       active.push(adapter);
     }
@@ -381,6 +436,7 @@ export async function updateTools(ctx: AppContext, toolNames: string[] = [], opt
         } catch (err) {
           results.push({
             tool: adapter.name,
+            outcome: 'failed',
             action: 'Launcher refresh failed',
             ok: false,
             detail: sanitizeDetail((err as Error).message),
@@ -400,26 +456,19 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   const state = loadState(layout);
   const prev = state.tools[toolName];
   const ownedEntries = checkToolLaunchers(layout, adapter, prev);
-  const pkg = adapter.pkg || adapter.legacyPkg;
+  const pkg = adapter.pkg;
   const prefix = pkg && inspectManagedPrefix(layout, toolName, pkg);
   const nativePath = adapter.findVendorEntry?.(layout, adapter.boundTarget?.(layout, prev));
-  const plan =
-    adapter.kind === 'official'
-      ? claudeRemovalFiles(layout, prev || {})
-      : adapter.kind === 'native'
-        ? agyRemovalFiles(layout, prev || {})
-        : [];
+  const plan = adapter.kind === 'native' ? agyRemovalFiles(layout, prev || {}) : [];
   const files = plan.map(item => item.file);
-  const restore = plan.find(item => item.restore);
+
   const retained = nativePath && !files.includes(nativePath) ? nativePath : null;
-  const vendorKept = Boolean(retained || restore);
+  const vendorKept = Boolean(retained);
   const kept = retained && `external installation retained at ${retained}`;
   if (dryRun) {
     const detail = [
       prefix && prefix.installed && `would uninstall npm package ${pkg}`,
-      ...plan.map(item =>
-        item.restore ? `would restore npm entry ${item.file} → ${item.restore}` : `would remove ${item.file}`,
-      ),
+      ...files.map(file => `would remove ${file}`),
       ownedEntries.length && `would remove launcher ${ownedEntries.join(', ')}`,
       retained && `would keep external installation at ${retained}`,
       'would mark tool disabled and preserve user data',
@@ -450,7 +499,7 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   const detail = [
     removed && `npm uninstalled ${pkg}`,
     files.length && 'removed native installation files',
-    restore && `restored npm entry at ${restore.file}`,
+
     ownedEntries.length && 'removed the managed launcher',
     kept,
     'user data preserved',
@@ -461,7 +510,7 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   const result = { tool: toolName, action, vendorKept, detail };
   state.tools[toolName] = {
     management: 'disabled',
-    ...(retained && prev?.version ? { version: prev.version } : {}),
+    ...(adapter.kind === 'native' && retained && prev?.version ? { version: prev.version } : {}),
     lastResult: action,
     lastUpdateAt: nowIso(),
   };
@@ -511,7 +560,12 @@ export async function verifyOneTool(
   try {
     const r = await execAsync(ctx.layout.managedBin(adapter.name), opts.args || plan.args, {
       cwd,
-      env: { ...cleanSecretEnv(ctx.layout.env), AGX_VERIFY_NO_TOOLS: '1' },
+      env: {
+        ...cleanSecretEnv(ctx.layout.env),
+        HOME: ctx.layout.home,
+        USERPROFILE: ctx.layout.home,
+        AGX_VERIFY_NO_TOOLS: '1',
+      },
       timeout: opts.timeout ?? 120_000,
     });
     const parsed = adapter.parseVerifyOutput(r.stdout);
@@ -563,7 +617,11 @@ export async function verifyInstalledTools(
     progress?.(
       `[${results.length + 1}/${targets.length}] Checking ${provider.title} connectivity with ${adapter.title}`,
     );
-    const r = await verifyOneTool(adapter, ctx);
+    const r: VerifyResult = await verifyOneTool(adapter, ctx).catch(() => ({
+      tool: adapter.name,
+      ok: false,
+      detail: 'CLI connectivity test failed',
+    }));
     results.push(r);
     state.tools[adapter.name] = {
       ...(state.tools[adapter.name] || {}),
@@ -581,6 +639,45 @@ export async function verifyInstalledTools(
     saveState(ctx.layout, state);
   }
   return results;
+}
+
+export async function acceptInstallation(
+  ctx: AppContext,
+  state: AppState,
+  results: ToolActionResult[],
+  progress?: Progress,
+  originalPath?: string,
+) {
+  const eligible = results.filter(r => r.runtime?.runtime === 'OK' && adapterByName(r.tool)?.kind === 'npm');
+  const provider = providerById(state.provider);
+  let credentials: Acceptance['model'] = 'Not checked';
+  if (eligible.length && provider?.requiresCredential) {
+    try {
+      credentials = ctx.platform.credentials.read(provider.id)?.key ? 'Cached' : 'No key';
+    } catch {
+      credentials = 'Unavailable';
+    }
+  }
+  const checks = credentials === 'Cached' ? await verifyInstalledTools(ctx, state, eligible, progress) : [];
+  const rows = results.map((r): Acceptance => {
+    checkPath(ctx.layout, r, originalPath);
+    const runtime = r.runtime ?? { tool: r.tool, version: r.version || null, runtime: 'Skipped', path: 'Missing' };
+    const check = checks.find(c => c.tool === r.tool);
+    const model =
+      runtime.runtime !== 'OK'
+        ? 'Not checked'
+        : adapterByName(r.tool)?.kind === 'native'
+          ? 'Login required'
+          : check
+            ? check.ok
+              ? 'Connected'
+              : 'Failed'
+            : credentials === 'Cached' && modelCheck(r.tool, state, provider!).verification?.status !== 'passed'
+              ? 'Unavailable'
+              : credentials;
+    return { ...runtime, model };
+  });
+  return summarize(rows);
 }
 
 const annotate = (e: PathEntry) =>
@@ -730,6 +827,9 @@ export function buildDoctor(ctx: AppContext, state?: Partial<AppState> | null) {
   const tools = buildList(ctx, { state: state || { tools: {} } });
   const binKey = pathKey(layout.binDir, layout.platform);
   return {
+    runtime: ADAPTERS.filter(a => isToolManaged(state?.tools?.[a.name])).map(a =>
+      probeLauncher(layout, a, undefined, state?.tools?.[a.name]),
+    ),
     platform: layout.platform,
     arch: process.arch,
     nodeVersion: process.versions.node,
@@ -741,10 +841,12 @@ export function buildDoctor(ctx: AppContext, state?: Partial<AppState> | null) {
     credentials: platform.credentials.status(),
     scheduler: state?.updateTask || null,
     logFile: readLogPath(layout),
-    activeLock:
-      fs.existsSync(path.join(layout.lockDir, 'update.lock.d')) ||
-      fs.existsSync(path.join(layout.lockDir, 'update.lock')),
-    stagingCount: fs.existsSync(layout.stagingDir) ? fs.readdirSync(layout.stagingDir).length : 0,
+    activeLock: fs.existsSync(path.join(layout.lockDir, 'update.lock.d')),
+    stagingCount: fs.existsSync(layout.stagingDir)
+      ? fs
+          .readdirSync(layout.stagingDir)
+          .filter(name => fs.existsSync(path.join(layout.stagingDir, name, '.agx-stage'))).length
+      : 0,
     backupCount: fs.existsSync(layout.backupsDir) ? fs.readdirSync(layout.backupsDir).length : 0,
     conflicts: tools
       .filter(t => t.conflicts.length > 0)
@@ -767,6 +869,7 @@ export function renderDoctor(r: ReturnType<typeof buildDoctor>): string {
     `Staging items  ${r.stagingCount}`,
     `Backups        ${r.backupCount}`,
     `Log file       ${r.logFile}`,
+    ...r.runtime.map(c => `${c.tool.padEnd(14)} Runtime ${c.runtime}, PATH ${c.path}`),
     ...(bypassed.length
       ? ['PATH conflicts:', ...bypassed.map(c => `  ${c.tool}: ${c.shadowedBy} bypasses the agx launcher`)]
       : []),

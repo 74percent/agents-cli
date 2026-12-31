@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,9 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import { adapterByName } from '../dist/adapters/index.js';
-import { sharedClaudePackage } from '../dist/installers/migrate.js';
-import { loadState } from '../dist/core/state.js';
-import { createContext, migrateInstallations, removeTool, runInstallers } from '../dist/services.js';
+import { globalPackage } from '../dist/installers/npm.js';
+import { npmPrefixes } from '../dist/installers/migrate.js';
+
+import { createContext, migrateInstallations } from '../dist/services.js';
 
 function write(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -48,7 +49,7 @@ function fixture(t, tool = 'codex') {
   );
   write(path.join(layout.libDir, 'package.json'), { type: 'module' });
   const migrate = (opts = {}, changes = {}) => {
-    const result = { tool, ok: true, version: '2.0.0', action: 'Reused', ...changes };
+    const result = { tool, ok: true, version: '2.0.0', outcome: 'reused', action: 'Reused', ...changes };
     migrateInstallations(ctx, [result], opts);
     return result;
   };
@@ -86,8 +87,8 @@ test('real npm migration checks the launcher, skips updates and preserves data',
   assert.equal(fs.existsSync(layout.stateFile), false);
   assert.equal(migrate({ scheduled: true }).detail, undefined);
   assert.equal(migrate({}, { ok: false }).detail, undefined);
-  assert.equal(migrate({}, { action: 'Deferred (in use)' }).detail, undefined);
-  assert.equal(migrate({}, { action: 'Reused (incompatible platform)' }).detail, undefined);
+  assert.equal(migrate({}, { outcome: 'deferred' }).detail, undefined);
+  assert.equal(migrate({}, { outcome: 'retained' }).detail, undefined);
   assert.match(migrate({}, { version: '3.0.0' }).detail, /launcher failed/);
   ctx.platform.processes.findUsingPath = () => [{ pid: 1 }];
   assert.match(migrate().detail, /in use/);
@@ -106,7 +107,7 @@ test('OpenCode checks all aliases across user npm prefixes on PATH', t => {
   ctx.platform.processes.findUsingPath = () => [];
   const other = path.join(home, 'second');
   const first = installGlobal(env, prefix, pkg, ['opencode', 'opencode2']);
-  const second = installGlobal(env, other, 'opencode-ai', ['opencode']);
+  const second = installGlobal(env, other, pkg, ['opencode']);
   const win = process.platform === 'win32';
   layout.env.PATH += path.delimiter + (win ? other : path.join(other, 'bin'));
   const alias = path.join(prefix, win ? '' : 'bin', win ? 'opencode2.cmd' : 'opencode2');
@@ -129,66 +130,6 @@ test('OpenCode checks all aliases across user npm prefixes on PATH', t => {
   assert.ok(!fs.existsSync(first) && !fs.existsSync(alias));
 });
 
-test(
-  'Claude preserves its shared npm entry until the native download verifies',
-  { skip: process.platform === 'win32' },
-  async t => {
-    const { home, layout, ctx, env } = fixture(t);
-    ctx.platform.processes.findUsingPath = () => [];
-    const prefix = path.join(home, '.local');
-    env.npm_config_prefix = prefix;
-    const old = installGlobal(env, prefix, '@anthropic-ai/claude-code', ['claude']);
-    const entry = layout.claudeVendorEntry();
-    const original = fs.readlinkSync(entry);
-    const body = '#!/bin/sh\necho 2.0.0\n';
-    const checksum = createHash('sha256').update(body).digest('hex');
-    let damaged = true;
-    t.mock.method(globalThis, 'fetch', async input => {
-      const url = new URL(input);
-      if (url.pathname.endsWith('/latest')) return new Response('2.0.0');
-      if (!url.pathname.endsWith('/manifest.json')) return new Response(damaged ? 'corrupt' : body);
-      const key = process.platform + '-' + process.arch;
-      return Response.json({ platforms: { [key]: { checksum }, [key + '-musl']: { checksum } } });
-    });
-    const install = async dryRun => {
-      const options = { dryRun, migrate: true };
-      const results = await runInstallers(ctx, loadState(layout), [adapterByName('claude')], options);
-      migrateInstallations(ctx, results, options);
-      return results[0];
-    };
-    assert.match((await install(true)).detail, /Would remove global/);
-    assert.match((await install(false)).detail, /checksum mismatch/);
-    assert.equal(fs.readlinkSync(entry), original);
-    assert.ok(fs.existsSync(old));
-    damaged = false;
-    const npm = spawn.sync;
-    const fail = t.mock.method(spawn, 'sync', (cmd, args, opts) =>
-      args.includes('uninstall') ? { status: 1 } : npm(cmd, args, opts),
-    );
-    assert.equal((await install(false)).migrationPending, true);
-    fail.mock.restore();
-    assert.equal(fs.readFileSync(entry, 'utf8'), body);
-    assert.match(removeTool(ctx, 'claude', { dryRun: true }).detail, /would restore npm entry/);
-    assert.equal(fs.readFileSync(entry, 'utf8'), body);
-    const unlink = fs.unlinkSync;
-    const interruption = t.mock.method(fs, 'unlinkSync', file => {
-      if (file === path.join(layout.claudeVersionsDir(), '2.0.0'))
-        throw new Error('interrupted after entry restoration');
-      unlink(file);
-    });
-    assert.throws(() => removeTool(ctx, 'claude'), /interrupted after entry restoration/);
-    interruption.mock.restore();
-    assert.equal(fs.realpathSync(entry), fs.realpathSync(path.join(old, 'index.js')));
-    assert.equal(removeTool(ctx, 'claude').action, 'Uninstalled');
-    assert.equal(fs.realpathSync(entry), fs.realpathSync(path.join(old, 'index.js')));
-    assert.equal(removeTool(ctx, 'claude').action, 'Not managed');
-    assert.match((await install(false)).detail, /Removed global/);
-    assert.ok(!fs.existsSync(old));
-    assert.equal(fs.readFileSync(entry, 'utf8'), body);
-    assert.equal(fs.realpathSync(entry), fs.realpathSync(path.join(layout.claudeVersionsDir(), '2.0.0')));
-  },
-);
-
 test('foreign command with the same package name is never uninstalled', t => {
   const { prefix, home, layout, migrate, pkg } = fixture(t);
   const win = process.platform === 'win32';
@@ -207,7 +148,7 @@ test('foreign command with the same package name is never uninstalled', t => {
 });
 
 test('Pi migration validates releases and never removes adjacent user data', t => {
-  const { layout, migrate, pkg, ctx } = fixture(t, 'pi');
+  const { layout, migrate, pkg, ctx, home } = fixture(t, 'pi');
   const base = layout.piAgentDir();
   const root = path.join(base, 'install');
   const session = path.join(base, 'sessions', 'example.jsonl');
@@ -234,6 +175,15 @@ test('Pi migration validates releases and never removes adjacent user data', t =
   assert.match(migrate({ dryRun: true }).detail, /Would remove Pi/);
   assert.ok(fs.existsSync(release));
   ctx.platform.processes.findUsingPath = () => [];
+  const original = fs.readdirSync;
+  const fault = t.mock.method(fs, 'readdirSync', (file, ...args) => {
+    if (file === path.dirname(release)) throw new Error('unexpected inspection failure');
+    return original(file, ...args);
+  });
+  const failure = migrate();
+  fault.mock.restore();
+  assert.equal(failure.migrationPending, true);
+  assert.match(failure.detail, /Migration failed.*unexpected inspection failure/);
   const custom = path.join(release, 'notes.txt');
   write(custom, 'keep');
   const retained = migrate();
@@ -241,15 +191,6 @@ test('Pi migration validates releases and never removes adjacent user data', t =
   assert.match(retained.detail, /Retained Pi/);
   assert.equal(fs.readFileSync(custom, 'utf8'), 'keep');
   fs.unlinkSync(custom);
-  const legacy = '@mariozechner/pi-coding-agent';
-  const prior = path.join(root, 'releases', '0.9.0');
-  write(path.join(prior, 'package.json'), { dependencies: { [legacy]: '0.9.0' } });
-  write(path.join(prior, 'node_modules', legacy, 'package.json'), {
-    name: legacy,
-    version: '0.9.0',
-    bin: { pi: 'index.js' },
-  });
-  write(path.join(prior, 'node_modules', legacy, 'index.js'), 'fixture');
   const extra = path.join(root, 'releases', '.DS_Store');
   write(extra, 'keep');
   assert.match(migrate().detail, /Retained Pi/);
@@ -265,8 +206,27 @@ test('Pi migration validates releases and never removes adjacent user data', t =
   assert.equal(failed.migrationPending, true);
   interruption.mock.restore();
   assert.ok(fs.existsSync(release) && fs.existsSync(marker));
-  assert.match(migrate().detail, /Removed Pi/);
-  assert.ok(!fs.existsSync(root));
+  const link = path.join(home, '.local', 'bin', 'pi');
+  if (!win) {
+    const aliases = fs.mkdtempSync(path.join(os.tmpdir(), 'agx-pi-alias-'));
+    t.after(() => fs.rmSync(aliases, { recursive: true, force: true }));
+    const alias = path.join(aliases, 'profile');
+    fs.symlinkSync(fs.realpathSync(home), alias);
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(path.join(alias, '.pi', 'agent', 'bin', 'pi'), link);
+  }
+  const userFile = path.join(root, 'notes.txt');
+  const pending = path.join(root, 'staging', 'work');
+  write(userFile, 'user data');
+  write(pending, 'other');
+  assert.match(migrate({ dryRun: true }).detail, /Would retain .*staging/);
+  const result = migrate();
+  assert.match(result.detail, /Removed Pi.*Retained .*install.*Retained .*staging/);
+  assert.equal(result.migrationPending, undefined);
+  assert.equal(fs.readFileSync(userFile, 'utf8'), 'user data');
+  assert.equal(fs.readFileSync(pending, 'utf8'), 'other');
+  assert.ok(!fs.existsSync(marker) && !fs.existsSync(release));
+  if (!win) assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined);
   assert.equal(fs.readFileSync(session, 'utf8'), 'keep');
   assert.equal(fs.readFileSync(path.join(base, 'auth.json'), 'utf8'), 'keep');
 });
@@ -283,9 +243,27 @@ test('standalone OpenCode is only removed after comparing the installed binary',
   const retained = migrate();
   assert.equal(retained.migrationPending, undefined);
   assert.match(retained.detail, /Retained standalone OpenCode/);
-  assert.match(migrate({ dryRun: true }).detail, /Retained OpenCode/);
+  assert.match(migrate({ dryRun: true }).detail, /Retained standalone OpenCode/);
   assert.equal(fs.readFileSync(old, 'utf8'), 'foreign');
   write(old, 'verified');
+  ctx.platform.processes.findUsingPath = () => {
+    fs.renameSync(old, old + '.previous');
+    write(old, 'replacement');
+    return [];
+  };
+  assert.equal(migrate().migrationPending, true);
+  assert.equal(fs.readFileSync(old, 'utf8'), 'replacement');
+  assert.ok(fs.existsSync(alias));
+  ctx.platform.processes.findUsingPath = () => [];
+  write(old, 'verified');
+  const unlink = fs.unlinkSync;
+  const fault = t.mock.method(fs, 'unlinkSync', file => {
+    if (file === alias) throw new Error('alias busy');
+    return unlink(file);
+  });
+  assert.equal(migrate().migrationPending, true);
+  assert.ok(fs.existsSync(old) && fs.existsSync(alias));
+  fault.mock.restore();
   assert.match(migrate().detail, /Removed standalone/);
   assert.ok(!fs.existsSync(old) && !fs.existsSync(alias));
 });
@@ -317,11 +295,18 @@ test('Claude recognizes the physical home without accepting child links', { skip
   const entry = layout.claudeVendorEntry();
   fs.unlinkSync(entry);
   fs.symlinkSync(path.join(dir, 'index.js'), entry);
-  assert.equal(fs.realpathSync(sharedClaudePackage(layout, pkg)), dir);
+  const inspect = layout =>
+    globalPackage(
+      layout,
+      npmPrefixes(layout).find(p => fs.realpathSync(p) === path.join(real, '.local')),
+      pkg,
+      'claude',
+    );
+  assert.equal(fs.realpathSync(inspect(layout).dir), dir);
   env.npm_config_prefix = path.join(alias, '.local');
   const physical = createContext({ home: real, env }).layout;
-  assert.equal(fs.realpathSync(sharedClaudePackage(physical, pkg)), dir);
+  assert.equal(fs.realpathSync(inspect(physical).dir), dir);
   fs.unlinkSync(entry);
   fs.symlinkSync(path.join(home, 'custom'), entry);
-  assert.equal(sharedClaudePackage(layout, pkg), undefined);
+  assert.throws(() => inspect(layout), /unrecognized link/);
 });

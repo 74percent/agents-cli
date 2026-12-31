@@ -2,64 +2,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import spawn from 'cross-spawn';
 import type { AppContext, AppLayout, ToolAdapter, ToolActionResult } from '../core/contracts.js';
+import { probeLauncher } from '../acceptance.js';
 import { inspectCommandPath } from '../adapters/index.js';
 import {
   checkManagedDirectories,
   cleanSecretEnv,
   fileSha256,
-  isOwnedNativeSymlink,
+  UnverifiedInstallation,
+  underHome,
+  matchesSymlink,
+  installationMetadata as metadata,
+  readInstallationFile as read,
   isValidVersion,
   pathEntries,
   pathKey,
-  parseVersion,
   sanitizeDetail,
 } from '../core/system.js';
-import { resolveNpmCommand, uninstallNpm } from './npm.js';
+import { nativeRemoval } from './common.js';
+import { globalPackage, isProject, resolveNpmCommand, uninstallNpm } from './npm.js';
 
 const stat = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
-
-function read(file: string) {
-  const info = stat(file);
-  if (!info?.isFile() || info.size > 1024 * 1024) throw new Error(`Cannot verify ${file}`);
-  return fs
-    .readFileSync(file, 'utf8')
-    .replace(/^\uFEFF/, '')
-    .trim();
-}
-
-// Map the physical spelling of HOME back to the configured home. Child links
-// still go through the same directory checks as every other installation.
-function underHome(layout: AppLayout, file: string) {
-  const absolute = path.resolve(file);
-  const local = path.relative(layout.home, absolute);
-  if (!path.isAbsolute(local) && !local.split(path.sep).includes('..')) return absolute;
-  try {
-    const home = fs.realpathSync(layout.home);
-    const relative = path.relative(home, fs.realpathSync(absolute));
-    if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) return absolute;
-    // Only the home component may be an alias. Preserve child paths for ownership checks.
-    let parent = absolute;
-    if (relative) for (const _ of relative.split(path.sep)) parent = path.dirname(parent);
-    if (fs.realpathSync(parent) === home) return path.resolve(layout.home, path.relative(parent, absolute));
-  } catch {
-    // Missing and inaccessible paths cannot establish an alias.
-  }
-  return absolute;
-}
-
-function samePath(layout: AppLayout, a: string, b: string) {
-  return pathKey(underHome(layout, a), layout.platform) === pathKey(underHome(layout, b), layout.platform);
-}
-
-function npmLink(layout: AppLayout, bin: string, file: string) {
-  return stat(bin)?.isSymbolicLink() && samePath(layout, path.resolve(path.dirname(bin), fs.readlinkSync(bin)), file);
-}
-
-function isProject(prefix: string, win: boolean) {
-  return (win ? [prefix] : [prefix, path.join(prefix, 'lib')]).some(
-    dir => stat(path.join(dir, 'package.json')) || stat(path.join(dir, 'package-lock.json')),
-  );
-}
 
 // The active npm prefix and other per-user Node installations on PATH are independent.
 export function npmPrefixes(layout: AppLayout): string[] {
@@ -101,87 +63,16 @@ export function npmPrefixes(layout: AppLayout): string[] {
   return [...roots.values()];
 }
 
-// npm can unlink every command in the bin map, including OpenCode's second entry.
-function globalPackage(layout: AppLayout, prefix: string, pkg: string, tool: string, version?: string | null) {
-  const win = layout.platform === 'win32';
-  const dir = path.join(prefix, win ? '' : 'lib', 'node_modules', pkg);
-  const binDir = win ? prefix : path.join(prefix, 'bin');
-  if (!stat(dir)) return;
-  checkManagedDirectories(dir, layout.home);
-  checkManagedDirectories(binDir, layout.home);
-  const data = JSON.parse(read(path.join(dir, 'package.json')));
-  if (data.name !== pkg || !isValidVersion(data.version) || !data.bin?.[tool]) throw new Error('unrecognized package');
-  const entries: string[] = [];
-  let sharedTarget: string | undefined;
-  let npmTarget: string | undefined;
-  for (const [name, target] of Object.entries(data.bin)) {
-    if (typeof target !== 'string' || (name !== tool && !(tool === 'opencode' && name === 'opencode2')))
-      throw new Error('unexpected bin map');
-    const file = path.resolve(dir, target);
-    checkManagedDirectories(path.dirname(file), dir);
-    if (!stat(file)?.isFile()) throw new Error('missing package executable');
-    const bin = path.join(binDir, name);
-    if (!win) {
-      // A successful native install can take over npm's ~/.local/bin/claude symlink.
-      if (tool === 'claude' && samePath(layout, bin, layout.claudeVendorEntry()) && isValidVersion(version)) {
-        npmTarget = file;
-        const native = path.join(layout.claudeVersionsDir(), version);
-        if (npmLink(layout, bin, native)) {
-          sharedTarget = native;
-          continue;
-        }
-      }
-      if (!npmLink(layout, bin, file)) throw new Error(`unrecognized link ${bin}`);
-      entries.push(bin);
-      continue;
-    }
-    const rel = path.relative(prefix, file).replaceAll('\\', '/');
-    for (const ext of ['.cmd', '.ps1', '']) {
-      const entry = bin + ext;
-      if (ext !== '.cmd' && !stat(entry)) continue;
-      const shim = read(entry).replaceAll('\\', '/');
-      if (!shim.includes((ext === '.cmd' ? '%dp0%/' : '$basedir/') + rel + '"'))
-        throw new Error(`unrecognized shim ${entry}`);
-      entries.push(entry);
-    }
-  }
-  return { dir, entries, sharedTarget, npmTarget };
-}
-
-export function sharedClaudePackage(layout: AppLayout, pkg: string) {
-  const entry = layout.claudeVendorEntry();
-  if (layout.platform === 'win32' || !stat(entry)?.isSymbolicLink()) return;
-  const prefix = path.dirname(path.dirname(entry));
-  try {
-    const copy = globalPackage(layout, prefix, pkg, 'claude');
-    if (copy && npmPrefixes(layout).some(p => samePath(layout, p, prefix))) return copy.dir;
-  } catch {
-    // Leave unrecognized links to the normal vendor ownership check.
-  }
-  return undefined;
-}
-
-// An interrupted global uninstall may leave a complete npm package behind
-// the native symlink. Validate it without relying on the shell's current PATH.
-export function sharedClaudeFallback(layout: AppLayout, pkg: string, version: string) {
-  if (layout.platform === 'win32') return undefined;
-  const prefix = path.dirname(path.dirname(layout.claudeVendorEntry()));
-  const copy = globalPackage(layout, prefix, pkg, 'claude', version);
-  if (!copy) return undefined;
-  if (isProject(prefix, false) || !copy.npmTarget)
-    throw new Error('Cannot verify the previous Claude npm installation');
-  return { target: copy.npmTarget, restored: !copy.sharedTarget };
-}
-
 interface Copy {
   label: string;
   dir: string;
   entries: string[];
-  remove: () => void | string;
+  remove: () => void | string[];
+  retained?: () => string[];
 }
 
 function npmCopy(layout: AppLayout, prefix: string, pkg: string, result: ToolActionResult): Copy | undefined {
-  const inspect = () => globalPackage(layout, prefix, pkg, result.tool, result.version);
+  const inspect = () => globalPackage(layout, prefix, pkg, result.tool);
   const copy = inspect();
   if (!copy) return;
   return {
@@ -189,15 +80,9 @@ function npmCopy(layout: AppLayout, prefix: string, pkg: string, result: ToolAct
     label: `global ${pkg} at ${prefix}`,
     remove() {
       const live = inspect();
-      if (!live || live.sharedTarget !== copy.sharedTarget) throw new Error('installation changed');
-      const entry = layout.claudeVendorEntry();
-      try {
-        uninstallNpm(layout, prefix, pkg, true);
-      } finally {
-        // npm may unlink the bin name even if the verified native link has replaced it.
-        if (live.sharedTarget && !stat(entry)) fs.symlinkSync(live.sharedTarget, entry);
-      }
-      if (live.sharedTarget && !npmLink(layout, entry, live.sharedTarget)) throw new Error('Claude entry changed');
+      if (!live || live.version !== copy.version || live.entries.join('\n') !== copy.entries.join('\n'))
+        throw new Error('installation changed');
+      uninstallNpm(layout, prefix, pkg, true);
       if (stat(copy.dir) || copy.entries.some(stat)) throw new Error('npm left installation files');
     },
   };
@@ -213,7 +98,7 @@ function piCopy(layout: AppLayout, adapter: ToolAdapter): Copy | undefined {
   const releases = path.join(dir, 'releases');
   checkManagedDirectories(bin, layout.home);
   checkManagedDirectories(releases, layout.home);
-  const meta = JSON.parse(read(marker));
+  const meta = metadata(marker);
   const current = path.join(dir, 'current-version');
   const version = read(current);
   if (
@@ -222,26 +107,22 @@ function piCopy(layout: AppLayout, adapter: ToolAdapter): Copy | undefined {
     meta.layout !== 'releases-v1' ||
     !isValidVersion(version)
   )
-    throw new Error('unrecognized Pi installation');
+    throw new UnverifiedInstallation('unrecognized Pi installation');
   const versions = fs.readdirSync(releases);
-  if (!versions.includes(version)) throw new Error('missing Pi release');
+  if (!versions.includes(version)) throw new UnverifiedInstallation('missing Pi release');
   for (const v of versions) {
-    if (!isValidVersion(v)) throw new Error('unknown Pi release');
+    if (!isValidVersion(v)) throw new UnverifiedInstallation('unknown Pi release');
     const release = path.join(releases, v);
-    const project = JSON.parse(read(path.join(release, 'package.json')));
+    const project = metadata(path.join(release, 'package.json'));
     const dependencies = project.dependencies || {};
     const [pkg] = Object.keys(dependencies);
-    if (
-      !pkg ||
-      (pkg !== adapter.pkg && pkg !== adapter.legacyPkg) ||
-      dependencies[pkg] !== v ||
-      Object.keys(dependencies).length !== 1
-    )
-      throw new Error(`unrecognized Pi release ${v}`);
+    if (!pkg || pkg !== adapter.pkg || dependencies[pkg] !== v || Object.keys(dependencies).length !== 1)
+      throw new UnverifiedInstallation(`unrecognized Pi release ${v}`);
     const folder = path.join(release, 'node_modules', pkg);
     checkManagedDirectories(folder, base);
-    const manifest = JSON.parse(read(path.join(folder, 'package.json')));
-    const target = path.resolve(folder, manifest.bin?.pi || '');
+    const manifest = metadata(path.join(folder, 'package.json'));
+    if (typeof manifest.bin?.pi !== 'string') throw new UnverifiedInstallation('unrecognized Pi executable');
+    const target = path.resolve(folder, manifest.bin.pi);
     checkManagedDirectories(path.dirname(target), folder);
     if (
       manifest.name !== pkg ||
@@ -256,7 +137,7 @@ function piCopy(layout: AppLayout, adapter: ToolAdapter): Copy | undefined {
               !stat(path.join(release, name))?.isFile()),
         )
     )
-      throw new Error(`unrecognized Pi release ${v}`);
+      throw new UnverifiedInstallation(`unrecognized Pi release ${v}`);
   }
   const win = layout.platform === 'win32';
   const entries = (win ? ['pi', 'pi.cmd', 'pi.ps1', 'pi-launcher.js'] : ['pi']).map(n => path.join(bin, n));
@@ -267,20 +148,32 @@ function piCopy(layout: AppLayout, adapter: ToolAdapter): Copy | undefined {
         ? !body.includes('pi-launcher.js')
         : !body.includes('PI_MANAGED_INSTALL_ROOT') || !body.includes('current-version')
     )
-      throw new Error(`unrecognized launcher ${file}`);
+      throw new UnverifiedInstallation(`unrecognized launcher ${file}`);
   }
   if (!win) {
     const launcher = entries[0];
     for (const sub of ['.local/bin', 'bin', '.bin', 'local/bin']) {
       const link = path.join(layout.home, sub, 'pi');
-      if (!isOwnedNativeSymlink(link, launcher)) continue;
+      if (!matchesSymlink(layout, link, launcher)) continue;
       checkManagedDirectories(path.dirname(link), layout.home);
       entries.unshift(link);
     }
   }
+  const staging = path.join(dir, 'staging');
+  function extraFiles() {
+    const extra = fs
+      .readdirSync(dir)
+      .filter(name => !['current-version', 'managed-install.json', 'releases', 'staging'].includes(name));
+    const left = extra.length ? [`${dir} (${extra.length} unrecognized entries)`] : [];
+    const staged = stat(staging);
+    if (staged && (!staged.isDirectory() || fs.readdirSync(staging).length))
+      left.push(`${staging} (not empty or unrecognized)`);
+    return left;
+  }
   return {
     dir,
     entries,
+    retained: extraFiles,
     label: `Pi installation at ${dir}`,
     remove() {
       const fresh = piCopy(layout, adapter);
@@ -304,9 +197,11 @@ function piCopy(layout: AppLayout, adapter: ToolAdapter): Copy | undefined {
         throw err;
       }
       fs.rmSync(work, { recursive: true, maxRetries: 3 });
-      for (const folder of [path.join(dir, 'staging'), dir]) {
+      const leftovers = extraFiles();
+      for (const folder of [staging, dir]) {
         if (stat(folder)?.isDirectory() && !fs.readdirSync(folder).length) fs.rmdirSync(folder);
       }
+      return leftovers;
     },
   };
 }
@@ -314,34 +209,36 @@ function piCopy(layout: AppLayout, adapter: ToolAdapter): Copy | undefined {
 function standaloneOpenCode(layout: AppLayout, preview: boolean): Copy | undefined {
   const dir = path.join(layout.home, '.opencode', 'bin');
   const file = path.join(dir, layout.platform === 'win32' ? 'opencode.exe' : 'opencode');
-  if (!stat(file)) return;
+  const alias = path.join(dir, layout.platform === 'win32' ? 'opencode2.cmd' : 'opencode2');
+  if (!stat(file)) {
+    if (stat(alias)) throw new UnverifiedInstallation(`alias without a verified program at ${alias}`);
+    return;
+  }
   checkManagedDirectories(dir, layout.home);
-  if (!stat(file)?.isFile()) throw new Error('unrecognized OpenCode entry');
+  if (!stat(file)?.isFile()) throw new UnverifiedInstallation('unrecognized OpenCode entry');
   const target = path.join(layout.appDir('opencode'), 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe');
   const win = layout.platform === 'win32';
-  const alias = path.join(dir, win ? 'opencode2.cmd' : 'opencode2');
+
   const script = win ? '@echo off\n"%~dp0opencode.exe" %*' : '#!/bin/sh\nexec "$(dirname "$0")/opencode" "$@"';
-  const checkAlias = () => {
-    if (!stat(alias)) return false;
-    if (read(alias).replaceAll('\r\n', '\n') !== script) throw new Error('unrecognized OpenCode alias');
-    return true;
-  };
-  checkAlias();
-  const matches = () => {
-    const digest = fileSha256(target);
-    return digest && stat(file)?.isFile() && fileSha256(file) === digest;
-  };
-  if (preview && !matches()) throw new Error('standalone executable differs from the verified package');
+  const checkAlias = () => read(alias).replaceAll('\r\n', '\n') === script;
+  const aliasPlan = stat(alias) ? nativeRemoval(layout, alias, checkAlias) : undefined;
+  const digest = preview ? null : fileSha256(target);
+  const plan = preview
+    ? undefined
+    : nativeRemoval(layout, file, () => {
+        if (!digest || !stat(file)?.isFile() || fileSha256(file) !== digest)
+          throw new UnverifiedInstallation('standalone executable differs from the verified package');
+        return true;
+      });
   return {
     dir: file,
     entries: [file, alias],
     label: 'standalone OpenCode at ' + file,
     remove() {
-      checkManagedDirectories(dir, layout.home);
-      if (!matches()) return 'standalone executable differs from the verified package';
-      if (checkAlias()) fs.unlinkSync(alias);
-      fs.unlinkSync(file);
-      return undefined;
+      if (!plan) throw new Error('Cannot remove an unverified OpenCode installation');
+      plan.unchanged();
+      aliasPlan?.remove();
+      plan.remove();
     },
   };
 }
@@ -357,19 +254,9 @@ export function migrateCopies(
   const notes: string[] = [];
   const seen = new Set<string>();
   const key = (file: string) => pathKey(file, layout.platform);
-  let ready: boolean | undefined;
+  let ready = result.runtime?.runtime === 'OK' ? true : undefined;
   function launcherReady() {
-    const local = adapter.inspect(layout, { inspectOnly: true });
-    if (!local.healthy || !local.bound || !result.version) return false;
-    // The launcher locates the installed program through the user's home.
-    const check = spawn.sync(layout.managedBin(adapter.name), adapter.versionArgs, {
-      cwd: layout.managedRoot,
-      env: { ...cleanSecretEnv(layout.env), HOME: layout.home, USERPROFILE: layout.home },
-      encoding: 'utf8',
-      timeout: 25000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return check.status === 0 && parseVersion(check.stdout + '\n' + check.stderr) === result.version;
+    return !!result.version && probeLauncher(layout, adapter, result.version).runtime === 'OK';
   }
   function migrate(find: () => Copy | undefined, label: string) {
     let copy: Copy | undefined;
@@ -377,10 +264,9 @@ export function migrateCopies(
       copy = find();
     } catch (err) {
       // Validation never mutates a copy. Unknown layouts are safe to leave alone.
-      const code = (err as NodeJS.ErrnoException).code;
-      if (!code || code === 'ENOENT' || code === 'ENOTDIR') {
-        const reason = err instanceof SyntaxError ? 'unrecognized metadata' : sanitizeDetail((err as Error).message);
-        notes.push(`Retained ${label}: ${reason}`);
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (err instanceof UnverifiedInstallation || code === 'ENOENT' || code === 'ENOTDIR') {
+        notes.push(`Retained ${label}: ${sanitizeDetail((err as Error).message)}`);
         return;
       }
       failed(label, err);
@@ -394,25 +280,30 @@ export function migrateCopies(
       if (platform.processes.findUsingPath(copy.dir).length) throw new Error('in use');
       if (dryRun) {
         notes.push(`Would remove ${label} after verification`);
+        for (const path of copy.retained?.() ?? []) notes.push(`Would retain ${path}`);
         return;
       }
-      const reason = copy.remove();
-      notes.push(reason ? `Retained ${label}: ${reason}` : `Removed ${label}`);
+      const retained = copy.remove();
+      notes.push(`Removed ${label}`);
+      for (const path of retained ?? []) notes.push(`Retained ${path}`);
     } catch (err) {
       failed(label, err);
     }
   }
   function failed(label: string, err: unknown) {
-    notes.push(`Migration failed for ${label}: ${sanitizeDetail((err as Error).message)}`);
+    notes.push(`Migration failed for ${label}: ${sanitizeDetail(err instanceof Error ? err.message : String(err))}`);
     result.migrationPending = true;
   }
-  for (const prefix of prefixes)
-    for (const pkg of [adapter.pkg, adapter.legacyPkg]) {
-      if (pkg) migrate(() => npmCopy(layout, prefix, pkg, result), `${pkg} at ${prefix}`);
-    }
+  const pkg = adapter.pkg!;
+  for (const prefix of prefixes) migrate(() => npmCopy(layout, prefix, pkg, result), `${pkg} at ${prefix}`);
   if (adapter.name === 'pi') migrate(() => piCopy(layout, adapter), 'Pi installer');
   if (adapter.name === 'opencode')
-    migrate(() => standaloneOpenCode(layout, dryRun && result.action === 'Reused'), 'OpenCode installer');
+    migrate(() => standaloneOpenCode(layout, dryRun && result.outcome !== 'reused'), 'standalone OpenCode');
+  const vendor = adapter.findVendorEntry?.(layout);
+  if (vendor && !seen.has(key(vendor))) {
+    notes.push(`Retained external entry: ${vendor}`);
+    seen.add(key(vendor));
+  }
   for (const { path: file } of inspectCommandPath(adapter, layout).conflicts) {
     const command = key(layout.platform === 'win32' ? file.replace(/\.(cmd|ps1)$/i, '') : file);
     if (seen.has(command) || seen.has(key(file))) continue;

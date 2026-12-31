@@ -52,13 +52,14 @@ export async function installOrReuseNativeVendor(
     return {
       tool: adapter.name,
       ok: false,
+      outcome: 'failed',
       action: 'Failed',
       detail: 'Existing vendor entry failed its version check.',
     };
   if (installed.installed) {
     recordToolState(state, adapter.name, {
       version: installed.version || null,
-      source: installed.source,
+
       lastResult: 'Vendor managed (detected)',
     });
     if (!opts.dryRun && !opts.scheduled)
@@ -66,6 +67,7 @@ export async function installOrReuseNativeVendor(
     return {
       tool: adapter.name,
       ok: true,
+      outcome: 'reused',
       action: 'Reused',
       program: installed.program ?? undefined,
       version: installed.version || null,
@@ -77,6 +79,7 @@ export async function installOrReuseNativeVendor(
       return {
         tool: adapter.name,
         ok: false,
+        outcome: 'failed',
         action: 'Unsupported',
         detail: 'The agy installer requires glibc on Linux. musl is unsupported.',
       };
@@ -89,6 +92,7 @@ export async function installOrReuseNativeVendor(
       return {
         tool: adapter.name,
         ok: false,
+        outcome: 'failed',
         action: 'Missing dependencies',
         detail: `Install ${missing.join(' and ')} before running agx install ${adapter.name}.`,
       };
@@ -97,6 +101,7 @@ export async function installOrReuseNativeVendor(
     return {
       tool: adapter.name,
       ok: true,
+      outcome: 'preview',
       action: 'Would install',
       version: null,
       detail: `Run vendor installer (${url})`,
@@ -105,6 +110,7 @@ export async function installOrReuseNativeVendor(
     return {
       tool: adapter.name,
       ok: false,
+      outcome: 'failed',
       action: 'Unsupported',
       version: null,
       detail: `Vendor installer automation is not supported on ${layout.platform}`,
@@ -143,7 +149,7 @@ export async function installOrReuseNativeVendor(
     if (!check.installed || !check.healthy) throw new Error(`${adapter.name} installed but version check failed`);
     recordToolState(state, adapter.name, {
       version: check.version || null,
-      source: check.source,
+
       managedSha256: !existed && check.program === target && fs.lstatSync(target).isFile() ? fileSha256(target) : null,
       lastResult: 'Installed (native)',
     });
@@ -151,6 +157,7 @@ export async function installOrReuseNativeVendor(
     return {
       tool: adapter.name,
       ok: true,
+      outcome: 'installed',
       action: 'Installed',
       program: check.program ?? undefined,
       version: check.version || null,
@@ -160,7 +167,7 @@ export async function installOrReuseNativeVendor(
     const msg = sanitizeDetail((err as Error).message);
     recordToolState(state, adapter.name, { lastResult: `failed: ${msg}` });
     appendLog(layout, `${adapter.name} installation failed: ${msg}`);
-    return { tool: adapter.name, ok: false, action: 'Failed', version: null, detail: msg };
+    return { tool: adapter.name, ok: false, outcome: 'failed', action: 'Failed', version: null, detail: msg };
   } finally {
     safeRm(staging);
   }

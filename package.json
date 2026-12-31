@@ -1,7 +1,7 @@
 {
   "name": "agx",
   "version": "1.0.0",
-  "description": "Manage local coding CLIs and optional DeepSeek defaults on Linux and WSL",
+  "description": "Manage local coding CLIs and optional DeepSeek defaults across Linux, macOS, and Windows",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,7 +11,7 @@
     "agx": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs && node tests/smoke.mjs",
     "deploy:ubuntu": "npm run build && sh scripts/deploy-ubuntu.sh",

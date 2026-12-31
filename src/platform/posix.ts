@@ -48,16 +48,16 @@ fi
 
 function buildShellLauncher(toolName: string | null): string {
   const target = toolName ? `"$dir/../lib/launcher.js" ${toolName} "$@"` : `"$dir/../lib/cli.js" "$@"`;
-  return `#!/bin/sh\n# managed by agx\nself=$0\ncase "$self" in */*) ;; *) self=$(command -v -- "$self" 2>/dev/null) || exit 127 ;; esac\ndir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd) || exit 1\nexport AGX_HOME="$(CDPATH= cd -- "$dir/.." && pwd)"\n${shellNodeLookup()}\nexec "$NODE" ${target}\n`;
+  return `#!/bin/sh\n# managed by agx\nself=$0\ncase "$self" in */*) ;; *) self=$(command -v -- "$self" 2>/dev/null) || exit 127 ;; esac\ndir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd) || exit 1\n${shellNodeLookup()}\nexec "$NODE" ${target}\n`;
 }
 
 function buildRunUpdateScript(layout: AppLayout): string {
-  return `#!/bin/sh\n# managed by agx\nexport AGX_HOME=${quotePosix(layout.managedRoot)}\nPATH=${quotePosix(layout.binDir)}:"$HOME/.local/share/pi-node/current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"\nexport PATH\n${shellNodeLookup()}\nexport PATH="$(dirname -- "$NODE"):$PATH"\nexec "$NODE" ${quotePosix(path.join(layout.libDir, 'cli.js'))} update --scheduled\n`;
+  return `#!/bin/sh\n# managed by agx\nPATH=${quotePosix(layout.binDir)}:"$HOME/.local/share/pi-node/current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"\nexport PATH\n${shellNodeLookup()}\nexport PATH="$(dirname -- "$NODE"):$PATH"\nexec "$NODE" ${quotePosix(path.join(layout.libDir, 'cli.js'))} update --scheduled\n`;
 }
 
 function buildPathBlock(binDir: string, kind: 'posix' | 'fish'): string {
   if (kind === 'fish') {
-    const q = JSON.stringify(binDir);
+    const q = JSON.stringify(binDir).replace(/\$/g, '\\$');
     return `${PATH_MARKER_START}\nif not contains -- ${q} $PATH\n    set -gx PATH ${q} $PATH\nend\n${PATH_MARKER_END}\n`;
   }
   return `${PATH_MARKER_START}
@@ -78,11 +78,16 @@ ${PATH_MARKER_END}
 export function createPosixShims(layout: AppLayout) {
   return {
     writeCoreLaunchers() {
+      assertManagedLauncher(layout.managedBin('agx'));
+      assertManagedLauncher(path.join(layout.libDir, 'run-update.sh'));
       ensureFileContent(path.join(layout.binDir, 'agx'), buildShellLauncher(null), 0o755, { backupsDir: layout.backupsDir });
       ensureFileContent(path.join(layout.libDir, 'run-update.sh'), buildRunUpdateScript(layout), 0o755, { backupsDir: layout.backupsDir });
     },
-    writeToolLauncher: (tool: { name: string }) =>
-      ensureFileContent(layout.managedBin(tool.name), buildShellLauncher(tool.name), 0o755, { backupsDir: layout.backupsDir }),
+    writeToolLauncher(tool: { name: string }) {
+      const file = layout.managedBin(tool.name);
+      assertManagedLauncher(file);
+      return ensureFileContent(file, buildShellLauncher(tool.name), 0o755, { backupsDir: layout.backupsDir });
+    },
     bindNativeSymlink(tool: { name: string }, target: string) {
       const entry = layout.managedBin(tool.name);
       const existing = fs.lstatSync(entry, { throwIfNoEntry: false });
@@ -105,18 +110,49 @@ export function createPosixShims(layout: AppLayout) {
   };
 }
 
+function defaultProfile(layout: AppLayout): string {
+  const shell = path.basename(layout.env.SHELL || (layout.platform === 'darwin' ? 'zsh' : 'sh'));
+  if (shell === 'fish') return path.join(layout.home, '.config', 'fish', 'config.fish');
+  if (shell === 'zsh') return path.join(layout.home, '.zshrc');
+  if (shell === 'bash') return path.join(layout.home, '.bashrc');
+  return path.join(layout.home, '.profile');
+}
+
+function updatePathBlock(content: string, block: string, file: string): string {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const starts = [...content.matchAll(new RegExp(`^${PATH_MARKER_START}$`, 'gm'))];
+  const ends = [...content.matchAll(new RegExp(`^${PATH_MARKER_END}$`, 'gm'))];
+  const next = block.trimEnd().replace(/\n/g, eol);
+  if (!starts.length && !ends.length) {
+    const separator = !content ? '' : content.endsWith('\n') ? eol : eol + eol;
+    return content + separator + next + eol;
+  }
+  if (starts.length !== 1 || ends.length !== 1 || starts[0].index >= ends[0].index) {
+    throw new Error(`Ambiguous agx PATH markers in ${file}. Left intact.`);
+  }
+  return content.slice(0, starts[0].index) + next + content.slice(ends[0].index + PATH_MARKER_END.length);
+}
+
 export function createPosixProfile(layout: AppLayout) {
   return {
     ensurePath() {
       let changed = false;
+      const preferred = defaultProfile(layout);
       for (const { file, kind } of layout.shellProfiles()) {
-        if (!fs.existsSync(file)) continue;
-        let content: string;
-        try { content = fs.readFileSync(file, 'utf8'); } catch { continue; }
-        if (content.includes(PATH_MARKER_START)) continue;
-        backupFile(file, layout.backupsDir);
-        const sep = content.endsWith('\n') ? '\n' : '\n\n';
-        fs.writeFileSync(file, `${content}${sep}${buildPathBlock(layout.binDir, kind)}`);
+        const st = fs.lstatSync(file, { throwIfNoEntry: false });
+        const exists = Boolean(st);
+        if (!exists && file !== preferred) continue;
+        if (st?.isSymbolicLink() && !fs.existsSync(file)) {
+          throw new Error(`Broken profile symlink at ${file}. Fix or remove it before retrying.`);
+        }
+        const content = exists ? fs.readFileSync(file, 'utf8') : '';
+        const next = updatePathBlock(content, buildPathBlock(layout.binDir, kind), file);
+        if (next === content) continue;
+        if (exists && !backupFile(file, layout.backupsDir)) {
+          throw new Error(`Could not back up ${file}. Left intact.`);
+        }
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, next, { flag: exists ? 'w' : 'wx', mode: 0o600 });
         changed = true;
       }
       const cur = process.env.PATH || '';

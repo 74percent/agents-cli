@@ -4,41 +4,45 @@ import { spawnSync } from 'node:child_process';
 import type { AppLayout, PlatformDriver } from '../core/contracts.js';
 import {
   assertManagedLauncher,
+  checkLayoutDirectory,
   cleanSecretEnv,
   ensureFileContent,
   findExecutable,
   isOwnedWindowsLauncher,
+  NoSecureStoreError,
   nowIso,
   pruneBackupsForPrefix,
   sanitizeDetail,
   shortOutput,
+  writeFileAtomic,
 } from '../core/system.js';
 import { appendLog } from '../core/state.js';
-import { NoSecureStoreError } from './linux.js';
 
 const TASK_NAME = 'AgxUpdate';
 const psQ = (v: string) => `'${String(v).replace(/'/g, "''")}'`;
 const findPs = (pathEnv?: string) =>
   findExecutable('powershell.exe', pathEnv, 'win32') || findExecutable('pwsh.exe', pathEnv, 'win32');
+const UTF8_PREAMBLE = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Text.UTF8Encoding]::new($false);';
 const runPs = (ps: string, script: string, input?: string, timeout = 20_000) =>
-  spawnSync(ps, ['-NoProfile', '-NonInteractive', '-Command', script], {
+  spawnSync(ps, ['-NoProfile', '-NonInteractive', '-Command', `${UTF8_PREAMBLE}${script}`], {
     input, encoding: 'utf8', timeout, maxBuffer: 10 * 1024 * 1024,
     env: cleanSecretEnv(process.env), stdio: ['pipe', 'pipe', 'pipe'],
   });
-
-const cmdShim = (tool: string | null) => `@ECHO off
+const DPAPI_SETUP = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; ";
+const DPAPI_PROTECT = '[Security.Cryptography.ProtectedData]::Protect($bytes,$null,"CurrentUser")';
+const DPAPI_UNPROTECT = '[Security.Cryptography.ProtectedData]::Unprotect($blob,$null,"CurrentUser")';
+const cmdShim = (tool: string | null, scheduled = false) => `@ECHO off
 REM managed by agx
 SETLOCAL
-FOR %%I IN ("%~dp0..") DO SET "AGX_HOME=%%~fI"
-SET "AGX_NODE=node"
+${scheduled ? 'SET "PATH=%~dp0..\\bin;%LOCALAPPDATA%\\pi-node\\current;%ProgramFiles%\\nodejs;%PATH%"\n' : ''}SET "AGX_NODE=node"
 where /Q node 2>NUL || (
   IF EXIST "%LOCALAPPDATA%\\pi-node\\current\\node.exe" (SET "AGX_NODE=%LOCALAPPDATA%\\pi-node\\current\\node.exe") ^
   ELSE IF EXIST "%ProgramFiles%\\nodejs\\node.exe" (SET "AGX_NODE=%ProgramFiles%\\nodejs\\node.exe") ^
   ELSE (ECHO agx: Node.js ^>= 22.19.0 is required 1>&2 & EXIT /B 127)
 )
-"%AGX_NODE%" ${tool ? `"%~dp0..\\lib\\launcher.js" ${tool} %*` : `"%~dp0..\\lib\\cli.js" %*`}
+"%AGX_NODE%" ${scheduled ? '"%~dp0cli.js" update --scheduled' : tool ? `"%~dp0..\\lib\\launcher.js" ${tool} %*` : '"%~dp0..\\lib\\cli.js" %*'}
 EXIT /B %ERRORLEVEL%
-`;
+`.replace(/\n/g, '\r\n');
 
 const ps1Shim = (tool: string | null) => `# managed by agx
 $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
@@ -46,31 +50,54 @@ if (-not $node) { $node = @((Join-Path $env:LOCALAPPDATA 'pi-node\\current\\node
 if (-not $node) { [Console]::Error.WriteLine('agx: Node.js >= 22.19.0 is required'); exit 127 }
 $target = Join-Path $PSScriptRoot ${tool ? `'..\\lib\\launcher.js'` : `'..\\lib\\cli.js'`}
 $prefix = ${tool ? `@('${tool}')` : `@()`}
-$previousRoot = $env:AGX_HOME
-try {
-  $env:AGX_HOME = Split-Path -Parent $PSScriptRoot
-  if ($MyInvocation.ExpectingInput) { $input | & $node $target @prefix @args } else { & $node $target @prefix @args }
-  $statusCode = $LASTEXITCODE
-} finally {
-  $env:AGX_HOME = $previousRoot
-}
-exit $statusCode
+if ($MyInvocation.ExpectingInput) { $input | & $node $target @prefix @args } else { & $node $target @prefix @args }
+exit $LASTEXITCODE
 `;
 
-const normalizeWinPath = (p: string): string =>
-  p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+const normalizeWinPath = (p: string): string => {
+  const slashes = p.replace(/\//g, '\\');
+  return path.win32.normalize(slashes).replace(/\\+$/, '').toLowerCase();
+};
 
-const stripOuterQuotes = (v: string): string =>
-  (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))))
-    ? v.slice(1, -1)
-    : v;
-
+/** Parse a Windows command line following CommandLineToArgvW rules (apostrophes are literal). */
 function splitWinArgs(commandLine: string): string[] {
   const args: string[] = [];
-  const re = /(?:[^\s"']|"(?:\\"|[^"])*"|'[^']*')+/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(commandLine)) !== null) {
-    args.push(m[0]);
+  let i = 0;
+  const n = commandLine.length;
+  while (i < n) {
+    while (i < n && (commandLine[i] === ' ' || commandLine[i] === '\t')) i++;
+    if (i >= n) break;
+    let arg = '';
+    let inQuotes = false;
+    while (i < n) {
+      const ch = commandLine[i];
+      if (ch === '\\') {
+        let bs = 0;
+        while (i < n && commandLine[i] === '\\') { bs++; i++; }
+        if (i < n && commandLine[i] === '"') {
+          arg += '\\'.repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) { arg += '"'; i++; }
+          else { inQuotes = !inQuotes; i++; }
+        } else {
+          arg += '\\'.repeat(bs);
+        }
+        continue;
+      }
+      if (ch === '"') {
+        if (inQuotes && i + 1 < n && commandLine[i + 1] === '"') {
+          arg += '"';
+          i += 2;
+          continue;
+        }
+        inQuotes = !inQuotes;
+        i++;
+        continue;
+      }
+      if (!inQuotes && (ch === ' ' || ch === '\t')) break;
+      arg += ch;
+      i++;
+    }
+    args.push(arg);
   }
   return args;
 }
@@ -82,7 +109,9 @@ export function matchesWindowsProcessPath(
   const target = normalizeWinPath(path.win32.resolve(targetDir));
   const targetSep = target + '\\';
   const inside = (candidate: string) => {
-    const n = normalizeWinPath(stripOuterQuotes(candidate).replace(/\\"/g, '"'));
+    const slashes = candidate.replace(/\//g, '\\');
+    if (!path.win32.isAbsolute(slashes)) return false;
+    const n = normalizeWinPath(slashes);
     return n === target || n.startsWith(targetSep);
   };
   if (proc.exe && inside(proc.exe)) return true;
@@ -97,13 +126,28 @@ export function matchesWindowsProcessPath(
 }
 
 export function createWin32Platform(layout: AppLayout): PlatformDriver {
-  let cachedDpapi: boolean | undefined;
+  let dpapiReady: boolean | undefined;
   const dpapiOk = (): boolean => {
-    if (cachedDpapi !== undefined) return cachedDpapi;
     const ps = findPs(layout.env.PATH);
-    if (!ps) return (cachedDpapi = false);
-    const r = runPs(ps, `Add-Type -AssemblyName System.Security | Out-Null; $b=[Text.Encoding]::UTF8.GetBytes('p'); $e=[Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser'); [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($e,$null,'CurrentUser'))`, undefined, 10_000);
-    return (cachedDpapi = !r.error && r.status === 0 && (r.stdout || '').trim() === 'p');
+    if (!ps) return false;
+    if (dpapiReady !== undefined) return dpapiReady;
+    const r = runPs(ps, DPAPI_SETUP + `$bytes=[byte[]]@(42); $blob=${DPAPI_PROTECT}; [Console]::Write((${DPAPI_UNPROTECT})[0])`, undefined, 10_000);
+    return (dpapiReady = !r.error && r.status === 0 && r.stdout.trim() === '42');
+  };
+  const dpapiFile = (id: string) => {
+    const file = layout.credentialFile(id);
+    checkLayoutDirectory(layout, layout.credsDir);
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st && !st.isFile()) throw new Error('Expected a regular DPAPI credential file.');
+    return file;
+  };
+  const dpapiTransform = (script: string, input: string, trimOutput: boolean): string => {
+    const ps = findPs(layout.env.PATH);
+    if (!ps) throw new NoSecureStoreError('Windows DPAPI requires PowerShell.');
+    const r = runPs(ps, DPAPI_SETUP + '$inputText=[Console]::In.ReadToEnd(); ' + script, input);
+    const out = trimOutput ? (r.stdout || '').trim() : (r.stdout || '');
+    if (r.error || r.status !== 0 || !out) throw new Error('Windows DPAPI failed. Check the Windows account and PowerShell access.');
+    return out;
   };
 
   const backupUserPath = (value: string) => {
@@ -120,36 +164,29 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
     credentials: {
       status: () => dpapiOk()
         ? { available: true, backend: 'windows-dpapi', detail: `Using Windows DPAPI (${layout.credentialFile()})` }
-        : { available: false, backend: null, detail: 'Windows DPAPI is unavailable. Refusing plaintext storage' },
+        : { available: false, backend: null, detail: 'Windows DPAPI is unavailable. Refusing plaintext storage.' },
       displayLocation: (id = 'deepseek') => layout.credentialFile(id),
       read(id = 'deepseek') {
-        const file = layout.credentialFile(id);
+        const file = dpapiFile(id);
         if (!fs.existsSync(file)) return null;
-        const ps = findPs(layout.env.PATH);
-        if (!ps) throw Object.assign(new Error('PowerShell is unavailable to decrypt DPAPI credential'), { code: 'CRED_READ_FAILED' });
-        const r = runPs(ps, `Add-Type -AssemblyName System.Security | Out-Null; $e=[IO.File]::ReadAllBytes(${psQ(file)}); [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($e,$null,'CurrentUser'))`, undefined, 15_000);
-        if (r.error || r.status !== 0) throw Object.assign(new Error(`Unable to decrypt the stored ${id} key`), { code: 'CRED_READ_FAILED' });
-        const v = (r.stdout || '').replace(/[\r\n]+$/, '');
-        return v ? { key: v, backend: 'windows-dpapi' } : null;
+        const input = fs.readFileSync(file).toString('base64');
+        const key = dpapiTransform(`$blob=[Convert]::FromBase64String($inputText.Trim()); [Console]::Write([Text.Encoding]::UTF8.GetString(${DPAPI_UNPROTECT}))`, input, false);
+        return { backend: 'windows-dpapi', key };
       },
       save(key, id = 'deepseek') {
+        const file = dpapiFile(id);
         if (!dpapiOk()) throw new NoSecureStoreError(this.status().detail);
-        const ps = findPs(layout.env.PATH)!;
-        fs.mkdirSync(layout.credsDir, { recursive: true });
-        const target = layout.credentialFile(id);
-        const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
-        const r = runPs(ps, `Add-Type -AssemblyName System.Security | Out-Null; $s=[Console]::In.ReadToEnd().TrimEnd([char]13,[char]10); $e=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($s),$null,'CurrentUser'); [IO.File]::WriteAllBytes(${psQ(tmp)},$e)`, key, 15_000);
-        if (r.error || r.status !== 0 || !fs.existsSync(tmp)) {
-          try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-          throw new Error(shortOutput(r.stderr) || 'DPAPI encryption failed');
-        }
-        fs.renameSync(tmp, target);
+        const output = dpapiTransform(`$bytes=[Text.Encoding]::UTF8.GetBytes($inputText); [Console]::Write([Convert]::ToBase64String(${DPAPI_PROTECT}))`, key, true);
+        const blob = Buffer.from(output, 'base64');
+        if (!blob.length || blob.toString('base64') !== output) throw new Error('Invalid Windows DPAPI response.');
+        fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
+        writeFileAtomic(file, blob, 0o600);
         return { backend: 'windows-dpapi' };
       },
       remove(id = 'deepseek') {
-        const file = layout.credentialFile(id);
+        const file = dpapiFile(id);
         if (!fs.existsSync(file)) return false;
-        fs.rmSync(file, { force: true });
+        fs.unlinkSync(file);
         return true;
       },
     },
@@ -175,11 +212,15 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
     },
     shims: {
       writeCoreLaunchers() {
+        for (const file of [...layout.managedBinVariants('agx'), path.join(layout.libDir, 'run-update.cmd')]) {
+          assertManagedLauncher(file);
+        }
         ensureFileContent(path.join(layout.binDir, 'agx.cmd'), cmdShim(null), 0o644, { backupsDir: layout.backupsDir });
         ensureFileContent(path.join(layout.binDir, 'agx.ps1'), ps1Shim(null), 0o644, { backupsDir: layout.backupsDir });
-        ensureFileContent(path.join(layout.libDir, 'run-update.cmd'), `@ECHO off\nREM managed by agx\nSETLOCAL\nFOR %%I IN ("%~dp0..") DO SET "AGX_HOME=%%~fI"\nSET "PATH=${layout.binDir};%LOCALAPPDATA%\\pi-node\\current;%ProgramFiles%\\nodejs;%PATH%"\nSET "AGX_NODE=node"\nwhere /Q node 2>NUL || (\n  IF EXIST "%LOCALAPPDATA%\\pi-node\\current\\node.exe" (SET "AGX_NODE=%LOCALAPPDATA%\\pi-node\\current\\node.exe") ^\n  ELSE IF EXIST "%ProgramFiles%\\nodejs\\node.exe" (SET "AGX_NODE=%ProgramFiles%\\nodejs\\node.exe") ^\n  ELSE (ECHO agx: Node.js ^>= 22.19.0 is required 1>&2 & EXIT /B 127)\n)\n"%AGX_NODE%" "${path.join(layout.libDir, 'cli.js')}" update --scheduled\nEXIT /B %ERRORLEVEL%\n`, 0o644, { backupsDir: layout.backupsDir });
+        ensureFileContent(path.join(layout.libDir, 'run-update.cmd'), cmdShim(null, true), 0o644, { backupsDir: layout.backupsDir });
       },
       writeToolLauncher(tool) {
+        for (const file of layout.managedBinVariants(tool.name)) assertManagedLauncher(file);
         const c1 = ensureFileContent(path.join(layout.binDir, `${tool.name}.cmd`), cmdShim(tool.name), 0o644, { backupsDir: layout.backupsDir });
         const c2 = ensureFileContent(path.join(layout.binDir, `${tool.name}.ps1`), ps1Shim(tool.name), 0o644, { backupsDir: layout.backupsDir });
         return c1 || c2;
@@ -228,7 +269,7 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
         const ps = findPs(layout.env.PATH);
         if (!ps) return { ok: false, type: 'none', action: 'Not registered', detail: 'PowerShell is unavailable' };
         const hours = Math.max(1, Math.round(intervalHours));
-        const r = runPs(ps, `$ErrorActionPreference='Stop'; $a=New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/c "'+${psQ(path.join(layout.libDir, 'run-update.cmd'))}+'"'); $t1=New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $t2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Hours ${hours}); $s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Register-ScheduledTask -TaskName ${psQ(TASK_NAME)} -Action $a -Trigger @($t1,$t2) -Settings $s -Force | Out-Null`, undefined, 25_000);
+        const r = runPs(ps, `$ErrorActionPreference='Stop'; $a=New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c "'+${psQ(path.join(layout.libDir, 'run-update.cmd'))}+'"'); $t1=New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $t2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Hours ${hours}); $s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Register-ScheduledTask -TaskName ${psQ(TASK_NAME)} -Action $a -Trigger @($t1,$t2) -Settings $s -Force | Out-Null`, undefined, 25_000);
         if (r.error || r.status !== 0) {
           const detail = shortOutput(r.stderr || r.stdout) || 'Register-ScheduledTask failed';
           appendLog(layout, `Windows Scheduled Task registration failed: ${sanitizeDetail(detail)}`);

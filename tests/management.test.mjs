@@ -1,0 +1,690 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import spawn from 'cross-spawn';
+import { adapterByName } from '../dist/adapters/index.js';
+import { acquireLock, LockBusyError } from '../dist/core/lock.js';
+import { loadState, saveState } from '../dist/core/state.js';
+import {
+  buildInfo, buildList, configureProvider, createContext, deployAll, ensureLaunchers, installOrUpdateTool,
+  modelStatusForTool, removeCredential, removeTool, saveValidatedCredential, updateTools,
+} from '../dist/services.js';
+
+function fixture(t, platformName = process.platform, extra = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agx managed '));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = { HOME: home, USERPROFILE: home, PATH: home, ...extra };
+  return createContext({ home, env, platformName });
+}
+
+function write(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, { mode: 0o700 });
+}
+
+test('directory-only fallback never evicts a stale directory or legacy file', async (t) => {
+  const { layout } = fixture(t);
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: 'no-kernel-lock' });
+  try {
+    const release = await acquireLock(layout, { waitMs: 0 });
+    await assert.rejects(acquireLock(layout, { waitMs: 0 }), LockBusyError);
+    await release();
+    for (const name of ['update.lock.d/owner.json', 'update.lock']) {
+      const owner = path.join(layout.lockDir, name);
+      write(owner, '{"pid":0,"nonce":"stale"}');
+      const attempts = await Promise.allSettled([0, 1].map(() => acquireLock(layout, { waitMs: 0 })));
+      for (const result of attempts) {
+        assert.equal(result.status, 'rejected');
+        assert.ok(result.reason instanceof LockBusyError);
+      }
+      assert.equal(JSON.parse(fs.readFileSync(owner, 'utf8')).nonce, 'stale');
+      fs.unlinkSync(owner);
+      if (name.includes('/')) fs.rmdirSync(path.dirname(owner));
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', original);
+  }
+});
+
+test('credential writes wait for updates and merge into the latest state', async (t) => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  const state = loadState(layout);
+  state.provider = 'none';
+  saveState(layout, state);
+  let saved = false;
+  ctx.platform.credentials.save = () => { saved = true; return { backend: 'fixture' }; };
+  const release = await acquireLock(layout);
+  const validation = { at: new Date().toISOString(), ok: true, provider: 'deepseek' };
+  const change = saveValidatedCredential(ctx, 'deepseek', 'fixture', validation);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(saved, false);
+    state.tools.codex = { installed: true, version: '1.2.3' };
+    saveState(layout, state);
+  } finally {
+    await release();
+  }
+  await change;
+  const after = loadState(layout);
+  assert.equal(saved, true);
+  assert.equal(after.provider, 'deepseek');
+  assert.deepEqual(after.keyValidation, validation);
+  assert.equal(after.tools.codex.version, '1.2.3');
+});
+
+test('Windows scheduled launcher is relocatable and handles Unicode paths', (t) => {
+  const { home } = fixture(t).layout;
+  for (const label of ['ASCII', '\u4e2d\u6587\u76ee\u5f55', 'R\u00e9sum\u00e9']) {
+    const ctx = createContext({ home: path.join(home, label), env: {}, platformName: 'win32' });
+    const { layout } = ctx;
+    ensureLaunchers(ctx, loadState(layout));
+    const script = path.join(layout.libDir, 'run-update.cmd');
+    const content = fs.readFileSync(script, 'utf8');
+    assert.doesNotMatch(content, /[^\x00-\x7f]/);
+    assert.ok(!content.includes(layout.managedRoot));
+    assert.doesNotMatch(content, /AGX_HOME/);
+    assert.ok(content.includes('%~dp0..\\bin'));
+    if (process.platform !== 'win32') continue;
+    write(path.join(layout.libDir, 'cli.js'), 'console.log(JSON.stringify(process.argv.slice(2)))');
+    const r = spawnSync(process.env.ComSpec, ['/d', '/c', '"' + script + '"'], {
+      cwd: home, windowsVerbatimArguments: true, windowsHide: true, encoding: 'utf8', timeout: 10000,
+      env: { ...process.env, PATH: path.dirname(process.execPath) + ';' + process.env.SystemRoot + '\\System32' },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), ['update', '--scheduled']);
+  }
+});
+
+test('Linux credential removal distinguishes missing items from errors', { skip: process.platform !== 'linux' }, (t) => {
+  const ctx = fixture(t, 'linux');
+  const { layout, platform } = ctx;
+  const secret = path.join(layout.home, 'secret-tool');
+  write(path.join(layout.home, 'busctl'), `#!/bin/sh
+case "$2" in
+  call) echo 'o "/org/freedesktop/secrets/collection/login"' ;;
+  get-property) echo 'b false' ;;
+esac
+`);
+  write(secret, '#!/bin/sh\nexit 1\n');
+  assert.equal(platform.credentials.remove(), false);
+  write(secret, '#!/bin/sh\necho "clear failed" >&2\nexit 1\n');
+  assert.throws(() => platform.credentials.remove(), /clear failed/);
+  write(secret, '#!/bin/sh\nexit 0\n');
+  assert.equal(platform.credentials.remove(), true);
+
+  // Exercise the actual shell branch even when util-linux is unavailable.
+  write(path.join(layout.home, 'flock'), '#!/bin/sh\nshift\nexec "$@"\n');
+  fs.mkdirSync(layout.credentialFile(), { recursive: true });
+  assert.throws(() => platform.credentials.remove());
+  assert.ok(fs.statSync(layout.credentialFile()).isDirectory());
+});
+
+test('launcher writes refuse unknown files before changing the companion shim', async (t) => {
+  for (const platform of ['win32', 'linux']) {
+    const ctx = fixture(t, platform);
+    const { layout } = ctx;
+    const entry = layout.managedBinVariants('agx').at(-1);
+    write(entry, 'custom command\n');
+    await assert.rejects(updateTools(ctx, [], { scheduled: true }), /Unrecognized launcher/);
+    assert.equal(fs.readFileSync(entry, 'utf8'), 'custom command\n');
+    if (platform === 'win32') assert.equal(fs.existsSync(layout.managedBin('agx')), false);
+    const tool = layout.managedBinVariants('codex').at(-1);
+    write(tool, 'custom tool\n');
+    assert.throws(() => ctx.platform.shims.writeToolLauncher({ name: 'codex' }), /Unrecognized launcher/);
+    assert.equal(fs.readFileSync(tool, 'utf8'), 'custom tool\n');
+    assert.throws(() => removeTool(ctx, 'codex'), /Unrecognized launcher/);
+  }
+});
+
+test('a missing program stays enrolled after a failed scheduled repair until removal', async (t) => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  const state = loadState(layout);
+  state.tools.codex = { installed: true, version: '1.0.0' };
+  state.tools.pi = { disabled: true, installed: true };
+  saveState(layout, state);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  const failed = await updateTools(ctx, [], { scheduled: true });
+  assert.equal(failed.results[0].ok, false);
+  assert.equal(failed.state.tools.codex.installed, false);
+  assert.equal(failed.state.tools.codex.managed, true);
+  const again = await updateTools(ctx, [], { scheduled: true });
+  assert.deepEqual(again.results.map(r => r.tool), ['codex']);
+  assert.equal(fetch.mock.callCount(), 2);
+  removeTool(ctx, 'codex');
+  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
+  assert.equal(loadState(layout).tools.codex.managed, false);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('Claude retries busy releases on reuse and leaves changed or unrelated files intact', async (t) => {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  let state = loadState(layout);
+  let version = '1.0.0';
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const dir = layout.claudeVersionsDir();
+  const old = path.join(dir, version);
+  ctx.platform.processes.findUsingPath = () => [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/latest')) return new Response(version);
+    if (url.pathname.endsWith('/manifest.json')) {
+      return Response.json({ platforms: { ['win32-' + process.arch]: { checksum: hash(version), size: version.length } } });
+    }
+    return new Response(version);
+  });
+  t.mock.method(spawn, 'sync', file => ({ status: 0, stdout: fs.readFileSync(file, 'utf8'), stderr: '' }));
+  assert.equal((await installOrUpdateTool('claude', ctx, state)).ok, true);
+  write(path.join(dir, '0.9.0'), 'unrelated');
+  const unlink = fs.unlinkSync;
+  const busy = t.mock.method(fs, 'unlinkSync', file => {
+    if (file === old) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return unlink(file);
+  });
+  version = '1.0.1';
+  const upgraded = await installOrUpdateTool('claude', ctx, state);
+  assert.equal(upgraded.ok, true, upgraded.detail);
+  assert.match(upgraded.detail, /cleanup pending/);
+  assert.deepEqual(state.tools.claude.pendingCleanup, [{ version: '1.0.0', sha256: hash('1.0.0') }]);
+  busy.mock.restore();
+  saveState(layout, state);
+  removeTool(ctx, 'claude');
+  state = loadState(layout);
+  await installOrUpdateTool('claude', ctx, state, { dryRun: true });
+  assert.ok(fs.existsSync(old));
+  assert.equal((await installOrUpdateTool('claude', ctx, state)).action, 'Reused');
+  assert.equal(fs.existsSync(old), false);
+  assert.deepEqual(state.tools.claude.pendingCleanup, []);
+  write(path.join(dir, '1.0.1'), 'replaced');
+  version = '1.0.2';
+  assert.equal((await installOrUpdateTool('claude', ctx, state)).ok, true);
+  assert.equal(fs.readFileSync(path.join(dir, '1.0.1'), 'utf8'), 'replaced');
+  assert.equal(fs.readFileSync(path.join(dir, '0.9.0'), 'utf8'), 'unrelated');
+});
+
+test('new profiles and stale PATH blocks preserve user content and are idempotent', (t) => {
+  const before = process.env.PATH;
+  t.after(() => { process.env.PATH = before; });
+  for (const [shell, name] of [['bash', '.bashrc'], ['zsh', '.zshrc'], ['fish', '.config/fish/config.fish'], ['sh', '.profile']]) {
+    const ctx = fixture(t, 'linux', { SHELL: '/bin/' + shell });
+    const { layout } = ctx;
+    const file = path.join(layout.home, name);
+    assert.equal(ctx.platform.profile.ensurePath(), true);
+    const block = fs.readFileSync(file, 'utf8');
+    write(file, '# before\n' + block.replaceAll('.agx', '.obsolete') + '# after\n');
+    assert.equal(ctx.platform.profile.ensurePath(), true);
+    assert.equal(ctx.platform.profile.ensurePath(), false);
+    const content = fs.readFileSync(file, 'utf8');
+    assert.ok(content.startsWith('# before\n') && content.endsWith('# after\n'));
+    assert.ok(content.includes('.agx'));
+    assert.ok(!content.includes('.obsolete'));
+    assert.equal(content.match(/>>> agx PATH >>>/g).length, 1);
+    const damaged = '# >>> agx PATH >>>\nkeep this\n';
+    write(file, damaged);
+    assert.throws(() => ctx.platform.profile.ensurePath(), /Ambiguous/);
+    assert.equal(fs.readFileSync(file, 'utf8'), damaged);
+  }
+});
+
+test('auth remove still clears the credential when state.json is corrupt', async (t) => {
+  const ctx = fixture(t);
+  write(ctx.layout.stateFile, '{corrupt');
+  const remove = t.mock.method(ctx.platform.credentials, 'remove', () => true);
+  const { result, stateWarning } = await removeCredential(ctx, 'deepseek');
+  assert.equal(result, true);
+  assert.deepEqual(remove.mock.calls[0].arguments, ['deepseek']);
+  assert.equal(fs.readFileSync(ctx.layout.stateFile, 'utf8'), '{corrupt');
+  assert.match(stateWarning, /Cannot load/);
+});
+
+test('deferred reinstall keeps a previously disabled tool opted out until it completes', async (t) => {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  const state = loadState(layout);
+  state.tools.claude = { disabled: true, managed: false, installed: true, version: '1.0.0' };
+  saveState(layout, state);
+  write(layout.claudeVendorEntry(), 'binary');
+  ctx.platform.processes.findUsingPath = () => [{ pid: 4242, exe: 'claude.exe' }];
+  t.mock.method(globalThis, 'fetch', async () => new Response('1.0.1'));
+  t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0', stderr: '' }));
+  const res = await installOrUpdateTool('claude', ctx, state);
+  assert.equal(res.action, 'Deferred (in use)');
+  assert.equal(state.tools.claude.disabled, true);
+  assert.equal(state.tools.claude.managed, false);
+});
+
+test('ensurePath reports dangling profile symlinks clearly', { skip: process.platform === 'win32' }, (t) => {
+  const ctx = fixture(t, 'linux', { SHELL: '/bin/bash' });
+  const { layout } = ctx;
+  const rc = path.join(layout.home, '.bashrc');
+  fs.symlinkSync(path.join(layout.home, 'missing-target'), rc);
+  assert.throws(() => ctx.platform.profile.ensurePath(), /Broken profile symlink/);
+});
+
+test('verification follows provider settings and is cleared even while a provider is inactive', async (t) => {
+  const ctx = fixture(t);
+  const state = loadState(ctx.layout);
+  const verification = {
+    provider: 'deepseek', configuredModel: state.defaultModel, configuredEffort: state.reasoningEffort,
+    status: 'passed', model: 'reported',
+  };
+  state.tools.pi = { verification };
+  state.keyValidation = { provider: 'deepseek', ok: true };
+  assert.match(modelStatusForTool('pi', state), /^Last check passed/);
+  assert.match(modelStatusForTool('pi', state, true), /^Connected/);
+  for (const patch of [{ defaultModel: 'other' }, { reasoningEffort: 'low' }]) {
+    assert.match(modelStatusForTool('pi', { ...state, ...patch }), /^Unverified/);
+  }
+  const changed = structuredClone(state);
+  configureProvider(changed, 'none', state.defaultModel, state.reasoningEffort);
+  assert.equal(changed.keyValidation, null);
+  assert.equal(changed.tools.pi.verification, undefined);
+  state.provider = 'none';
+  state.tools.codex = { verification: { status: 'passed' } };
+  saveState(ctx.layout, state);
+  t.mock.method(ctx.platform.credentials, 'remove', () => false);
+  const result = await removeCredential(ctx, 'deepseek');
+  assert.equal(result.stateWarning, null);
+  const after = loadState(ctx.layout);
+  assert.equal(after.keyValidation, null);
+  assert.equal(after.tools.pi.verification, undefined);
+  assert.equal(after.tools.codex.verification, undefined);
+  assert.equal(after.provider, 'none');
+});
+
+test('an interrupted removal stays opted out across init and automatic repair until retried', async (t) => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  const state = loadState(layout);
+  state.tools.codex = { installed: true, managed: true };
+  for (const name of ['pi', 'opencode', 'claude', 'agy']) state.tools[name] = { disabled: true };
+  saveState(layout, state);
+  ctx.platform.shims.writeToolLauncher({ name: 'codex' });
+  const entry = layout.managedBin('codex');
+  const unlink = fs.unlinkSync;
+  const failure = t.mock.method(fs, 'unlinkSync', file => {
+    if (file === entry) throw new Error('interrupted');
+    return unlink(file);
+  });
+  assert.throws(() => removeTool(ctx, 'codex'), /interrupted/);
+  failure.mock.restore();
+  const pending = loadState(layout);
+  const info = buildInfo(ctx, 'codex', { state: pending });
+  assert.equal(info.managed, false);
+  assert.equal(info.removalPending, true);
+  assert.match(info.updater, /Retry agx remove codex/);
+  assert.equal(buildList(ctx, { state: pending }).find(row => row.tool === 'codex').status, 'Removal pending');
+  const network = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  t.mock.method(ctx.platform.profile, 'ensurePath', () => false);
+  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
+  assert.deepEqual((await deployAll(ctx, pending, { noSchedule: true })).results, []);
+  assert.equal((await updateTools(ctx, ['codex'])).results[0].action, 'Skipped');
+  assert.equal(network.mock.callCount(), 0);
+  assert.equal((await installOrUpdateTool('codex', ctx, pending)).ok, false);
+  assert.equal(pending.tools.codex.removalPending, true);
+  assert.equal(pending.tools.codex.managed, false);
+  assert.equal(removeTool(ctx, 'codex').action, 'Unbound');
+  const after = loadState(layout);
+  assert.equal(after.tools.codex.removalPending, undefined);
+  assert.equal(after.tools.codex.disabled, true);
+  assert.equal(fs.existsSync(entry), false);
+});
+
+test('preview and execution reject launcher conflicts before the first download', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  for (const platform of ['win32', 'linux']) {
+    const ctx = fixture(t, platform);
+    const { layout } = ctx;
+    const state = loadState(layout);
+    state.tools.codex = { managed: true, installed: false };
+    saveState(layout, state);
+    for (const entry of [
+      layout.managedBinVariants('codex').at(-1),
+      path.join(layout.libDir, platform === 'win32' ? 'run-update.cmd' : 'run-update.sh'),
+    ]) {
+      write(entry, 'unrelated');
+      for (const dryRun of [true, false]) {
+        await assert.rejects(installOrUpdateTool('codex', ctx, state, { dryRun }), /Unrecognized launcher/);
+        await assert.rejects(updateTools(ctx, [], { dryRun }), /Unrecognized launcher/);
+        await assert.rejects(deployAll(ctx, state, { dryRun, noSchedule: true }), /Unrecognized launcher/);
+      }
+      assert.equal(fs.readFileSync(entry, 'utf8'), 'unrelated');
+      fs.unlinkSync(entry);
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('native symlinks pointing elsewhere are preserved', { skip: process.platform === 'win32' }, async (t) => {
+  const ctx = fixture(t, 'linux');
+  const { layout } = ctx;
+  const state = loadState(layout);
+  saveState(layout, state);
+  const other = path.join(layout.home, 'custom');
+  write(other, 'keep');
+  write(layout.vendorAgyCandidates()[0], 'vendor');
+  fs.symlinkSync(other, layout.managedBin('agy'));
+  await assert.rejects(installOrUpdateTool('agy', ctx, state, { dryRun: true }), /Unrecognized launcher/);
+  assert.throws(() => removeTool(ctx, 'agy'), /Unrecognized launcher/);
+  assert.equal(fs.readlinkSync(layout.managedBin('agy')), other);
+  assert.equal(loadState(layout).tools.agy, undefined);
+});
+
+function npmFixture(t) {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  const dir = layout.appDir('codex');
+  const state = loadState(layout);
+  const name = '@openai/codex';
+  const version = '1.2.3';
+  const bin = prefix => path.join(prefix, 'node_modules', '.bin', 'codex.cmd');
+  const install = (prefix, version) => {
+    write(path.join(prefix, 'node_modules', name, 'package.json'), JSON.stringify({ name, version }));
+    write(bin(prefix), version);
+  };
+  write(path.join(layout.home, 'npm.cmd'), 'mock');
+  write(path.join(dir, 'package.json'), JSON.stringify({
+    name: 'agx-codex', private: true, description: 'Managed by agx', dependencies: { [name]: '1.0.0' },
+  }));
+  install(dir, '1.0.0');
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    name, 'dist-tags': { latest: version }, versions: { [version]: { name, version } },
+  }));
+  ctx.platform.processes.findUsingPath = () => [];
+  const mock = t.mock.method(spawn, 'sync', (file, args, opts) => {
+    if (args[0] === 'install') {
+      install(opts.cwd, version);
+      return { status: 0 };
+    }
+    return { status: 0, stdout: fs.readFileSync(file, 'utf8') };
+  });
+  return { ctx, state, dir, entry: bin(dir), mock };
+}
+
+test('repair checks a damaged prefix for busy processes before and after staging', async t => {
+  const { ctx, state, entry, mock } = npmFixture(t);
+  fs.unlinkSync(entry);
+  const info = buildInfo(ctx, 'codex', { state });
+  assert.equal(info.installed, true);
+  assert.equal(info.healthy, false);
+  for (const busyAt of [1, 2]) {
+    let calls = 0;
+    ctx.platform.processes.findUsingPath = () => ++calls === busyAt ? [{ pid: 515 }] : [];
+    const result = await installOrUpdateTool('codex', ctx, state);
+    assert.equal(result.action, 'Deferred (in use)');
+    assert.equal(calls, busyAt);
+    assert.equal(fs.existsSync(entry), false);
+    assert.equal(mock.mock.calls.filter(call => call.arguments[1][0] === 'install').length, busyAt - 1);
+  }
+  state.tools.codex = { disabled: true, removalPending: true, managed: false };
+  ctx.platform.processes.findUsingPath = () => [];
+  const result = await installOrUpdateTool('codex', ctx, state);
+  assert.equal(result.ok, true, result.detail);
+  assert.equal(state.tools.codex.managed, true);
+  assert.equal(state.tools.codex.removalPending, undefined);
+});
+
+test('failed npm replacement reports the actual installation and preserves an unrestored backup', async t => {
+  const { ctx, state, dir, entry } = npmFixture(t);
+  const rename = fs.renameSync;
+  let blockRestore = false;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === dir && from.startsWith(ctx.layout.stagingDir)) throw new Error('placement failed');
+    if (blockRestore && to === dir && from.startsWith(ctx.layout.backupsDir)) throw new Error('restore failed');
+    return rename(from, to);
+  });
+  const restored = await installOrUpdateTool('codex', ctx, state);
+  assert.match(restored.action, /kept existing/);
+  assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.0');
+  blockRestore = true;
+  const failed = await installOrUpdateTool('codex', ctx, state);
+  assert.match(failed.action, /rollback incomplete/);
+  assert.equal(state.tools.codex.installed, false);
+  assert.equal(state.tools.codex.version, null);
+  const [backup] = fs.readdirSync(ctx.layout.backupsDir);
+  const previous = path.join(ctx.layout.backupsDir, backup, 'previous');
+  assert.ok(failed.detail.includes(previous));
+  assert.equal(fs.readFileSync(path.join(previous, path.relative(dir, entry)), 'utf8'), '1.0.0');
+});
+
+test('rollback never removes an unexpected destination', async t => {
+  const { ctx, state, dir } = npmFixture(t);
+  const rename = fs.renameSync;
+  const note = path.join(dir, 'keep');
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === dir && from.startsWith(ctx.layout.stagingDir)) {
+      write(note, 'unrelated');
+      throw new Error('occupied');
+    }
+    return rename(from, to);
+  });
+  const failed = await installOrUpdateTool('codex', ctx, state);
+  assert.match(failed.action, /rollback incomplete/);
+  assert.equal(fs.readFileSync(note, 'utf8'), 'unrelated');
+});
+
+test('Claude preserves unrelated releases and entries and rolls back a failed switch', async t => {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  const state = loadState(layout);
+  let latest = '1.0.0';
+  const entry = layout.claudeVendorEntry();
+  const target = path.join(layout.claudeVersionsDir(), latest);
+  ctx.platform.processes.findUsingPath = () => [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/latest')) return new Response(latest);
+    if (url.pathname.endsWith('/manifest.json')) {
+      const checksum = createHash('sha256').update(latest).digest('hex');
+      return Response.json({ platforms: { ['win32-' + process.arch]: { checksum } } });
+    }
+    return new Response(latest);
+  });
+  let failSwitch = false;
+  t.mock.method(spawn, 'sync', file => {
+    const stdout = fs.readFileSync(file, 'utf8');
+    return { status: failSwitch && file === entry && stdout === latest ? 1 : 0, stdout };
+  });
+  const install = () => installOrUpdateTool('claude', ctx, state);
+  write(entry, 'custom');
+  assert.match((await install()).detail, /modified Claude entry/);
+  assert.equal(fs.readFileSync(entry, 'utf8'), 'custom');
+  fs.unlinkSync(entry);
+  write(target, 'keep');
+  assert.match((await install()).detail, /modified Claude release/);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'keep');
+  assert.equal(fs.existsSync(entry), false);
+  write(target, latest);
+  const before = fs.statSync(target);
+  assert.equal((await install()).ok, true);
+  assert.equal(fs.statSync(target).ino, before.ino);
+  latest = '1.0.1';
+  failSwitch = true;
+  assert.equal((await install()).ok, false);
+  assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.0');
+  assert.equal(fs.readFileSync(target, 'utf8'), '1.0.0');
+  assert.deepEqual(fs.readdirSync(layout.claudeVersionsDir()), ['1.0.0']);
+  assert.deepEqual(fs.readdirSync(path.dirname(entry)), ['claude.exe']);
+  failSwitch = false;
+  assert.equal((await install()).ok, true);
+  assert.equal(fs.readFileSync(target, 'utf8'), '1.0.0');
+  // Pre-checksum state still upgrades cleanly if the old version's manifest is 404.
+  delete state.tools.claude.managedSha256;
+  delete state.tools.claude.reusedRelease;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/1.0.1/manifest.json')) return new Response('', { status: 404 });
+    return origFetch(input);
+  };
+  latest = '1.0.3';
+  assert.equal((await install()).ok, true);
+  assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.3');
+  assert.equal(fs.existsSync(path.join(layout.claudeVersionsDir(), '1.0.1')), false);
+  globalThis.fetch = origFetch;
+  latest = '1.0.4';
+  write(entry, 'modified');
+  assert.match((await install()).detail, /modified Claude entry/);
+  assert.equal(fs.readFileSync(entry, 'utf8'), 'modified');
+});
+
+test('Claude defers when a process starts during download', async t => {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  let downloading = false;
+  ctx.platform.processes.findUsingPath = () => downloading ? [{ pid: 123 }] : [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/latest')) return new Response('1.2.3');
+    if (url.pathname.endsWith('/manifest.json')) {
+      const checksum = createHash('sha256').update('1.2.3').digest('hex');
+      return Response.json({ platforms: { ['win32-' + process.arch]: { checksum } } });
+    }
+    downloading = true;
+    return new Response('1.2.3');
+  });
+  const result = await installOrUpdateTool('claude', ctx, loadState(layout));
+  assert.equal(result.action, 'Deferred (in use)');
+  assert.deepEqual(fs.readdirSync(layout.claudeVersionsDir()), []);
+  assert.equal(fs.existsSync(layout.claudeVendorEntry()), false);
+});
+
+test('verified tools keep reported and configured settings distinct', t => {
+  const state = loadState(fixture(t).layout);
+  const cases = [
+    ['pi', [{ type: 'message_end', message: {
+      role: 'assistant', model: 'actual', thinkingLevel: 'medium', content: [{ type: 'text', text: 'OK' }],
+    } }]],
+    ['codex', [
+      { type: 'turn_context', payload: { model: 'actual', effort: 'medium' } },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'OK' } }, { type: 'turn.completed' },
+    ]],
+    ['opencode', [
+      { type: 'message.updated', properties: { info: { role: 'assistant', modelID: 'actual', variant: 'medium' } } },
+      { type: 'text', part: { text: 'OK' } },
+    ]],
+    ['claude', [{ result: 'OK', modelUsage: { 'actual[1m]': {} }, effort: 'medium' }]],
+  ];
+  for (const [name, events] of cases) {
+    const result = adapterByName(name).parseVerifyOutput(events.map(event => JSON.stringify(event)).join('\n'));
+    assert.equal(result.ok, true);
+    const verification = {
+      provider: state.provider, configuredModel: state.defaultModel, configuredEffort: state.reasoningEffort,
+      status: 'passed', model: result.model, effort: result.effort,
+    };
+    state.tools[name] = { verification };
+    assert.equal(modelStatusForTool(name, state, true), 'Connected (reported model: actual, reported effort: medium)');
+    verification.effort = null;
+    assert.match(modelStatusForTool(name, state, true), /reported model: actual, configured effort: high/);
+    verification.model = null;
+    assert.match(modelStatusForTool(name, state, true), /configured model: deepseek-flash, configured effort: high/);
+    assert.match(modelStatusForTool(name, state, false), /^Unverified.*key unavailable/);
+  }
+});
+
+test('a locked keyring blocks saves, reads and removal until unlocked', { skip: process.platform !== 'linux' }, t => {
+  const { layout, platform } = fixture(t);
+  const { credentials } = platform;
+  const flag = path.join(layout.home, 'locked');
+  const called = path.join(layout.home, 'called');
+  write(flag, 'yes');
+  write(path.join(layout.home, 'secret-tool'), `#!/bin/sh
+echo "$1" >> "${called}"
+exit 1
+`);
+  write(path.join(layout.home, 'busctl'), `#!/bin/sh
+if [ "$2" = call ]; then echo 'o "/org/freedesktop/secrets/collection/login"'
+elif [ -f "${flag}" ]; then echo 'b true'
+else echo 'b false'; fi
+`);
+  assert.equal(credentials.status().available, false);
+  assert.throws(() => credentials.read(), /locked/);
+  assert.throws(() => credentials.save('fixture'), /locked/);
+  assert.throws(() => credentials.remove(), /locked/);
+  assert.equal(fs.existsSync(called), false);
+  fs.unlinkSync(flag);
+  assert.equal(credentials.status().backend, 'secret-tool');
+  assert.equal(credentials.read(), null);
+  assert.equal(fs.readFileSync(called, 'utf8').trim(), 'lookup');
+  write(flag, 'yes');
+  assert.equal(credentials.status().available, false);
+});
+
+test('Linux distinguishes unavailable or temporary keyrings from persistent storage', { skip: process.platform !== 'linux' }, t => {
+  const { layout, platform } = fixture(t);
+  const store = platform.credentials;
+  write(path.join(layout.home, 'systemd-creds'), '#!/bin/sh\necho "unrecognized option --user" >&2\nexit 1\n');
+  assert.match(store.status().detail, /systemd-creds --user/);
+  write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 1\n');
+  const gdbus = path.join(layout.home, 'gdbus');
+  write(gdbus, '#!/bin/sh\nexit 1\n');
+  assert.equal(store.status().available, false);
+  write(gdbus, `#!/bin/sh
+echo "(objectpath '/org/freedesktop/secrets/collection/session',)"
+`);
+  assert.match(store.status().detail, /temporary/);
+  assert.throws(() => store.save('fixture'), /temporary/);
+  assert.throws(() => store.remove(), /temporary/);
+  write(gdbus, `#!/bin/sh
+case "$*" in
+  *ReadAlias*) echo "(objectpath '/org/freedesktop/secrets/collection/login',)" ;;
+  *) echo '(<false>,)' ;;
+esac
+`);
+  assert.equal(store.status().backend, 'secret-tool');
+  assert.equal(fs.existsSync(layout.credsDir), false);
+});
+
+test('a D-Bus outage preserves the keyring selection and verification state', { skip: process.platform !== 'linux' }, async t => {
+  const ctx = fixture(t);
+  const { layout, platform: { credentials } } = ctx;
+  const bus = path.join(layout.home, 'busctl');
+  const marker = path.join(layout.credsDir, 'deepseek.keyring');
+  const probe = `#!/bin/sh
+if [ "$2" = call ]; then echo 'o "/org/freedesktop/secrets/collection/login"'
+else echo 'b false'; fi
+`;
+  write(bus, probe);
+  write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 1\n');
+  assert.throws(() => credentials.save('fixture'), /save failed/);
+  assert.equal(fs.existsSync(marker), false);
+  write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 0\n');
+  const validation = { ok: true, at: new Date().toISOString(), provider: 'deepseek' };
+  await saveValidatedCredential(ctx, 'deepseek', 'fixture', validation);
+  assert.equal(fs.statSync(marker).size, 0);
+  write(bus, '#!/bin/sh\nexit 1\n');
+  write(path.join(layout.home, 'systemd-creds'), '#!/bin/sh\necho probe\n');
+  const offline = createContext({ layout });
+  assert.equal(offline.platform.credentials.status().available, false);
+  assert.throws(() => offline.platform.credentials.read(), /D-Bus/);
+  assert.throws(() => offline.platform.credentials.save('replacement'), /D-Bus/);
+  await assert.rejects(removeCredential(offline, 'deepseek'), /D-Bus/);
+  assert.deepEqual(loadState(layout).keyValidation, validation);
+  assert.equal(fs.existsSync(layout.credentialFile()), false);
+  write(bus, probe);
+  assert.equal(offline.platform.credentials.status().backend, 'secret-tool');
+  assert.equal((await removeCredential(offline, 'deepseek')).result, true);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(loadState(layout).keyValidation, null);
+});
+
+test('a known keyring with an unreadable lock state blocks fallback', { skip: process.platform !== 'linux' }, t => {
+  const { layout, platform: { credentials } } = fixture(t);
+  write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 1\n');
+  write(path.join(layout.home, 'systemd-creds'), '#!/bin/sh\necho probe\n');
+  write(path.join(layout.home, 'busctl'), `#!/bin/sh
+if [ "$2" = call ]; then echo 'o "/org/freedesktop/secrets/collection/login"'
+else exit 1; fi
+`);
+  assert.equal(credentials.status().available, false);
+  assert.throws(() => credentials.save('fixture'), /Cannot determine/);
+  assert.throws(() => credentials.remove(), /Cannot determine/);
+  assert.equal(fs.existsSync(layout.credsDir), false);
+});

@@ -70,6 +70,16 @@ export function saveState(layout: AppLayout, state: AppState): void {
   writeFileAtomic(layout.stateFile, JSON.stringify(state, null, 2) + '\n', 0o600);
 }
 
+export function isToolDisabled(record?: ToolStateRecord): boolean {
+  return Boolean(record?.disabled || record?.removalPending);
+}
+
+export function isToolManaged(record?: ToolStateRecord): boolean {
+  if (!record || isToolDisabled(record)) return false;
+  // Older states only recorded installation evidence and explicit opt-outs.
+  return record.managed ?? Boolean(record.installed || record.installedAt || record.managedVersion);
+}
+
 export function recordToolState(state: AppState, toolName: string, fields: ToolStateRecord): void {
   state.tools = state.tools || {};
   state.tools[toolName] = { ...(state.tools[toolName] || {}), ...fields, lastUpdateAt: fields.lastUpdateAt || nowIso() };

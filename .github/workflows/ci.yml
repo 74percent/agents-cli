@@ -35,6 +35,8 @@ jobs:
         shell: pwsh
         run: |
           $testHome = Join-Path $env:RUNNER_TEMP ("agents-" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8))
-          $env:AGX_HOME = Join-Path $testHome '.agx'
+          New-Item -ItemType Directory -Path $testHome | Out-Null
+          $env:USERPROFILE = $testHome
+          $env:HOME = $testHome
           npm run deploy:windows
-          & "$env:AGX_HOME\bin\agx.cmd" list --json
+          & "$testHome\.agx\bin\agx.cmd" list --json

@@ -106,7 +106,7 @@ export interface PlatformDriver {
   credentials: {
     status: () => CredentialStatus;
     displayLocation: (providerId?: string) => string;
-    read: (providerId?: string) => { key: string; backend: string } | null;
+    read: (providerId?: string, opts?: { migrate?: boolean }) => { key: string; backend: string } | null;
     save: (key: string, providerId?: string) => { backend: string };
     remove: (providerId?: string) => boolean;
   };
@@ -132,12 +132,24 @@ export interface AppContext {
   platform: PlatformDriver;
 }
 
+export interface ManagedRelease {
+  version: string;
+  sha256: string;
+}
+
 export interface ToolStateRecord {
+  /** Enrollment survives a missing binary or a failed repair. */
+  managed?: boolean;
+  pendingCleanup?: ManagedRelease[];
   installed?: boolean;
   disabled?: boolean;
+  removalPending?: boolean;
   bound?: boolean;
   version?: string | null;
   managedVersion?: string | null;
+  managedSha256?: string | null;
+  /** The entry is managed, but its version file predated this installation. */
+  reusedRelease?: boolean;
   source?: string;
   pkg?: string | null;
   lastResult?: string;
@@ -145,6 +157,9 @@ export interface ToolStateRecord {
   lastUpdateAt?: string;
   installedAt?: string;
   verification?: {
+    provider?: string;
+    configuredModel?: string;
+    configuredEffort?: string;
     status: 'passed' | 'failed';
     model: string | null;
     effort: string | null;

@@ -2,9 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { AppLayout, PlatformDriver } from '../core/contracts.js';
-import { cleanSecretEnv, ensureFileContent, findExecutable, nowIso, sanitizeDetail, shortOutput } from '../core/system.js';
+import { cleanSecretEnv, ensureFileContent, findExecutable, NoSecureStoreError, nowIso, sanitizeDetail, shortOutput } from '../core/system.js';
 import { appendLog } from '../core/state.js';
-import { NoSecureStoreError } from './linux.js';
 import { createPosixProfile, createPosixShims, findProcessesUsingPathLsof, registerCronFallback } from './posix.js';
 
 const SERVICE = 'agx';

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppLayout, ToolAdapter } from '../core/contracts.js';
 import { isValidVersion, pathEntry, runVersionCheck, sourceEnvOr } from '../core/system.js';
-import { firstNonFlag, isExecutableFile, isManagedBound } from './index.js';
+import { leadingCommand, isExecutableFile, isManagedBound } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
   'auth', 'update', 'mcp', 'plugin', 'setup-token', 'doctor',
@@ -120,12 +120,12 @@ export const claudeAdapter: ToolAdapter = {
 
   notes: () => ['Native builds use the vendor release manifest and SHA-256 verification.'],
   isManagementCommand: (args) => {
-    const cmd = firstNonFlag(args);
+    const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },
 
   redirectUpdateCommand: (args) => {
-    const cmd = firstNonFlag(args);
+    const cmd = leadingCommand(args);
     return (cmd === 'update' || cmd === 'upgrade') ? ['update', 'claude'] : null;
   },
 
@@ -175,6 +175,7 @@ export const claudeAdapter: ToolAdapter = {
         message?: string;
         result?: string;
         modelUsage?: Record<string, unknown>;
+        effort?: string;
       };
       if (obj.is_error === true || obj.subtype === 'error' || obj.error) {
         return {
@@ -186,7 +187,7 @@ export const claudeAdapter: ToolAdapter = {
       const usageKeys = obj.modelUsage && typeof obj.modelUsage === 'object' ? Object.keys(obj.modelUsage) : [];
       const model = usageKeys.length ? usageKeys[0].replace(/\[.*\]$/, '') : null;
       if (!text) return { ok: false, detail: 'Claude Code did not return a result' };
-      return { ok: true, model, text, effort: null };
+      return { ok: true, model, text, effort: typeof obj.effort === 'string' ? obj.effort : null };
     } catch {
       return { ok: false, detail: 'Claude Code output is not valid JSON' };
     }

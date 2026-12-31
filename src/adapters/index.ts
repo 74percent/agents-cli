@@ -12,13 +12,10 @@ export function hasFlag(args: string[], names: string[]): boolean {
   return args.some((arg) => names.some((n) => arg === n || arg.startsWith(`${n}=`)));
 }
 
-export function firstNonFlag(args: string[]): string | null {
-  for (const a of args) {
-    if (!a) continue;
-    if (a === '--') return null;
-    if (!a.startsWith('-')) return a;
-  }
-  return null;
+export function leadingCommand(args: string[]): string | null {
+  // Later arguments can be option values or prompts, including "update".
+  const first = args[0];
+  return first && !first.startsWith('-') ? first : null;
 }
 
 export function anyConfigArg(args: string[], predicate: (key: string, value: string) => boolean) {
@@ -70,14 +67,8 @@ export function inspectNpmTool(adapter: ToolAdapter, layout: AppLayout): ToolSta
       if (data.name === adapter.pkg && isValidVersion(data.version)) version = data.version;
     } catch { /* missing */ }
   }
-  const installed = Boolean(version && binPath && fs.existsSync(binPath));
-  let healthy = false;
-  if (installed && binPath) {
-    try {
-      if (layout.platform !== 'win32') fs.accessSync(binPath, fs.constants.X_OK);
-      healthy = true;
-    } catch { /* not executable */ }
-  }
+  const installed = Boolean(version);
+  const healthy = Boolean(installed && binPath && isExecutableFile(binPath, layout.platform));
   return { tool: adapter.name, installed, healthy, bound: isManagedBound(adapter, layout), version, program: binPath, source: `npm ${adapter.pkg}`, managedEntry: layout.managedBin(adapter.name) };
 }
 

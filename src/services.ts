@@ -14,11 +14,12 @@ interface VerifyResult {
   effort?: string | null;
 }
 import { DEFAULT_EFFORT, DEFAULT_MODEL, UPDATE_INTERVAL_HOURS, createLayout, type LayoutOptions } from './core/paths.js';
-import { appendLog, ensureRootDirs, loadState, readLogPath, saveState } from './core/state.js';
+import { appendLog, ensureRootDirs, isToolDisabled, isToolManaged, loadState, readLogPath, saveState } from './core/state.js';
 import {
   assertManagedLauncher, checkLayoutDirectory, cleanSecretEnv, execAsync, inspectManagedPrefix,
   nowIso, pathStatusText, sanitizeDetail, statPath,
 } from './core/system.js';
+import { withLock } from './core/lock.js';
 import { createPlatform } from './platform/index.js';
 import { ADAPTERS, adapterByName, findConflictEntries } from './adapters/index.js';
 import { providerById } from './providers.js';
@@ -37,13 +38,87 @@ export function createContext(opts: ContextOptions = {}): AppContext {
   return { layout, platform: opts.platform || createPlatform(layout) };
 }
 
+function clearVerification(state: AppState, providerId?: string): void {
+  if (!providerId || !state.keyValidation?.provider || state.keyValidation.provider === providerId) {
+    state.keyValidation = null;
+  }
+  for (const tool of Object.values(state.tools)) {
+    if (!providerId || !tool.verification?.provider || tool.verification.provider === providerId) {
+      delete tool.verification;
+    }
+  }
+}
+
+export function configureProvider(state: AppState, provider: string, model: string, effort: string): void {
+  if (provider !== state.provider || model !== state.defaultModel || effort !== state.reasoningEffort) {
+    clearVerification(state);
+  }
+  state.provider = provider;
+  state.defaultModel = model;
+  state.reasoningEffort = effort;
+}
+
+export async function removeCredential(ctx: AppContext, providerId: string) {
+  return withLock(ctx.layout, { waitMs: 60_000 }, () => {
+    const result = ctx.platform.credentials.remove(providerId);
+    let stateWarning: string | null = null;
+    if (fs.existsSync(ctx.layout.stateFile)) {
+      try {
+        const state = loadState(ctx.layout);
+        clearVerification(state, providerId);
+        saveState(ctx.layout, state);
+      } catch (err) {
+        stateWarning = (err as Error).message;
+      }
+    }
+    return { result, stateWarning };
+  });
+}
+
+/** Call only after the interactive prompt and remote validation have finished. */
+export async function saveValidatedCredential(
+  ctx: AppContext, providerId: string, key: string, validation: NonNullable<AppState['keyValidation']>,
+): Promise<void> {
+  await withLock(ctx.layout, { waitMs: 60_000 }, () => {
+    const state = loadState(ctx.layout);
+    ctx.platform.credentials.save(key, providerId);
+    clearVerification(state);
+    state.provider = providerId;
+    state.keyValidation = { ...validation, provider: providerId };
+    saveState(ctx.layout, state);
+  });
+}
+
+function checkToolLaunchers(layout: AppLayout, adapter: ToolAdapter): string[] {
+  checkLayoutDirectory(layout, layout.binDir);
+  const isNative = adapter.kind === 'native' && layout.platform !== 'win32';
+  const expectedTarget = isNative ? adapter.resolveBin(layout) : null;
+  return layout.managedBinVariants(adapter.name).filter(entry =>
+    assertManagedLauncher(entry, { isNative, expectedTarget }));
+}
+
+/** Validate every launcher the operation can write before starting any installer. */
+export function checkLaunchers({ layout }: AppContext, state: AppState, targets: string[] = []): void {
+  checkLayoutDirectory(layout, layout.binDir);
+  checkLayoutDirectory(layout, layout.libDir);
+  const update = path.join(layout.libDir, layout.platform === 'win32' ? 'run-update.cmd' : 'run-update.sh');
+  for (const entry of [...layout.managedBinVariants('agx'), update]) assertManagedLauncher(entry);
+  for (const adapter of ADAPTERS) {
+    const record = state.tools[adapter.name];
+    if (targets.includes(adapter.name) || (record?.installed && isToolManaged(record))) {
+      checkToolLaunchers(layout, adapter);
+    }
+  }
+}
+
 export function ensureLaunchers(ctx: AppContext, state: AppState): void {
+  checkLaunchers(ctx, state);
   const { layout, platform } = ctx;
   ensureRootDirs(layout);
   platform.shims.writeCoreLaunchers();
   for (const adapter of ADAPTERS) {
     const rec = state.tools?.[adapter.name];
-    if (!rec?.installed || rec.disabled) continue;
+    if (!rec?.installed || !isToolManaged(rec)) continue;
     const status = adapter.inspect(layout, { inspectOnly: true });
     if (adapter.kind === 'native') {
       const target = status.installed ? adapter.resolveBin(layout) : null;
@@ -57,10 +132,26 @@ export function ensureLaunchers(ctx: AppContext, state: AppState): void {
 export async function installOrUpdateTool(toolName: string, ctx: AppContext, state: AppState, opts: InstallOptions = {}): Promise<ToolActionResult> {
   const adapter = adapterByName(toolName);
   if (!adapter) throw new Error(`Unknown tool: ${toolName}`);
-  const execCtx = { ...ctx, state };
-  if (adapter.kind === 'native') return installOrReuseNativeVendor(adapter, execCtx, opts);
-  if (adapter.kind === 'official') return installOrUpdateOfficialClaude(adapter, execCtx, opts);
-  return installOrUpdateNpm(adapter, execCtx, opts);
+  checkLaunchers(ctx, state, [adapter.name]);
+  return runInstaller(adapter, ctx, state, opts);
+}
+
+async function runInstaller(adapter: ToolAdapter, ctx: AppContext, state: AppState, opts: InstallOptions) {
+  const execCtx = { ...ctx, state: opts.dryRun ? structuredClone(state) : state };
+  const install = adapter.kind === 'native' ? installOrReuseNativeVendor
+    : adapter.kind === 'official' ? installOrUpdateOfficialClaude : installOrUpdateNpm;
+  const result = await install(adapter, execCtx, opts);
+  if (!opts.dryRun) {
+    const record = state.tools[adapter.name] ??= {};
+    // Preserve a previous opt-out until an explicit reinstall completes.
+    const completed = result.ok && !result.action.startsWith('Deferred');
+    if (completed) delete record.removalPending;
+    if (completed || !isToolDisabled(record)) {
+      record.managed = true;
+      record.disabled = false;
+    }
+  }
+  return result;
 }
 
 export function ensureUpdateTask(ctx: AppContext, state: AppState, { intervalHours = UPDATE_INTERVAL_HOURS } = {}): SchedulerResult {
@@ -74,7 +165,7 @@ export function ensureUpdateTask(ctx: AppContext, state: AppState, { intervalHou
 export function cleanupStaging(layout: AppLayout): number {
   let removed = 0;
   // Deployment owns deploy-* and deploy.* directories, including rollback copies.
-  const dirs = [layout.stagingDir, layout.managedRoot, layout.binDir, layout.credsDir];
+  const dirs = [layout.stagingDir, layout.backupsDir, layout.managedRoot, layout.binDir, layout.credsDir];
   for (const dir of dirs) checkLayoutDirectory(layout, dir);
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
@@ -83,15 +174,20 @@ export function cleanupStaging(layout: AppLayout): number {
       const file = path.join(dir, name);
       if (dir === layout.stagingDir) {
         if (!item.isDirectory() || item.isSymbolicLink()) continue;
-        if (!/^(?:(?:codex|pi|opencode|claude)-v?\d+\.\d+\.\d+(?:\+[\w.-]+)?-\d{13}-\d+|agy-install-\d{13})$/.test(name)) continue;
+        if (!/^(?:(?:codex|pi|opencode|claude(?:-swap)?)-v?\d+\.\d+\.\d+(?:\+[\w.-]+)?-\d{13}-\d+|agy-install-\d{13})$/.test(name)) continue;
         fs.rmSync(file, { recursive: true });
+      } else if (dir === layout.backupsDir) {
+        if (!item.isDirectory() || item.isSymbolicLink()) continue;
+        if (!/^(?:codex|pi|opencode|claude-entry)-.+$/.test(name)) continue;
+        if (fs.readdirSync(file).length > 0) continue;
+        fs.rmdirSync(file);
       } else {
         if (!item.isFile() && !item.isSymbolicLink()) continue;
-        const match = /^(.+)\.(?:tmp|rollback)-\d+-\d+$/.exec(name);
+        const match = /^(.+)\.(?:tmp|rollback|expected)-\d+-\d+$/.exec(name);
         if (!match) continue;
         const target = path.join(dir, match[1]);
-        if (target !== layout.stateFile && target !== layout.credentialFile() &&
-            target !== path.join(layout.credsDir, 'deepseek.cred') &&
+        const isCredTarget = dir === layout.credsDir && /\.(?:cred|dpapi)$/.test(match[1]);
+        if (target !== layout.stateFile && !isCredTarget &&
             !['agx', ...ADAPTERS.map(a => a.name)].some(tool => layout.managedBinVariants(tool).includes(target)) &&
             !(dir === layout.binDir && adapterByName(match[1]))) continue;
         fs.unlinkSync(file);
@@ -102,23 +198,25 @@ export function cleanupStaging(layout: AppLayout): number {
   return removed;
 }
 
-export async function deployAll(ctx: AppContext, state: AppState, opts: InstallOptions = {}) {
-  const enabled = ADAPTERS.filter((a) => !state.tools?.[a.name]?.disabled);
-  let results: ToolActionResult[];
-  if (opts.dryRun) {
-    // Metadata-only probes are read-only, so fan them out concurrently.
-    results = await Promise.all(enabled.map((a) => installOrUpdateTool(a.name, ctx, state, opts)));
-  } else {
-    ensureRootDirs(ctx.layout);
-    cleanupStaging(ctx.layout);
-    results = [];
-    for (const adapter of enabled) {
-      results.push(await installOrUpdateTool(adapter.name, ctx, state, opts));
-      saveState(ctx.layout, state);
-    }
-    ensureLaunchers(ctx, state);
-    ctx.platform.profile.ensurePath();
+export async function runInstallers(ctx: AppContext, state: AppState, adapters: ToolAdapter[], opts: InstallOptions) {
+  checkLaunchers(ctx, state, adapters.map(adapter => adapter.name));
+  const run = (adapter: ToolAdapter) => runInstaller(adapter, ctx, state, opts);
+  if (opts.dryRun) return Promise.all(adapters.map(run));
+  ensureRootDirs(ctx.layout);
+  cleanupStaging(ctx.layout);
+  const results: ToolActionResult[] = [];
+  for (const adapter of adapters) {
+    results.push(await run(adapter));
+    saveState(ctx.layout, state);
   }
+  ensureLaunchers(ctx, state);
+  return results;
+}
+
+export async function deployAll(ctx: AppContext, state: AppState, opts: InstallOptions = {}) {
+  const enabled = ADAPTERS.filter(a => !isToolDisabled(state.tools[a.name]));
+  const results = await runInstallers(ctx, state, enabled, opts);
+  if (!opts.dryRun) ctx.platform.profile.ensurePath();
   const task: SchedulerResult = (opts.noSchedule || opts.dryRun)
     ? { ok: true, type: 'skipped', action: 'Skipped', detail: opts.dryRun ? 'Dry run — schedule unchanged' : 'Skipped by --no-schedule' }
     : ensureUpdateTask(ctx, state, { intervalHours: state.updateIntervalHours || UPDATE_INTERVAL_HOURS });
@@ -130,31 +228,20 @@ export async function updateTools(ctx: AppContext, toolNames: string[] = [], opt
   const state = loadState(ctx.layout);
   const targets = toolNames.length ? toolNames : ADAPTERS.map((a) => a.name);
   const skipped: ToolActionResult[] = [];
-  const active: string[] = [];
+  const active: ToolAdapter[] = [];
   for (const name of targets) {
     const adapter = adapterByName(name);
     const rec = state.tools?.[name];
-    if (!adapter || rec?.disabled || !rec?.installed || adapter.kind === 'native') {
-      if (toolNames.length) skipped.push({ tool: name, action: 'Skipped', ok: true, detail: rec?.disabled || !rec?.installed ? 'Not managed. Use agx install to opt in.' : 'Vendor managed' });
+    if (!adapter || !isToolManaged(rec) || adapter.kind === 'native') {
+      const detail = rec?.removalPending ? `Removal pending. Retry agx remove ${name}`
+        : !isToolManaged(rec) ? 'Not managed. Use agx install to opt in.' : 'Vendor managed';
+      if (toolNames.length) skipped.push({ tool: name, action: 'Skipped', ok: true, detail });
     } else {
-      active.push(name);
+      active.push(adapter);
     }
   }
-  let results: ToolActionResult[];
-  if (opts.dryRun) {
-    results = [...skipped, ...(await Promise.all(active.map((name) => installOrUpdateTool(name, ctx, state, opts))))];
-  } else {
-    ensureRootDirs(ctx.layout);
-    cleanupStaging(ctx.layout);
-    results = [...skipped];
-    for (const name of active) {
-      results.push(await installOrUpdateTool(name, ctx, state, opts));
-      saveState(ctx.layout, state);
-    }
-    ensureLaunchers(ctx, state);
-    saveState(ctx.layout, state);
-  }
-  return { results, state };
+  const results = await runInstallers(ctx, state, active, opts);
+  return { results: [...skipped, ...results], state };
 }
 
 export function removeTool(ctx: AppContext, toolName: string, { dryRun = false } = {}) {
@@ -162,14 +249,11 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   if (!adapter) throw new Error(`Unknown tool: ${toolName}`);
   const { layout, platform } = ctx;
   const state = loadState(layout);
-  checkLayoutDirectory(layout, layout.binDir);
-  const nativePath = (adapter.kind === 'native' || adapter.kind === 'official') ? adapter.findVendorEntry?.(layout) || null : null;
-  const ownedEntries = layout.managedBinVariants(adapter.name).filter((entry) =>
-    Boolean(assertManagedLauncher(entry, { isNative: adapter.kind === 'native' && layout.platform !== 'win32', expectedTarget: nativePath })),
-  );
+  const nativePath = adapter.findVendorEntry?.(layout) || null;
+  const ownedEntries = checkToolLaunchers(layout, adapter);
   const pkg = adapter.legacyPkg || adapter.pkg || null;
+  const prefix = pkg && inspectManagedPrefix(layout, adapter.name, pkg);
   if (dryRun) {
-    const prefix = pkg && inspectManagedPrefix(layout, adapter.name, pkg);
     const actions = [
       prefix && prefix.installed && `would uninstall npm package ${pkg}`,
       ownedEntries.length && `would remove launcher ${ownedEntries.join(', ')}`,
@@ -178,29 +262,59 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
     ].filter(Boolean).join(', ');
     return { tool: adapter.name, action: 'Would remove', vendorKept: Boolean(nativePath), detail: actions };
   }
+  // Commit the opt-out first. An interrupted uninstall must never trigger a repair.
+  const prev = state.tools[toolName];
+  state.tools[toolName] = {
+    ...prev, managed: false, disabled: true, removalPending: true,
+    lastResult: 'Removal pending', lastUpdateAt: nowIso(),
+  };
+  saveState(layout, state);
   const removed = pkg ? uninstallManagedNpmPackage(layout, platform, adapter.name, pkg) : false;
-  for (const entry of ownedEntries) fs.unlinkSync(entry);
+  for (const entry of checkToolLaunchers(layout, adapter)) fs.unlinkSync(entry);
   const detail = [removed && `npm uninstalled ${pkg}`, ownedEntries.length && 'removed the managed launcher', nativePath && `native installation retained at ${nativePath}`, 'user data preserved'].filter(Boolean).join(', ');
   const result = { tool: adapter.name, action: removed ? 'Uninstalled' : ownedEntries.length ? 'Unbound' : 'Not managed', vendorKept: Boolean(nativePath), detail };
-  state.tools[toolName] = { disabled: true, installed: result.vendorKept, bound: false, lastResult: result.action, lastUpdateAt: nowIso() };
+  const keptOwnership = prev?.managedVersion
+    ? {
+        managedVersion: prev.managedVersion,
+        ...(prev.reusedRelease ? { reusedRelease: true } : {}),
+        ...(prev.managedSha256 ? { managedSha256: prev.managedSha256 } : {}),
+      }
+    : {};
+  state.tools[toolName] = {
+    ...keptOwnership,
+    ...(prev?.pendingCleanup?.length ? { pendingCleanup: prev.pendingCleanup } : {}),
+    managed: false,
+    disabled: true,
+    installed: result.vendorKept,
+    ...(result.vendorKept && prev?.version ? { version: prev.version } : {}),
+    bound: false,
+    lastResult: result.action,
+    lastUpdateAt: nowIso(),
+  };
   saveState(layout, state);
   appendLog(layout, `${toolName}: ${result.action} (${result.detail})`);
   return result;
 }
 
-export function modelStatusForTool(toolName: string, state?: Partial<AppState> | null, ctx: AppContext | null = null): string {
+export function modelStatusForTool(toolName: string, state?: Partial<AppState> | null, hasKey?: boolean): string {
   if (toolName === 'agy') return 'Uses vendor authentication. Run agy login to sign in.';
   const provider = providerById(state?.provider);
   if (!provider || !provider.requiresCredential) return 'No managed provider configured (pure CLI management mode).';
   const model = state?.defaultModel || provider.defaultModel || DEFAULT_MODEL;
   const effort = state?.reasoningEffort || provider.defaultEffort || DEFAULT_EFFORT;
-  const v = state?.tools?.[toolName]?.verification;
-  if (v?.status === 'passed') return `Connected (reported model: ${v.model || 'unknown'}, reported effort: ${v.effort || 'unknown'})`;
-  if (v?.status === 'failed') return `Failed: ${v.detail || 'unknown error'} (configured: ${model} / ${effort})`;
-  if (!ctx) return `Unverified (configured: ${model} / ${effort}, credential not checked)`;
-  let hasKey = false;
-  try { hasKey = Boolean(ctx.platform.credentials.read(provider.id)); } catch { /* ignore */ }
-  return `Unverified (configured: ${model} / ${effort}, reason: ${hasKey ? 'no model test recorded' : `${provider.title} key not configured`})`;
+  if (hasKey === false) return `Unverified (configured: ${model} / ${effort}, ${provider.title} key unavailable)`;
+  const saved = state?.tools?.[toolName]?.verification;
+  const v = saved?.provider === provider.id && saved.configuredModel === model &&
+    saved.configuredEffort === effort ? saved : null;
+  if (v?.status === 'passed') {
+    const describe = (field: string, reported: string | null, configured: string) =>
+      reported ? `reported ${field}: ${reported}` : `configured ${field}: ${configured}`;
+    const status = hasKey ? 'Connected' : 'Last check passed';
+    return `${status} (${describe('model', v.model, model)}, ${describe('effort', v.effort, effort)})`;
+  }
+  if (v?.status === 'failed') return `${hasKey ? 'Failed' : 'Last check failed'}: ${v.detail || 'unknown error'} (configured: ${model} / ${effort})`;
+  const reason = hasKey ? 'no model test recorded' : 'credential not checked';
+  return `Unverified (configured: ${model} / ${effort}, ${reason})`;
 }
 
 export async function verifyOneTool(adapter: ToolAdapter, ctx: AppContext, opts: { args?: string[]; timeout?: number } = {}): Promise<VerifyResult> {
@@ -211,7 +325,7 @@ export async function verifyOneTool(adapter: ToolAdapter, ctx: AppContext, opts:
     const r = await execAsync(ctx.layout.managedBin(adapter.name), opts.args || plan.args, { cwd, env: { ...cleanSecretEnv(ctx.layout.env), AGX_VERIFY_NO_TOOLS: '1' }, timeout: opts.timeout ?? 120_000 });
     const parsed = adapter.parseVerifyOutput(r.stdout);
     const combined = sanitizeDetail(`${r.stderr || ''}\n${r.stdout || ''}`);
-    if (!r.ok || !parsed.ok) return { tool: adapter.name, ok: false, detail: (parsed.ok ? r.error : parsed.detail) || combined.slice(0, 300) || 'No valid response', model: DEFAULT_MODEL, effort: r.ok ? null : DEFAULT_EFFORT };
+    if (!r.ok || !parsed.ok) return { tool: adapter.name, ok: false, detail: (parsed.ok ? r.error : parsed.detail) || combined.slice(0, 300) || 'No valid response' };
     return { tool: adapter.name, ok: true, model: parsed.model || null, effort: parsed.effort || null, detail: `Response: ${sanitizeDetail(parsed.text || 'OK').slice(0, 100)}` };
   } finally {
     try { plan.cleanup?.(); } catch { /* ignore */ }
@@ -222,12 +336,16 @@ export async function verifyOneTool(adapter: ToolAdapter, ctx: AppContext, opts:
 export async function verifyAllTools(ctx: AppContext, state: AppState): Promise<VerifyResult[]> {
   const results: VerifyResult[] = [];
   for (const adapter of ADAPTERS) {
-    if (adapter.kind === 'native' || state.tools?.[adapter.name]?.disabled) continue;
+    if (adapter.kind === 'native' || isToolDisabled(state.tools[adapter.name])) continue;
     const r = await verifyOneTool(adapter, ctx);
     results.push(r);
     state.tools[adapter.name] = {
       ...(state.tools[adapter.name] || {}),
-      verification: { status: r.ok ? 'passed' : 'failed', model: r.ok ? (r.model ?? null) : null, effort: r.ok ? (r.effort ?? null) : null, detail: r.ok ? 'Connected' : 'CLI connectivity test failed', at: nowIso() },
+      verification: {
+        provider: state.provider, configuredModel: state.defaultModel, configuredEffort: state.reasoningEffort,
+        status: r.ok ? 'passed' : 'failed', model: r.ok ? (r.model ?? null) : null,
+        effort: r.ok ? (r.effort ?? null) : null, detail: r.ok ? 'Connected' : 'CLI connectivity test failed', at: nowIso(),
+      },
     };
     saveState(ctx.layout, state);
   }
@@ -245,13 +363,15 @@ export function buildInfo(ctx: AppContext, toolName: string, opts: { state?: Par
   const status = adapter.inspect(layout, { inspectOnly: true, fallbackVersion: state.tools?.[adapter.name]?.version });
   const managedEntry = layout.managedBin(adapter.name);
   const st = statPath(managedEntry);
-  const updater = state.tools?.[adapter.name]?.disabled ? 'Disabled'
+  const removalPending = Boolean(state.tools?.[adapter.name]?.removalPending);
+  const updater = removalPending ? `Removal pending. Retry agx remove ${adapter.name}`
+    : isToolDisabled(state.tools?.[adapter.name]) ? 'Disabled'
     : adapter.kind === 'native' ? `Vendor managed (${adapter.name} update / automatic updates)`
-    : !state.tools?.[adapter.name]?.installed ? 'Not managed'
+    : !isToolManaged(state.tools?.[adapter.name]) ? 'Not managed'
     : state.updateTask?.detail || 'No schedule recorded';
   return {
     tool: adapter.name, name: adapter.title, version: status.version, installed: status.installed,
-    healthy: status.healthy, bound: status.bound, source: status.source, updater, managedEntry,
+    managed: isToolManaged(state.tools?.[adapter.name]), healthy: status.healthy, bound: status.bound, source: status.source, updater, managedEntry, removalPending,
     managedEntryStatus: st.exists ? (st.symlink ? `link -> ${st.symlink}` : 'file') : 'missing',
     program: status.program || adapter.fallbackProgram?.(layout) || null,
     installDir: adapter.installDir(layout),
@@ -294,13 +414,14 @@ export function buildList(ctx: AppContext, opts: { state?: Partial<AppState>; pa
     let status = adapter.kind !== 'npm'
       ? (!st.installed ? 'Not installed' : !st.bound ? 'Installed (unbound)' : st.healthy ? 'Installed' : 'Installed (unhealthy)')
       : (!st.installed ? 'Not installed' : st.healthy ? 'Installed' : 'Installed (unhealthy)');
-    if (ts.disabled) status = st.installed ? 'Unbound' : 'Removed';
+    if (ts.removalPending) status = 'Removal pending';
+    else if (isToolDisabled(ts)) status = st.installed ? 'Unbound' : 'Removed';
     if (conflicts.length) status += ' (PATH conflict)';
-    const lastResult = adapter.kind === 'native' && !ts.disabled ? 'Vendor updates'
+    const lastResult = adapter.kind === 'native' && !isToolDisabled(ts) ? 'Vendor updates'
       : ts.lastUpdateAt && ts.lastResult ? `${ts.lastResult} (${ts.lastUpdateAt})` : ts.lastResult || 'Not checked';
     return {
       tool: adapter.name, name: adapter.title, version: st.installed ? st.version : null, status,
-      installed: st.installed, healthy: st.healthy, lastResult, conflicts: conflicts.map((c) => c.path),
+      removalPending: Boolean(ts.removalPending), managed: isToolManaged(ts), installed: st.installed, healthy: st.healthy, lastResult, conflicts: conflicts.map((c) => c.path),
       ...(opts.paths ? {
         paths: adapter.describePaths(layout, opts.cwd || process.cwd()).map((e) => ({
           category: e.category, label: e.label, path: e.path, source: e.source, exists: e.exists,

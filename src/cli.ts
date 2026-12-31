@@ -1,20 +1,18 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import path from 'node:path';
 import process from 'node:process';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import type { AppContext, ProviderProfile } from './core/contracts.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './core/paths.js';
-import { appendLog, ensureRootDirs, loadState, saveState } from './core/state.js';
+import { appendLog, loadState, saveState } from './core/state.js';
 import { LockBusyError, withLock } from './core/lock.js';
 import { nowIso } from './core/system.js';
-import { NoSecureStoreError } from './platform/index.js';
 import { adapterByName, findConflictEntries, listAdapterNames } from './adapters/index.js';
 import { listProviderIds, providerById } from './providers.js';
 import {
-  buildDoctor, buildInfo, buildList, createContext, deployAll, ensureLaunchers,
-  installOrUpdateTool, modelStatusForTool, removeTool, renderDoctor, renderInfo,
-  renderList, updateTools, verifyAllTools,
+  buildDoctor, buildInfo, buildList, configureProvider, createContext, deployAll,
+  modelStatusForTool, removeCredential, removeTool, renderDoctor, renderInfo,
+  renderList, runInstallers, saveValidatedCredential, updateTools, verifyAllTools,
 } from './services.js';
 
 const HELP = `agx — manage local coding assistants
@@ -95,19 +93,23 @@ async function promptKey(ctx: AppContext, provider: ProviderProfile, hasExisting
     process.stdout.write(`Checking the key and model with ${provider.title}...\n`);
     const v = await provider.validateCredential(key);
     if (!v.ok) { process.stdout.write(`${v.message}\nThe stored key is unchanged. Retry or press Ctrl+C.\n`); continue; }
-    try { ctx.platform.credentials.save(key, provider.id); }
-    catch (err) {
-      process.stdout.write(`Key validated, but secure storage failed: ${err instanceof NoSecureStoreError ? err.message : (err as Error).message}\n`);
+    // Prompt and validate before taking the same lock used by scheduled updates.
+    try {
+      await saveValidatedCredential(ctx, provider.id, key, {
+        at: nowIso(), ok: true, provider: provider.id, model: v.model || provider.defaultModel,
+        effort: provider.defaultEffort, reasoning: Boolean(v.reasoning), responseModel: v.responseModel || v.model || null,
+      });
+    } catch (err) {
+      process.stdout.write(`Key validated, but setup failed: ${err instanceof Error ? err.message : String(err)}\n`);
       return { cancelled: false, changed: false, available: false, saveFailed: true };
     }
-    const state = loadState(ctx.layout);
-    state.provider = provider.id;
-    state.keyValidation = { at: nowIso(), ok: true, provider: provider.id, model: v.model || provider.defaultModel, effort: provider.defaultEffort, reasoning: Boolean(v.reasoning), responseModel: v.responseModel || v.model || null };
-    saveState(ctx.layout, state);
     process.stdout.write(`Key saved securely (model: ${v.model || provider.defaultModel}, effort: ${provider.defaultEffort}).\n`);
     return { cancelled: false, changed: true, available: true, saveFailed: false };
   }
 }
+
+// A single npm install can take up to 20 minutes. Scheduled runs still skip a busy lock.
+const INSTALL_WAIT_MS = 25 * 60_000;
 
 async function runLocked(ctx: AppContext, waitMs: number, dryRun: boolean, fn: () => Promise<void>, onBusy?: () => void) {
   if (dryRun) return fn();
@@ -146,27 +148,31 @@ async function runCli(argv = process.argv.slice(2)) {
     const provider = providerById((values.provider as string | undefined) || DEFAULT_PROVIDER);
     if (!provider) fail(`Unknown provider: ${values.provider} (available: ${listProviderIds().join(', ')})`, 2);
     process.stdout.write(`${provider.requiresCredential ? `Default provider: ${provider.id} (${provider.defaultModel}, effort: ${provider.defaultEffort})` : 'Provider: none (managing CLI installations only)'}\nUpdate interval: ${UPDATE_INTERVAL_HOURS} hours\nSetup checks enabled tools and keeps vendor settings and user data.\n\n`);
-    let existing = false;
-    if (provider.requiresCredential && !values['no-key'] && !values['dry-run']) try { existing = Boolean(ctx.platform.credentials.read(provider.id)); } catch (e) { console.error(`Credential lookup failed: ${(e as Error).message}`); }
-    let keyRes = { cancelled: false, changed: false, available: existing, saveFailed: false };
-    if (provider.requiresCredential && !values['no-key'] && !values['dry-run']) {
-      if (process.stdin.isTTY && process.stdout.isTTY && ctx.platform.credentials.status().available) {
-        keyRes = await promptKey(ctx, provider, existing);
-        if (keyRes.cancelled) process.exit(130);
+    const checkKey = provider.requiresCredential && !values['no-key'] && !values['dry-run'];
+    const storage = checkKey ? ctx.platform.credentials.status() : null;
+    let keyRes = { cancelled: false, changed: false, available: false, saveFailed: false };
+    if (storage) {
+      if (!storage.available) {
+        console.error(`Skipping key setup. ${storage.detail}`);
+        keyRes.saveFailed = true;
       } else {
-        console.log(existing ? 'Using the saved key.' : 'Skipping key setup. Run agx init in a terminal with secure storage.');
+        try { keyRes.available = Boolean(ctx.platform.credentials.read(provider.id)); }
+        catch (e) {
+          console.error(`Credential lookup failed: ${(e as Error).message}`);
+          keyRes.saveFailed = true;
+        }
+        if (!keyRes.saveFailed && process.stdin.isTTY && process.stdout.isTTY) {
+          keyRes = await promptKey(ctx, provider, keyRes.available);
+          if (keyRes.cancelled) process.exit(130);
+        } else if (!keyRes.saveFailed) {
+          console.log(keyRes.available ? 'Using the saved key.' : 'Skipping key setup. Run agx init in an interactive terminal.');
+        }
       }
     }
-    await runLocked(ctx, 60_000, Boolean(values['dry-run']), async () => {
+    await runLocked(ctx, INSTALL_WAIT_MS, Boolean(values['dry-run']), async () => {
       const state = loadState(ctx.layout);
-      state.provider = provider.id;
-      state.defaultModel = provider.defaultModel || DEFAULT_MODEL;
-      state.reasoningEffort = provider.defaultEffort || DEFAULT_EFFORT;
+      configureProvider(state, provider.id, provider.defaultModel || DEFAULT_MODEL, provider.defaultEffort || DEFAULT_EFFORT);
       state.updateIntervalHours = UPDATE_INTERVAL_HOURS;
-      if (!values['dry-run']) {
-        ensureRootDirs(ctx.layout);
-        saveState(ctx.layout, state);
-      }
       const deploy = await deployAll(ctx, state, { dryRun: Boolean(values['dry-run']), noSchedule: Boolean(values['no-schedule']) });
       let verified = true;
       if (!values['dry-run'] && provider.requiresCredential && keyRes.changed && keyRes.available) {
@@ -177,11 +183,11 @@ async function runCli(argv = process.argv.slice(2)) {
       console.log('\nDeployment');
       for (const r of deploy.results) {
         const a = adapterByName(r.tool)!;
-        console.log(`  ${a.title.padEnd(12)} ${r.action} ${r.version || ''}${r.detail ? ` — ${r.detail}` : ''}\n    Model: ${modelStatusForTool(a.name, state, values['dry-run'] || values['no-key'] ? null : ctx)}`);
+        console.log(`  ${a.title.padEnd(12)} ${r.action} ${r.version || ''}${r.detail ? ` — ${r.detail}` : ''}\n    Model: ${modelStatusForTool(a.name, state, storage ? keyRes.available : undefined)}`);
         const conflicts = findConflictEntries(a, ctx.layout);
         if (conflicts.length) console.log('    Other entries retained:', conflicts.map((c) => c.path).join(', '));
       }
-      console.log(`\nAutomatic updates: ${deploy.task.detail}\nCredential storage: ${values['dry-run'] || values['no-key'] ? 'Not checked' : ctx.platform.credentials.status().detail}`);
+      console.log(`\nAutomatic updates: ${deploy.task.detail}\nCredential storage: ${storage?.detail || 'Not checked'}`);
       process.exitCode = deploy.results.every((r) => r.ok) && deploy.task.ok && !keyRes.saveFailed && verified ? 0 : 1;
     });
     return;
@@ -191,10 +197,9 @@ async function runCli(argv = process.argv.slice(2)) {
     const { values, positionals } = parse(rest, { 'dry-run': { type: 'boolean' } });
     if (positionals.length !== 1) fail('Usage: agx install <tool> [--dry-run]', 2);
     const adapter = mustAdapter(positionals[0]);
-    await runLocked(ctx, 60_000, Boolean(values['dry-run']), async () => {
+    await runLocked(ctx, INSTALL_WAIT_MS, Boolean(values['dry-run']), async () => {
       const state = loadState(ctx.layout);
-      const r = await installOrUpdateTool(adapter.name, ctx, state, { dryRun: Boolean(values['dry-run']) });
-      if (!values['dry-run']) { if (r.ok) state.tools[adapter.name].disabled = false; saveState(ctx.layout, state); ensureLaunchers(ctx, state); }
+      const [r] = await runInstallers(ctx, state, [adapter], { dryRun: Boolean(values['dry-run']) });
       process.stdout.write(`${adapter.title}: ${r.action}${r.version ? ` ${r.version}` : ''}${r.detail ? ` (${r.detail})` : ''}\n`);
       if (!r.ok) process.exitCode = 1;
     });
@@ -206,7 +211,7 @@ async function runCli(argv = process.argv.slice(2)) {
     if (positionals.length > 1) fail('Usage: agx update [tool] [--dry-run]', 2);
     if (positionals.length === 1) mustAdapter(positionals[0]);
     const scheduled = Boolean(values.scheduled);
-    await runLocked(ctx, scheduled ? 0 : 60_000, Boolean(values['dry-run']), async () => {
+    await runLocked(ctx, scheduled ? 0 : INSTALL_WAIT_MS, Boolean(values['dry-run']), async () => {
       const { results } = await updateTools(ctx, positionals, { scheduled, dryRun: Boolean(values['dry-run']) });
       for (const r of results) {
         const line = `${adapterByName(r.tool)?.title || r.tool}: ${r.action}${r.version ? ` ${r.version}` : ''}${r.detail ? ` (${r.detail})` : ''}`;
@@ -237,6 +242,11 @@ async function runCli(argv = process.argv.slice(2)) {
     if (!provider || !provider.requiresCredential) fail(`Provider does not use stored credentials: ${pid}`, 2);
     if (sub === 'status') {
       const store = ctx.platform.credentials.status();
+      if (!store.available) {
+        process.stdout.write(`Provider: ${provider.id}\nStore: ${store.detail}\nStatus: unavailable\n`);
+        process.exitCode = 1;
+        return;
+      }
       try {
         const stored = ctx.platform.credentials.read(provider.id);
         process.stdout.write(`Provider: ${provider.id}\nStore: ${store.detail}\nLocation: ${ctx.platform.credentials.displayLocation(provider.id)}\nKey: ${stored?.key ? `present (${stored.backend})` : 'not set'}\n`);
@@ -248,9 +258,13 @@ async function runCli(argv = process.argv.slice(2)) {
     }
     if (!ctx.platform.capabilities.credentials) fail(`Credential management is not supported on ${ctx.platform.name}.`, 2);
     if (sub === 'remove') {
-      process.stdout.write(ctx.platform.credentials.remove(provider.id) ? `Removed stored ${provider.title} credential.\n` : `No stored ${provider.title} credential found.\n`);
+      const { result, stateWarning } = await removeCredential(ctx, provider.id);
+      process.stdout.write(result ? `Removed stored ${provider.title} credential.\n` : `No stored ${provider.title} credential found.\n`);
+      if (stateWarning) process.stderr.write(`Warning: credential metadata not cleared (${stateWarning})\n`);
       return;
     }
+    const storage = ctx.platform.credentials.status();
+    if (!storage.available) fail(storage.detail);
     if (!process.stdin.isTTY || !process.stdout.isTTY) fail('Interactive terminal required to enter an API key.', 2);
     const res = await promptKey(ctx, provider, Boolean(ctx.platform.credentials.read(provider.id)));
     if (res.cancelled) process.exit(130);

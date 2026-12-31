@@ -22,9 +22,7 @@ export function createLayout({
   env = process.env,
   platform = process.platform,
 }: LayoutOptions = {}): AppLayout {
-  const root = env.AGX_HOME
-    ? path.resolve(env.AGX_HOME)
-    : path.join(home, '.agx');
+  const root = path.join(home, '.agx');
 
   const bin = path.join(root, 'bin');
   const lib = path.join(root, 'lib');

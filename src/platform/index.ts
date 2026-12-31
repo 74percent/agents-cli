@@ -1,6 +1,7 @@
 import type { AppLayout, PlatformDriver } from '../core/contracts.js';
 import { getLayout } from '../core/paths.js';
-import { createLinuxPlatform, NoSecureStoreError } from './linux.js';
+import { createLinuxPlatform } from './linux.js';
+import { NoSecureStoreError } from '../core/system.js';
 import { createDarwinPlatform } from './darwin.js';
 import { createWin32Platform } from './win32.js';
 

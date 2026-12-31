@@ -9,7 +9,7 @@ import {
   inspectManagedPrefix, isPrerelease, isValidVersion, nowIso, runVersionCheck,
   safeRm, semverCompare, shortOutput,
 } from '../core/system.js';
-import { checkInUseDeferred, recordInstallFailure, recordNetworkFailure } from './common.js';
+import { checkInUseDeferred, recordInstallFailure, recordNetworkFailure, replaceInstallation } from './common.js';
 
 interface NpmMeta {
   name?: string;
@@ -56,30 +56,21 @@ export function uninstallManagedNpmPackage(layout: AppLayout, platform: Platform
 
 function swapStaging(layout: AppLayout, adapter: ToolAdapter, stagingPath: string, version: string, oldVersion: string | null): string {
   const dest = layout.appDir(adapter.name);
-  const backup = path.join(layout.backupsDir, `${adapter.name}-${oldVersion || 'old'}-${Date.now()}`);
-  let movedOld = false;
   inspectManagedPrefix(layout, adapter.name, adapter.pkg!);
   if (fs.existsSync(dest)) {
     const allowed = new Set(['package.json', 'package-lock.json', 'node_modules', '.npm-cache']);
     if (fs.readdirSync(dest).some((f) => !allowed.has(f))) throw new Error(`Unexpected files in ${dest}. Move them before updating.`);
-    fs.mkdirSync(layout.backupsDir, { recursive: true, mode: 0o700 });
-    fs.renameSync(dest, backup);
-    movedOld = true;
   }
-  try {
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.renameSync(stagingPath, dest);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.mkdirSync(layout.backupsDir, { recursive: true, mode: 0o700 });
+  const prefix = path.join(layout.backupsDir, `${adapter.name}-${oldVersion || 'old'}-`);
+  replaceInstallation(stagingPath, dest, prefix, () => {
     const check = runVersionCheck(adapter.resolveBin(layout), adapter.versionArgs);
     if (!check.ok || !check.version || semverCompare(check.version, version) !== 0) {
       throw new Error(`Post-install check failed: ${check.error || check.version || 'mismatch'}`);
     }
-    if (movedOld) safeRm(backup);
-    return check.version || version;
-  } catch (err) {
-    safeRm(dest);
-    if (movedOld && fs.existsSync(backup)) try { fs.renameSync(backup, dest); } catch { /* ignore */ }
-    throw err;
-  }
+  });
+  return version;
 }
 
 export async function installOrUpdateNpm(adapter: ToolAdapter, ctx: AppContext & { state: AppState }, opts: InstallOptions = {}): Promise<ToolActionResult> {
@@ -127,10 +118,10 @@ export async function installOrUpdateNpm(adapter: ToolAdapter, ctx: AppContext &
   if (opts.dryRun) {
     return { tool: adapter.name, ok: true, action: current.installed ? 'Would update' : 'Would install', version: latest, detail: `${current.version || 'not installed'} → ${latest}` };
   }
-  if (current.installed) {
-    const deferred = checkInUseDeferred(layout, platform, state, adapter.name, [layout.appDir(adapter.name)], current);
-    if (deferred) return deferred;
-  }
+  const dir = layout.appDir(adapter.name);
+  const checkBusy = () => fs.existsSync(dir) && checkInUseDeferred(layout, platform, state, adapter.name, [dir], current);
+  const busy = checkBusy();
+  if (busy) return busy;
 
   const staging = path.join(layout.stagingDir, `${adapter.name}-${latest}-${Date.now()}-${process.pid}`);
   fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
@@ -159,13 +150,16 @@ export async function installOrUpdateNpm(adapter: ToolAdapter, ctx: AppContext &
     }
     // The staging directory becomes the live prefix. Keep the download cache out of it.
     fs.rmSync(path.join(staging, '.npm-cache'), { recursive: true, force: true });
+    const deferred = checkBusy();
+    if (deferred) return deferred;
     const finalVer = swapStaging(layout, adapter, staging, latest, current.version);
     const action = !current.installed ? 'Installed' : current.version === latest ? 'Reinstalled' : 'Updated';
     recordToolState(state, adapter.name, { installed: true, version: finalVer, source: current.source, pkg, lastResult: action, lastError: null, installedAt: current.installed ? state.tools?.[adapter.name]?.installedAt : nowIso() });
     appendLog(layout, `${adapter.name} ${action}: ${current.version || 'none'} -> ${finalVer}`);
     return { tool: adapter.name, ok: true, action, version: finalVer, detail: `${current.version || 'not installed'} → ${finalVer}` };
   } catch (err) {
-    return recordInstallFailure(layout, state, adapter.name, current, err);
+    const actual = adapter.inspect(layout, { inspectOnly: true });
+    return recordInstallFailure(layout, state, adapter.name, actual, err);
   } finally {
     safeRm(staging);
   }

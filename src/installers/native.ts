@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import type { AppContext, AppState, InstallOptions, ToolActionResult, ToolAdapter } from '../core/contracts.js';
 import { httpRequest } from '../core/http.js';
 import { appendLog, recordToolState } from '../core/state.js';
-import { buildInstallEnv, findExecutable, safeRm, sanitizeDetail, shortOutput } from '../core/system.js';
+import { buildInstallEnv, findExecutable, isMuslLinux, safeRm, sanitizeDetail, shortOutput } from '../core/system.js';
 
 export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppContext & { state: AppState }, opts: InstallOptions = {}): Promise<ToolActionResult> {
   const { layout, platform, state } = ctx;
@@ -16,6 +16,15 @@ export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppC
     recordToolState(state, adapter.name, { installed: true, version: installed.version || null, source: installed.source, lastResult: 'Vendor managed (detected)' });
     if (!opts.dryRun && !opts.scheduled) appendLog(layout, `${adapter.name} reused, vendor managed: ${installed.version || 'unknown'}`);
     return { tool: adapter.name, ok: true, action: 'Reused', version: installed.version || null, detail: 'Native installation, vendor updates' };
+  }
+  if (!isWin && !opts.scriptPath) {
+    if (layout.platform === 'linux' && isMuslLinux()) {
+      return { tool: adapter.name, ok: false, action: 'Unsupported', detail: 'The agy installer requires glibc on Linux. Alpine (musl) is unsupported.' };
+    }
+    const missing = [];
+    if (!fs.existsSync('/bin/bash')) missing.push('bash');
+    if (!['curl', 'wget'].some(name => findExecutable(name, layout.env.PATH, layout.platform))) missing.push('curl or wget');
+    if (missing.length) return { tool: adapter.name, ok: false, action: 'Missing dependencies', detail: `Install ${missing.join(' and ')} before running agx install ${adapter.name}.` };
   }
   if (opts.dryRun) return { tool: adapter.name, ok: true, action: 'Would install', version: null, detail: `Run vendor installer (${url})` };
   if (!url || !['linux', 'darwin', 'win32'].includes(layout.platform)) {

@@ -133,7 +133,7 @@ export function findDbFiles(root: string | null | undefined, { maxDepth = 3 } = 
   return out.sort();
 }
 
-export function writeFileAtomic(file: string, content: string, mode = 0o644): void {
+export function writeFileAtomic(file: string, content: string | Buffer, mode = 0o644): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
   try {
@@ -207,16 +207,10 @@ export function checkManagedDirectories(dir: string, home: string): void {
   }
 }
 
-/** Validate against the configured installation root, including its own directory entry. */
+/** Check the root itself as well as each child directory before writing. */
 export function checkLayoutDirectory(layout: AppLayout, dir: string): void {
-  const root = layout.managedRoot;
-  const relative = path.relative(layout.home, root);
-  if (root === path.parse(root).root || !relative) {
-    throw new Error('Use a dedicated directory for AGX_HOME.');
-  }
-  const external = path.isAbsolute(relative) || relative.split(path.sep).includes('..');
-  checkManagedDirectories(root, external ? path.dirname(root) : layout.home);
-  checkManagedDirectories(dir, root);
+  checkManagedDirectories(layout.managedRoot, layout.home);
+  checkManagedDirectories(dir, layout.managedRoot);
 }
 
 export function inspectManagedPrefix(layout: AppLayout, toolName: string, pkg: string) {
@@ -224,6 +218,7 @@ export function inspectManagedPrefix(layout: AppLayout, toolName: string, pkg: s
   const modules = path.join(dir, 'node_modules');
   const packageDir = path.join(modules, ...pkg.split('/'));
   checkLayoutDirectory(layout, packageDir);
+  checkLayoutDirectory(layout, path.join(modules, '.bin'));
   const file = path.join(dir, 'package.json');
   if (!lstat(dir) || !fs.readdirSync(dir).length) return false as const;
   if (!lstat(file)?.isFile()) throw new Error(`Missing managed package manifest in ${dir}`);
@@ -243,7 +238,8 @@ export function inspectManagedPrefix(layout: AppLayout, toolName: string, pkg: s
   const deps = (['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const)
     .flatMap((k) => Object.keys(data[k] || {}));
   if (deps.some((d) => d !== pkg)) throw new Error('Unexpected packages in the managed prefix.');
-  return { dir, file, packageDir, modules, installed: deps.includes(pkg) || Boolean(lstat(packageDir)) };
+  const hasLauncher = ['', '.cmd', '.ps1'].some(ext => lstat(path.join(modules, '.bin', toolName + ext)));
+  return { dir, file, packageDir, modules, installed: deps.includes(pkg) || Boolean(lstat(packageDir)) || hasLauncher };
 }
 
 export function isOwnedWindowsLauncher(entryPath: string): boolean {
@@ -252,8 +248,8 @@ export function isOwnedWindowsLauncher(entryPath: string): boolean {
   try {
     const content = fs.readFileSync(entryPath, 'utf8');
     const lower = entryPath.toLowerCase();
-    if (lower.endsWith('.cmd') || lower.endsWith('.bat')) return content.includes(MANAGED_CMD_MARKER);
-    if (lower.endsWith('.ps1')) return content.startsWith(MANAGED_PS1_HEADER);
+    if (lower.endsWith('.cmd') || lower.endsWith('.bat')) return content.split(/\r?\n/, 2)[1] === MANAGED_CMD_MARKER;
+    if (lower.endsWith('.ps1')) return content.split(/\r?\n/, 1)[0] === MANAGED_PS1_HEADER;
     return false;
   } catch {
     return false;
@@ -292,6 +288,17 @@ export function assertManagedLauncher(
     : isNative ? isOwnedNativeSymlink(entryPath, expectedTarget) : isOwnedLauncherFile(entryPath);
   if (!owned) throw new Error(`Unrecognized launcher. Left intact: ${entryPath}`);
   return st;
+}
+
+export class NoSecureStoreError extends Error {
+  constructor(message?: string) {
+    super(message || 'No secure credential store available');
+    this.name = 'NoSecureStoreError';
+  }
+}
+
+export function isMuslLinux(): boolean {
+  return fs.existsSync('/lib/ld-musl-x86_64.so.1') || fs.existsSync('/lib/ld-musl-aarch64.so.1');
 }
 
 // --- Semver ---

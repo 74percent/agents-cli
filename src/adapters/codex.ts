@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ToolAdapter } from '../core/contracts.js';
 import { findDbFiles, parseJsonLines, pathEntry, sourceEnvOr, tomlValue } from '../core/system.js';
-import { anyConfigArg, firstNonFlag, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
+import { anyConfigArg, leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
   'login', 'logout', 'update', 'app', 'completion',
@@ -11,6 +11,7 @@ const MANAGEMENT_SUBCOMMANDS = new Set([
 
 interface CodexEvent {
   type?: string;
+  payload?: { model?: string; effort?: string };
   message?: string;
   error?: { message?: string };
   item?: { type?: string; text?: string; content?: Array<{ text?: string }> };
@@ -54,7 +55,7 @@ export const codexAdapter: ToolAdapter = {
 
   notes: () => [],
   isManagementCommand: (args) => {
-    const cmd = firstNonFlag(args);
+    const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },
   applyAntiAutoUpdateEnv: () => {},
@@ -95,11 +96,17 @@ export const codexAdapter: ToolAdapter = {
     let text = '';
     let failure: string | null = null;
     let sawTurnCompleted = false;
+    let model: string | null = null;
+    let effort: string | null = null;
     for (const ev of events) {
       const type = ev.type || '';
       if (type === 'error') failure = ev.message || 'Codex returned an error';
       if (type === 'turn.failed') failure = ev.error?.message || failure || 'Codex turn failed';
       if (type === 'turn.completed') sawTurnCompleted = true;
+      if (type === 'turn_context') {
+        if (typeof ev.payload?.model === 'string') model = ev.payload.model;
+        if (typeof ev.payload?.effort === 'string') effort = ev.payload.effort;
+      }
       if (type === 'item.completed' && ev.item) {
         if (typeof ev.item.text === 'string' && ev.item.type !== 'reasoning') text += ev.item.text;
         if (Array.isArray(ev.item.content)) {
@@ -113,6 +120,6 @@ export const codexAdapter: ToolAdapter = {
     if (!sawTurnCompleted || !text.trim()) {
       return { ok: false, detail: 'Codex did not return a completed turn' };
     }
-    return { ok: true, model: null, text: text.trim().slice(0, 200), effort: null };
+    return { ok: true, model, text: text.trim().slice(0, 200), effort };
   },
 };

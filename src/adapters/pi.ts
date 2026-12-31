@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ToolAdapter } from '../core/contracts.js';
 import { parseJsonLines, pathEntry, safeRm, sourceEnvOr } from '../core/system.js';
-import { firstNonFlag, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
+import { leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
   'install', 'remove', 'uninstall', 'update', 'list', 'config', 'auth', 'mcp',
@@ -68,7 +68,7 @@ export const piAdapter: ToolAdapter = {
   },
 
   isManagementCommand: (args) => {
-    const cmd = firstNonFlag(args);
+    const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },
 

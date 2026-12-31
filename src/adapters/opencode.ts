@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { ToolAdapter } from '../core/contracts.js';
 import { parseJsonLines, pathEntry, readJsonLoose, sourceEnvOr } from '../core/system.js';
-import { firstNonFlag, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
+import { leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
   'upgrade', 'update', 'uninstall', 'service', 'auth', 'debug', 'completion',
@@ -11,6 +11,7 @@ interface OpenCodeEvent {
   type?: string;
   error?: { message?: string; type?: string };
   part?: { text?: string };
+  properties?: { info?: { role?: string; modelID?: string; variant?: string } };
 }
 
 export const opencodeAdapter: ToolAdapter = {
@@ -67,7 +68,7 @@ export const opencodeAdapter: ToolAdapter = {
 
   notes: () => [],
   isManagementCommand: (args) => {
-    const cmd = firstNonFlag(args);
+    const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },
 
@@ -105,7 +106,14 @@ export const opencodeAdapter: ToolAdapter = {
   parseVerifyOutput(stdout) {
     const events = parseJsonLines<OpenCodeEvent>(stdout);
     let text = '';
+    let model: string | null = null;
+    let effort: string | null = null;
     for (const ev of events) {
+      const info = ev.properties?.info;
+      if (ev.type === 'message.updated' && info?.role === 'assistant') {
+        if (typeof info.modelID === 'string') model = info.modelID;
+        if (typeof info.variant === 'string') effort = info.variant;
+      }
       if (ev.type === 'error') {
         return { ok: false, detail: ev.error?.message || ev.error?.type || 'OpenCode returned an error' };
       }
@@ -114,6 +122,6 @@ export const opencodeAdapter: ToolAdapter = {
       }
     }
     if (!text.trim()) return { ok: false, detail: 'No assistant text' };
-    return { ok: true, model: null, text: text.trim(), effort: null };
+    return { ok: true, model, text: text.trim(), effort };
   },
 };

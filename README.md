@@ -17,8 +17,9 @@ node dist/cli.js info codex --json
 node dist/cli.js doctor
 ```
 
-Inspection reads filesystem metadata and package manifests only. It does not launch vendor
-binaries, contact a provider, or read vendor credential files.
+`list` and `info` inspect files and package manifests. `doctor` also checks the operating
+system's credential services. These commands do not launch vendor tools, contact a
+provider, or read vendor credentials.
 
 ## Deploy
 
@@ -28,9 +29,10 @@ binaries, contact a provider, or read vendor credential files.
 | macOS | `npm run deploy:macos` | `~/.agx/bin/agx` |
 | Windows | `npm run deploy:windows` | `%USERPROFILE%\.agx\bin\agx.cmd` |
 
-Set `AGX_HOME` to a dedicated directory to override `~/.agx`. Launchers and scheduled
-updates use the installation they belong to. Deployment stages dependencies before
-replacing the manager library and stops if it cannot identify the existing library.
+agx always uses `~/.agx` under the current user profile. Deployment, launchers and
+scheduled updates share this location. Vendor configuration and data stay in their
+original locations. Deployment stages dependencies and checks the existing library
+before replacing it.
 
 On first use, invoke the full entry path in the table with `init` to configure PATH.
 Open a new terminal to use the short command. `--dry-run` may contact release services
@@ -61,18 +63,54 @@ agx init --no-key --no-schedule
 | `agx auth <status\|set\|remove> [--provider <id>]` | Manage stored provider credentials |
 | `agx doctor [--json]` | Diagnose platform, Node.js, PATH conflicts, lock, backups, and scheduler |
 
+A managed tool stays enrolled if its binary disappears or a repair fails. The next
+scheduled update retries the repair. Use `agx remove <tool>` to opt out and
+`agx install <tool>` to re-enable it. The JSON output of `list` and `info` reports
+`managed` separately from `installed`. If removal is interrupted, `removalPending`
+remains true. Both `init` and automatic updates skip the tool until you retry
+`agx remove <tool>` or successfully run `agx install <tool>`.
+
+After a Claude upgrade, agx retries cleanup of busy older releases on later updates,
+including checks that reuse the current version. It only removes recorded files
+whose content still matches the expected checksum. A matching version file that
+predates the managed installation is reused and left in place during later upgrades.
+
 Tools: `pi`, `opencode`, `codex`, `claude`, `agy`. Providers: `deepseek`, `none`.
 Exit codes: `0` success, `1` operational failure, `2` invalid usage, `130` cancelled prompt.
 
+On Linux the agy installer requires glibc, Bash, and either curl or wget. On
+Alpine, agx reports that agy is unsupported and continues managing the other tools.
+
 ## Platform backends
 
-| Capability | Linux / WSL | macOS | Windows |
+| Capability | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| Credentials (no plaintext) | `secret-tool` → `systemd-creds` | macOS Keychain (`security -i`) | Windows DPAPI (`.dpapi`) |
+| Credentials (no plaintext) | Secret Service → `systemd-creds --user` | macOS Keychain (`security -i`) | Windows DPAPI (`.dpapi`) |
 | Launchers | `/bin/sh` + native symlink | `/bin/sh` + native symlink | `.cmd` + `.ps1` shims |
 | PATH setup | `.profile` / `.bashrc` / `.zshrc` / Fish | Same + `.bash_profile` / `.zprofile` | User `PATH` |
 | Process-in-use check | `/proc` | `lsof -t +D` | `Get-CimInstance Win32_Process` |
 | Auto-updates | `systemd --user` timer → `crontab` | `launchd` LaunchAgent → `crontab` | Task Scheduler (`AgxUpdate`) |
+
+### DeepSeek credentials
+
+Run `agx auth status` to check where agx stores the key. Use `agx auth set` to enter
+it interactively and `agx auth remove` to clear it. agx never falls back to plaintext.
+
+For a new key on Linux, agx prefers an unlocked, persistent Secret Service keyring.
+If no persistent keyring is available, agx tests whether `systemd-creds --user` can
+encrypt and decrypt data.
+
+A locked keyring needs to be unlocked before you retry. agx keeps using the original
+store for keys it saves, even if another backend becomes available later. See
+[credential troubleshooting](docs/ISSUES.md#key-prompt-is-skipped-or-credential-lookup-fails)
+for prerequisites and recovery steps.
+
+### Model checks
+
+When you save a new DeepSeek key during `agx init`, agx tests connectivity through
+each enabled, supported CLI. The defaults are `deepseek-flash` and `high`. Each field
+is labeled `reported` when the CLI returns it or `configured` when agx displays the
+requested value. A successful response alone cannot confirm the reasoning effort.
 
 ## License
 

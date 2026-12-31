@@ -5,14 +5,13 @@ import spawn from 'cross-spawn';
 import { withLock } from '../dist/core/lock.js';
 import { loadState } from '../dist/core/state.js';
 import { checkLayoutDirectory } from '../dist/core/system.js';
-import { createContext, ensureLaunchers } from '../dist/services.js';
+import { checkLaunchers, createContext, ensureLaunchers } from '../dist/services.js';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const ctx = createContext();
 const { layout } = ctx;
 
-// Only replace a previous manager installation. An override may point at
-// a directory containing unrelated files, even on a first deployment.
+// Only replace a recognized manager installation, including on the first deployment.
 function checkExistingLibrary() {
   checkLayoutDirectory(layout, layout.libDir);
   if (!fs.existsSync(layout.libDir)) return;
@@ -30,13 +29,24 @@ function checkExistingLibrary() {
     'package.json', 'package-lock.json', 'assets', 'node_modules']);
   if (entries.some(e => e.isSymbolicLink() || !known.has(e.name)) || !fs.existsSync(manifest) ||
       JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== 'agx') {
-    throw new Error(`Cannot confirm ownership of ${layout.libDir}. Choose a dedicated AGX_HOME.`);
+    throw new Error(`Cannot confirm ownership of ${layout.libDir}. Inspect the directory before deploying again.`);
   }
 }
 
 async function deploy() {
   const state = loadState(layout);
   checkExistingLibrary();
+  checkLaunchers(ctx, state);
+  checkLayoutDirectory(layout, layout.stagingDir);
+  if (fs.existsSync(layout.stagingDir)) {
+    for (const item of fs.readdirSync(layout.stagingDir, { withFileTypes: true })) {
+      if (!item.isDirectory() || item.isSymbolicLink() || !/^deploy-[A-Za-z0-9_-]{6,}$/.test(item.name)) continue;
+      const candidate = path.join(layout.stagingDir, item.name);
+      if (!fs.existsSync(path.join(candidate, 'previous'))) {
+        fs.rmSync(candidate, { recursive: true, force: true });
+      }
+    }
+  }
   const stage = fs.mkdtempSync(path.join(layout.stagingDir, 'deploy-'));
   const next = path.join(stage, 'next');
   const previous = path.join(stage, 'previous');
@@ -57,6 +67,8 @@ async function deploy() {
     const check = spawn.sync(process.execPath, [path.join(next, 'cli.js'), '--version'], { encoding: 'utf8' });
     if (check.status !== 0) throw new Error(check.stderr || 'Staged manager failed to start');
 
+    checkExistingLibrary();
+    checkLaunchers(ctx, state);
     fs.renameSync(layout.libDir, previous);
     try {
       fs.renameSync(next, layout.libDir);

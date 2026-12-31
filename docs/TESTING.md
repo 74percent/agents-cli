@@ -190,7 +190,7 @@ existing environment had the agy vendor install, winget Claude Code 2.1.356,
 standalone Codex 0.180.0 and official Pi 1.12.0.
 
 - [x] B npm copies (B1 global codex 0.179.0 upgraded with npm; B2 current
-      0.180.0 skipped; B3 `C:\Users\EDY\agx-test-prefix` copy upgraded;
+      0.180.0 skipped; B3 `%USERPROFILE%\agx-test-prefix` copy upgraded;
       global copies never uninstalled)
 - [x] C3 winget (real `Anthropic.ClaudeCode` 2.1.356 removed through
       `winget uninstall` after the managed launcher verified; required app
@@ -201,7 +201,8 @@ standalone Codex 0.180.0 and official Pi 1.12.0.
       was unreachable; Pi `releases-v1` layout verified on a clone under
       `PI_CODING_AGENT_DIR` because the running session held the real install;
       standalone OpenCode layout verified with a binary matching the managed
-      package digest; unknown Claude layout retained)
+      package digest; unknown Claude layout retained — two layouts used
+      fixtures/clones instead of fresh official downloads)
 - [x] E Mixed sources (old global codex + winget Claude Code + official Pi
       layout: dry run previewed every action and changed nothing; `init`
       migrated all three; a refreshed PATH selected `~/.agx/bin` for all five;
@@ -249,7 +250,7 @@ For each platform:
 
 | Field | Value |
 | --- | --- |
-| Case ID | A1, B1, C2, ... |
+| Case ID | B1, C2, D, E, F1, ... |
 | Platform and architecture | |
 | Initial installation source | none / npm / brew-apt-winget / official / mixed |
 | Commands executed | |

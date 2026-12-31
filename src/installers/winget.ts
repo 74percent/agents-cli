@@ -54,7 +54,12 @@ function findWinget(layout: AppLayout): string | null {
       const candidate = path.join(dir, name);
       if (isExecutableFile(candidate, 'win32')) return candidate;
       // Windows app execution aliases are reparse points whose statSync can fail with EACCES.
-      const entry = fs.lstatSync(candidate, { throwIfNoEntry: false });
+      let entry: fs.Stats | undefined;
+      try {
+        entry = fs.lstatSync(candidate, { throwIfNoEntry: false });
+      } catch {
+        continue;
+      }
       if (entry?.isSymbolicLink() || entry?.isFile()) return candidate;
     }
   }

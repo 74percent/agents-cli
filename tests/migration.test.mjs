@@ -480,7 +480,19 @@ if [ -f ${JSON.stringify(failFlag)} ]; then echo "winget failed" >&2; exit 1; fi
 exit 0
 `,
   );
-  layout.env.PATH = [links, bin, '/usr/bin', '/bin'].join(';');
+  const denied = path.join(home, 'denied');
+  fs.mkdirSync(denied, { recursive: true });
+  const originalLstat = fs.lstatSync;
+  const deniedCandidate = path.join(denied, 'winget.exe');
+  const lstatFault = t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (String(file) === deniedCandidate) {
+      const err = new Error('permission denied');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return originalLstat.call(fs, file, options);
+  });
+  layout.env.PATH = [denied, links, bin, '/usr/bin', '/bin'].join(';');
   const okRuntime = { tool: 'codex', version: '2.0.0', runtime: 'OK', path: 'OK' };
   // Windows app execution aliases can fail statSync with EACCES; lstat still finds them.
   const wingetPath = path.join(bin, 'winget.exe');

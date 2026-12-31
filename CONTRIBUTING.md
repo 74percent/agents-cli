@@ -61,7 +61,10 @@ dependencies. Review the build output before deploying.
   Put vendor rules in `src/adapters/`, installation steps in `src/installers/`,
   and operating system integrations in `src/platform/`.
 - Check the current system’s capabilities. Avoid assumptions about how it was started.
-- Route host platform checks and skip presets through `tests/support.mjs`. Tests that simulate a POSIX platform or drive shell-script fixtures must skip on Windows; Windows-only tests use `skipUnlessWindows`. Fixtures must not require symlink privileges on Windows.
+- Route host platform checks and skip presets through `tests/support.mjs`. Tests that
+  simulate a POSIX platform or drive shell-script fixtures must skip on Windows;
+  Windows-only tests use `skipUnlessWindows`. Fixtures must not require symlink
+  privileges on Windows.
 - Keep `list` and `info` read-only. Verify ownership before replacing files.
   Preserve vendor settings, sessions, and unrelated installations.
 

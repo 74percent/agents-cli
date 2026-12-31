@@ -143,10 +143,10 @@ agy uses Google's installer until an official maintained npm package exists.
   PATH.
 - `init` sets up the manager, enabled tools, PATH and daily updates.
   `init --no-schedule` leaves any existing schedule in place.
-  `install <tool>` installs, repairs or re-enables just that tool and ensures
-  `~/.agx/bin` is configured on PATH. After a successful install it repairs
-  the marked PATH block if an official installer changed shell profiles,
-  keeping `~/.agx/bin` first.
+  `install <tool>` installs, repairs or re-enables just that tool. After a
+  successful install it ensures `~/.agx/bin` is configured on PATH and
+  repairs the marked PATH block if an official installer changed shell
+  profiles, keeping `~/.agx/bin` first.
 - Reuse a healthy, current installation. Verify replacements before switching.
   A failed download must leave the working program available.
 - `update` checks managed tools only. Neither manual nor scheduled updates

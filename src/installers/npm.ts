@@ -22,11 +22,10 @@ import {
   inspectManagedPrefix,
   readInstallationFile as read,
   installationMetadata as metadata,
-  matchesSymlink,
-  checkManagedDirectories,
   UnverifiedInstallation,
   isPrerelease,
   isValidVersion,
+  pathKey,
   runVersionCheck,
   safeRm,
   semverCompare,
@@ -42,20 +41,29 @@ import {
 
 import { inspectNpmTool, npmBinPath } from '../adapters/index.js';
 const stat = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
-export function isProject(prefix: string, win: boolean) {
-  return (win ? [prefix] : [prefix, path.join(prefix, 'lib')]).some(
-    dir => stat(path.join(dir, 'package.json')) || stat(path.join(dir, 'package-lock.json')),
-  );
+
+function sameLink(bin: string, file: string, platform: string): boolean {
+  try {
+    const st = fs.lstatSync(bin);
+    if (!st.isSymbolicLink()) return false;
+    const target = path.resolve(path.dirname(bin), fs.readlinkSync(bin));
+    return pathKey(target, platform) === pathKey(file, platform);
+  } catch {
+    return false;
+  }
 }
 
-// npm can unlink every command in the bin map, including OpenCode's second entry.
+/** Verify a user-level npm global package without changing it. */
 export function globalPackage(layout: AppLayout, prefix: string, pkg: string, tool: string) {
   const win = layout.platform === 'win32';
   const dir = path.join(prefix, win ? '' : 'lib', 'node_modules', pkg);
   const binDir = win ? prefix : path.join(prefix, 'bin');
-  if (!stat(dir)) return;
-  checkManagedDirectories(dir, layout.home);
-  checkManagedDirectories(binDir, layout.home);
+  const dirStat = stat(dir);
+  if (!dirStat) return;
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink())
+    throw new UnverifiedInstallation('unrecognized package directory');
+  if (!stat(binDir)?.isDirectory() || stat(binDir)?.isSymbolicLink())
+    throw new UnverifiedInstallation('unrecognized npm bin directory');
   const data = metadata(path.join(dir, 'package.json'));
   if (data.name !== pkg || !isValidVersion(data.version) || !data.bin?.[tool])
     throw new UnverifiedInstallation('unrecognized package');
@@ -64,25 +72,57 @@ export function globalPackage(layout: AppLayout, prefix: string, pkg: string, to
     if (typeof target !== 'string' || (name !== tool && !(tool === 'opencode' && name === 'opencode2')))
       throw new UnverifiedInstallation('unexpected bin map');
     const file = path.resolve(dir, target);
-    checkManagedDirectories(path.dirname(file), dir);
-    if (!stat(file)?.isFile()) throw new UnverifiedInstallation('missing package executable');
+    const rel = path.relative(dir, file);
+    if (path.isAbsolute(rel) || rel.split(path.sep).includes('..') || !stat(file)?.isFile())
+      throw new UnverifiedInstallation('missing package executable');
     const bin = path.join(binDir, name);
     if (!win) {
-      if (!matchesSymlink(layout, bin, file)) throw new UnverifiedInstallation(`unrecognized link ${bin}`);
+      if (!sameLink(bin, file, layout.platform)) throw new UnverifiedInstallation(`unrecognized link ${bin}`);
       entries.push(bin);
       continue;
     }
-    const rel = path.relative(prefix, file).replaceAll('\\', '/');
+    const relPath = path.relative(prefix, file).replaceAll('\\', '/');
     for (const ext of ['.cmd', '.ps1', '']) {
       const entry = bin + ext;
       if (ext !== '.cmd' && !stat(entry)) continue;
       const shim = read(entry).replaceAll('\\', '/');
-      if (!shim.includes((ext === '.cmd' ? '%dp0%/' : '$basedir/') + rel + '"'))
+      if (!shim.includes((ext === '.cmd' ? '%dp0%/' : '$basedir/') + relPath + '"'))
         throw new UnverifiedInstallation(`unrecognized shim ${entry}`);
       entries.push(entry);
     }
   }
   return { dir, entries, version: data.version };
+}
+
+export function upgradeGlobalPackage(layout: AppLayout, prefix: string, pkg: string, version: string): void {
+  const npm = resolveNpmCommand(layout.env, layout.platform);
+  if (!npm) throw new Error(`Missing npm command to upgrade ${pkg}`);
+  const r = spawn.sync(
+    npm.cmd,
+    [
+      ...npm.prefixArgs,
+      'install',
+      '--global',
+      '--prefix',
+      prefix,
+      '--ignore-scripts',
+      '--no-audit',
+      '--no-fund',
+      '--save-exact',
+      `${pkg}@${version}`,
+    ],
+    {
+      cwd: prefix,
+      env: cleanSecretEnv(layout.env),
+      timeout: 20 * 60 * 1000,
+      stdio: 'ignore',
+    },
+  );
+  if (r.error || r.status !== 0) {
+    throw new Error(
+      `npm upgrade failed (${(r.error as NodeJS.ErrnoException)?.code ?? r.signal ?? r.status}). Check ${prefix} before retrying.`,
+    );
+  }
 }
 
 interface NpmMeta {
@@ -267,7 +307,7 @@ export async function installOrUpdateNpm(
 
       lastResult: 'Reused',
     });
-    if (!opts.dryRun && !opts.scheduled) appendLog(layout, `${adapter.name} reused: ${current.version}`);
+    if (!opts.dryRun) appendLog(layout, `${adapter.name} reused: ${current.version}`);
     return {
       tool: adapter.name,
       ok: true,

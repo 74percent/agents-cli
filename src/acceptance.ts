@@ -27,7 +27,7 @@ export function probeLauncher(
       USERPROFILE: layout.home,
       DISABLE_AUTOUPDATER: '1',
     };
-    adapter.applyAntiAutoUpdateEnv(baseEnv);
+    adapter.applyAntiAutoUpdateEnv(baseEnv, layout);
     const isolated = adapter.kind === 'native' ? isolatedEnv(baseEnv) : undefined;
     let check;
     try {
@@ -79,29 +79,14 @@ export function checkPath(layout: AppLayout, result: ToolActionResult, original?
   }
 }
 
-type Model = 'Connected' | 'Cached' | 'Failed' | 'Login required' | 'No key' | 'Unavailable' | 'Not checked';
-export type Acceptance = RuntimeCheck & { model: Model };
-
-export function summarize(rows: Acceptance[]) {
+export function summarize(rows: RuntimeCheck[]) {
   if (!rows.length) return { failed: false, restart: false, text: 'No enabled tools to check.' };
   const runnable = rows.filter(r => r.runtime === 'OK').length;
-  const connected = rows.filter(r => r.model === 'Connected').length;
-  const cached = rows.filter(r => r.model === 'Cached').length;
-  const failures = rows.filter(r => r.model === 'Failed').length;
-  const unavailable = rows.filter(r => r.model === 'Unavailable').length;
-  const noKey = rows.filter(r => r.model === 'No key').length;
   const restart = rows.some(r => r.path === 'Restart required');
-  const failed = rows.some(
-    r =>
-      r.runtime !== 'OK' ||
-      r.path === 'Conflict' ||
-      r.path === 'Missing' ||
-      r.model === 'Failed' ||
-      r.model === 'Unavailable',
-  );
+  const failed = rows.some(r => r.runtime !== 'OK' || r.path === 'Conflict' || r.path === 'Missing');
   const lines = [
-    ['Agent', 'Version', 'Runtime', 'PATH', 'Model'],
-    ...rows.map(r => [adapterByName(r.tool)!.title, r.version || '-', r.runtime, r.path, r.model]),
+    ['Agent', 'Version', 'Runtime', 'PATH'],
+    ...rows.map(r => [adapterByName(r.tool)!.title, r.version || '-', r.runtime, r.path]),
   ];
   const widths = lines[0].map((_, i) => Math.max(...lines.map(l => l[i].length)) + 2);
   const output = lines.map(l =>
@@ -114,24 +99,13 @@ export function summarize(rows: Acceptance[]) {
   output.push(
     `PATH: ${rows.filter(r => r.path === 'OK').length}/${rows.length} managed commands selected in this terminal.`,
   );
-  const modelParts = [
-    connected && `${connected} connected`,
-    cached && `${cached} cached`,
-    failures && `${failures} failed`,
-    unavailable && `${unavailable} unavailable`,
-    noKey && `${noKey} no key`,
-  ].filter(Boolean);
-  if (modelParts.length) output.push(`Model checks: ${modelParts.join(', ')}.`);
   if (restart) output.push('Open a new terminal to use the updated PATH.');
-  if (rows.some(r => r.model === 'Login required')) output.push('Run agy login to sign in if needed.');
   for (const r of rows) {
     if (r.path === 'Restart required' && r.conflict)
       output.push(`${r.tool}: this terminal still selects ${r.conflict}.`);
     if (r.path === 'Conflict') output.push(`${r.tool}: ${r.conflict} bypasses the agx launcher. Run agx doctor.`);
     if (r.path === 'Missing' && r.runtime === 'OK')
       output.push(`${r.tool}: managed entry missing from PATH. Run agx init.`);
-    if (r.model === 'Failed' || r.model === 'Unavailable')
-      output.push(`${r.tool}: check agx auth status and retry agx install ${r.tool}.`);
   }
   return { failed, restart, text: output.join('\n') };
 }

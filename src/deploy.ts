@@ -85,13 +85,7 @@ export function deployManager(ctx: AppContext, state: AppState) {
   for (const file of temps) fs.unlinkSync(path.join(layout.libDir, file.name));
   checkLayoutDirectory(layout, layout.stagingDir);
   sweepStages(layout.stagingDir, /^deploy-[a-zA-Z0-9]{6}$/);
-  const files = [
-    ...runtime.map(name => [path.join(dist, name), name]),
-    [manifest, 'package.json'],
-    ...fs
-      .readdirSync(path.join(root, 'assets'))
-      .map(name => [path.join(root, 'assets', name), path.join('assets', name)]),
-  ];
+  const files = [...runtime.map(name => [path.join(dist, name), name]), [manifest, 'package.json']];
   const current = files.every(([src, name]) => {
     const dest = path.join(layout.libDir, name);
     return (
@@ -104,7 +98,7 @@ export function deployManager(ctx: AppContext, state: AppState) {
   const previous = path.join(stage, 'previous');
   let complete = false;
   try {
-    fs.mkdirSync(path.join(next, 'assets'), { recursive: true });
+    fs.mkdirSync(next, { recursive: true });
     for (const [src, name] of files) fs.copyFileSync(src, path.join(next, name));
     const check = spawnSync(process.execPath, [path.join(next, 'cli.js'), '--version'], {
       encoding: 'utf8',

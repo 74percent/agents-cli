@@ -133,9 +133,5 @@ export const agyAdapter: ToolAdapter = {
 
   loginNote: 'Uses vendor authentication. Sign in with agy login.',
   notes: () => [],
-  isManagementCommand: () => false,
   applyAntiAutoUpdateEnv: () => {},
-  prepareProviderLaunch: null,
-  createVerifyPlan: null,
-  parseVerifyOutput: null,
 };

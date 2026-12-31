@@ -1,10 +1,10 @@
 # agx
 
-agx is a small, cross-platform manager for coding agent CLIs. Use the same
+agx is a small, cross-platform manager for local coding CLIs. Use the same
 commands on Linux, macOS and Windows to manage agy, Claude Code, Codex,
-OpenCode and Pi. Keep using each agent with its own settings and sessions.
+OpenCode and Pi. Keep using each tool with its own settings and sessions.
 
-[Why agx?](#why-agx) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
+[Why agx?](#why-agx) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Testing](docs/TESTING.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
 
 ## Install
 
@@ -26,10 +26,7 @@ Then initialize the tools and PATH from the deployed manager:
 ```
 
 On Windows PowerShell, use `& "$HOME\.agx\bin\agx.cmd" init`.
-
-Enter your [DeepSeek API key](#optional-deepseek-setup) at the hidden prompt.
-To keep each tool’s own authentication, append `--provider none`.
-To preview changes first, append `--dry-run`.
+Add `--dry-run` to preview changes first.
 
 Setup installs enabled tools under `~/.agx`, configures PATH, and schedules
 daily tool updates. On Linux, agy needs glibc, Bash, and curl or wget.
@@ -42,30 +39,27 @@ installation, run `agx doctor`. If a download fails, retry just that tool with
 ### What the final check means
 
 Setup and installation execute the managed launcher with `--version`. The
-report separates the local runtime, PATH precedence and model connection.
+report separates the local runtime from PATH precedence.
 
 ```text
-Agent        Version  Runtime  PATH              Model
-Claude Code  2.1.0    OK       Restart required  Connected
-Codex        1.0.0    OK       OK                Cached
+Agent        Version  Runtime  PATH
+Claude Code  2.1.0    OK       Restart required
+Codex        1.0.0    OK       OK
 ```
 
-`Connected` means the CLI replied during this command. `Cached` reuses a
-successful check for the same installation and settings. With no saved key
-or with vendor authentication, agx checks local execution only. Open a
-new terminal after PATH changes and run `agx doctor` to check resolution.
+Open a new terminal after PATH changes and run `agx doctor` to check resolution.
 
 ### Layout
 
 The fixed root is `~/.agx` (`%USERPROFILE%\.agx` on Windows). Only `bin`
 goes on PATH. `lib` holds the manager, `apps` holds one npm prefix per tool
-and `tmp` holds work, locks and rollback data. Logs, protected credentials
-and management state live in `logs`, `credentials` and `state.json`.
-The installation location is fixed. agx creates its state on first use.
+and `tmp` holds work, locks and rollback data. Logs and management state live
+in `logs` and `state.json`. The installation location is fixed. agx creates
+its state on first use.
 
 ## Why agx?
 
-Each agent has its own installer, update process and data directories.
+Each tool has its own installer, update process and data directories.
 agx gives you one place to answer the questions that come up when you use
 several of them.
 
@@ -92,20 +86,28 @@ several of them.
 
 Run `agx init --dry-run` to preview a migration. Both `init` and
 `install <tool>` check for previous installations. A working installation
-in the target location is reused or upgraded. Before removing a recognized
-copy, agx checks that the managed launcher reports the expected version.
+in the target location is reused or upgraded. Before upgrading or removing
+a recognized copy, agx verifies that the managed launcher reports the
+expected version.
 
-agx uses `npm uninstall --global` for verified user packages. It also recognizes
-Pi's release directory and matching standalone OpenCode binaries. Unrecognized
-commands and shared installations stay in place. A retained copy alone
-does not cause setup to fail. See
+Existing global npm copies are checked against the current release: outdated
+copies are upgraded with npm, current copies are skipped, and none are
+uninstalled. For other installation sources, agx uses
+the owning package manager after the managed launcher works: `brew uninstall`
+for Homebrew on macOS, `apt-get remove` for apt on Ubuntu, and
+`winget uninstall` on Windows. System package managers are called
+non-interactively and never prompt for credentials. It also recognizes the
+official Pi, OpenCode and Claude native layouts. Unknown copies stay in
+place. A retained copy alone does not cause setup to fail. See
 [migration details](docs/ISSUES.md#previous-installations) for limits and recovery.
 Updates never migrate external installations.
 
 ## Updates
 
 - **Tools** update daily by default. Run `agx update` to check now or
-  `agx update codex` to update one tool. agy handles its own updates.
+  `agx update codex` to update one tool. Scheduled updates skip a busy lock
+  and record the deferral in `~/.agx/logs/update.log`. agy handles its own
+  updates.
 - **agx** upgrades when you repeat the install steps: `git pull`,
   `npm ci --ignore-scripts`, `npm run build`, then `npm run deploy`.
 
@@ -115,20 +117,19 @@ Updates never migrate external installations.
 | --- | --- |
 | `agx list [--paths] [--json]` | Show versions, status, PATH conflicts, and last update results |
 | `agx info <tool> [--json]` | Locate the launcher, executable, settings, sessions, and logs |
-| `agx doctor [--json]` | Run managed launchers locally and check PATH, credentials, schedule and locks |
-| `agx init [--provider <id>] [--no-key] [--no-schedule]` | Set up agx, enabled tools, and provider defaults |
+| `agx doctor [--json]` | Run managed launchers locally and check PATH, schedule and locks |
+| `agx init [--no-schedule]` | Set up agx, enabled tools, PATH and updates |
 | `agx install <tool>` | Install, repair, or re-enable one tool |
 | `agx update [tool]` | Check one managed tool or all managed tools |
 | `agx remove <tool>` | Uninstall one managed tool and keep user data |
-| `agx auth <status\|set\|remove> [--provider <id>]` | Check, replace, or clear a saved key |
 
 Add `--dry-run` to `init`, `install`, `update`, or `remove` to preview changes.
-Previews may query release services. They skip installation, credential prompts,
-and scheduling. `agx init --no-schedule` leaves any existing schedule in place.
+Previews may query release services. They skip installation and scheduling.
+`agx init --no-schedule` leaves any existing schedule in place.
 
 Use `agx --help` for syntax and `agx --version` for the manager version.
-Exit codes are `0` for success, `1` for operational errors, `2` for invalid
-usage, and `130` for a cancelled key prompt.
+Exit codes are `0` for success, `1` for operational errors, and `2` for invalid
+usage.
 
 ## What agx manages
 
@@ -150,7 +151,7 @@ defers updates when it detects an active process. Unrelated installations stay i
 place.
 
 `agx remove <tool>` removes the launcher, uninstalls files owned by agx, and
-opts the tool out of setup and updates. Settings, sessions, and credentials
+opts the tool out of setup and updates. Settings, sessions and other user data
 stay in place. Run `agx install <tool>` to opt back in.
 
 Preview with `agx remove claude --dry-run`. If agx only linked an existing
@@ -160,33 +161,6 @@ installation, removal keeps it and reports `Unbound`. See
 In JSON output, `installed` describes files on disk and `managed` describes
 enrollment. `removalPending` marks an interrupted removal. See
 [troubleshooting](docs/ISSUES.md) for missing versions and repair steps.
-
-## Optional DeepSeek setup
-
-Run `agx init` in an interactive terminal to enter a DeepSeek key at the hidden
-prompt. Defaults are `deepseek-flash` and `high` reasoning effort. Validation
-and connectivity checks send requests that may incur API charges.
-With a saved key, `agx install <tool>` checks only that tool. It skips agy and
-shows the saved model status without a new request when the previous check
-passed and the installation and configuration are unchanged.
-Automatic updates never run model checks.
-
-- `agx init --provider none` turns off managed provider defaults and keeps the saved key.
-- `agx init --no-key` skips the prompt. An existing key can still be used.
-- `agx auth status` checks the store. Use `agx auth set` to replace a key or
-  `agx auth remove` to delete it from the store.
-
-agy uses its own login. Other tools may honor existing credentials or explicit
-options. A successful reply alone cannot confirm the model or effort if a CLI omits them.
-
-| System | Credential storage | Scheduled updates |
-| --- | --- | --- |
-| Linux | Secret Service or `systemd-creds --user` | systemd user timer or cron |
-| macOS | Keychain | launchd or cron |
-| Windows | Current-user DPAPI | Task Scheduler |
-
-agx has no plaintext storage fallback. See [credential troubleshooting](docs/ISSUES.md#key-prompt-is-skipped-or-credential-lookup-fails)
-and the [security policy](SECURITY.md) before sharing diagnostics.
 
 ## License
 

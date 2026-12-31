@@ -25,30 +25,6 @@ export function leadingCommand(args: string[]): string | null {
   return first && !first.startsWith('-') ? first : null;
 }
 
-export function anyConfigArg(args: string[], predicate: (key: string, value: string) => boolean) {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    const value =
-      a === '-c' || a === '--config'
-        ? args[i + 1] || ''
-        : a.startsWith('--config=')
-          ? a.slice(9)
-          : a.startsWith('-c=')
-            ? a.slice(3)
-            : null;
-    if (value == null) continue;
-    const eq = value.indexOf('=');
-    if (eq < 0) continue;
-    const k = value.slice(0, eq).trim();
-    const v = value
-      .slice(eq + 1)
-      .trim()
-      .replace(/^["'](.*)["']$/, '$1');
-    if (predicate(k, v)) return { key: k, value: v };
-  }
-  return null;
-}
-
 export const isInfoOnlyArgs = (args: string[]): boolean => hasFlag(args, ['--help', '-h', '--version', '-v', '-V']);
 
 export const npmBinPath = (layout: AppLayout, toolName: string, binName: string = toolName): string =>

@@ -16,29 +16,46 @@ import {
   isValidVersion,
   pathEntries,
   pathKey,
+  semverCompare,
   sanitizeDetail,
 } from '../core/system.js';
 import { nativeRemoval } from './common.js';
-import { globalPackage, isProject, resolveNpmCommand, uninstallNpm } from './npm.js';
+import { globalPackage, resolveNpmCommand, upgradeGlobalPackage } from './npm.js';
+import {
+  packageManagerCandidate,
+  packageManagerLabel,
+  packageManagerOwner,
+  uninstallOwnedPackage,
+} from './packages.js';
 
 const stat = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
 
-// The active npm prefix and other per-user Node installations on PATH are independent.
-export function npmPrefixes(layout: AppLayout): string[] {
+interface Copy {
+  label: string;
+  dir: string;
+  entries: string[];
+  remove: () => void | string[];
+  retained?: () => string[];
+}
+
+export function npmGlobalPrefixes(layout: AppLayout): string[] {
   const win = layout.platform === 'win32';
   const roots = new Map<string, string>();
   function add(root: string) {
     if (!path.isAbsolute(root) || root.toLowerCase().split(path.sep).includes('node_modules')) return;
-    const prefix = win ? path.resolve(root) : underHome(layout, root);
+    const prefix = path.resolve(root);
     const key = pathKey(prefix, layout.platform);
     const managed = pathKey(layout.managedRoot, layout.platform);
     if (roots.has(key) || key === managed || key.startsWith(managed + path.sep)) return;
     try {
-      checkManagedDirectories(prefix, layout.home);
-      // Global npm installs do not reliably create a lockfile. Exclude project roots.
       const base = win ? prefix : path.join(prefix, 'lib');
       if (!stat(path.join(base, 'node_modules'))?.isDirectory()) return;
-      if (isProject(prefix, win)) return;
+      if (
+        (win ? [prefix] : [prefix, path.join(prefix, 'lib')]).some(
+          dir => stat(path.join(dir, 'package.json')) || stat(path.join(dir, 'package-lock.json')),
+        )
+      )
+        return;
       roots.set(key, prefix);
     } catch {
       /* shared, linked or inaccessible prefix */
@@ -61,31 +78,6 @@ export function npmPrefixes(layout: AppLayout): string[] {
     else if (path.basename(dir) === 'bin') add(path.dirname(dir));
   }
   return [...roots.values()];
-}
-
-interface Copy {
-  label: string;
-  dir: string;
-  entries: string[];
-  remove: () => void | string[];
-  retained?: () => string[];
-}
-
-function npmCopy(layout: AppLayout, prefix: string, pkg: string, result: ToolActionResult): Copy | undefined {
-  const inspect = () => globalPackage(layout, prefix, pkg, result.tool);
-  const copy = inspect();
-  if (!copy) return;
-  return {
-    ...copy,
-    label: `global ${pkg} at ${prefix}`,
-    remove() {
-      const live = inspect();
-      if (!live || live.version !== copy.version || live.entries.join('\n') !== copy.entries.join('\n'))
-        throw new Error('installation changed');
-      uninstallNpm(layout, prefix, pkg, true);
-      if (stat(copy.dir) || copy.entries.some(stat)) throw new Error('npm left installation files');
-    },
-  };
 }
 
 // Pi's official releases-v1 tree sits beside settings and sessions. Never remove the agent directory.
@@ -239,17 +231,70 @@ function standaloneOpenCode(layout: AppLayout, preview: boolean): Copy | undefin
       plan.unchanged();
       aliasPlan?.remove();
       plan.remove();
+      for (const folder of [dir, path.dirname(dir)]) {
+        try {
+          if (stat(folder)?.isDirectory() && !fs.readdirSync(folder).length) fs.rmdirSync(folder);
+        } catch {
+          /* keep non-empty or changed directories */
+        }
+      }
     },
   };
 }
 
-export function migrateCopies(
-  ctx: AppContext,
-  adapter: ToolAdapter,
-  result: ToolActionResult,
-  prefixes: string[],
-  dryRun: boolean,
-) {
+function claudeNativeCopy(layout: AppLayout): Copy | undefined {
+  const entry = layout.claudeVendorEntry();
+  const stats = stat(entry);
+  if (!stats) return;
+  let versions = layout.claudeVersionsDir();
+  if (stat(versions)?.isDirectory()) {
+    try {
+      versions = fs.realpathSync(versions);
+    } catch {
+      /* keep reported path */
+    }
+  }
+  const versionFiles: string[] = [];
+  if (stat(versions)?.isDirectory()) {
+    for (const name of fs.readdirSync(versions)) {
+      const file = path.join(versions, name);
+      if (!isValidVersion(name) || !stat(file)?.isFile())
+        throw new UnverifiedInstallation(`unrecognized Claude version entry ${name}`);
+      versionFiles.push(file);
+    }
+  }
+  let target: string | null = null;
+  if (stats.isSymbolicLink()) {
+    const real = fs.realpathSync(entry);
+    const rel = path.relative(versions, real);
+    if (path.isAbsolute(rel) || rel.split(path.sep).includes('..'))
+      throw new UnverifiedInstallation('unrecognized Claude native installation');
+    if (!isValidVersion(path.basename(real)) || !stat(real)?.isFile())
+      throw new UnverifiedInstallation('unrecognized Claude version');
+    target = real;
+  } else if (stats.isFile()) {
+    if (!versionFiles.length) throw new UnverifiedInstallation('unrecognized Claude native installation');
+    target = entry;
+  } else {
+    throw new UnverifiedInstallation('unrecognized Claude native installation');
+  }
+  if (stats.isSymbolicLink() && target && !versionFiles.includes(target))
+    throw new UnverifiedInstallation('unrecognized Claude version');
+  const entries = [entry, ...versionFiles];
+  return {
+    dir: entry,
+    entries,
+    label: `Claude native installation at ${entry}`,
+    remove() {
+      const fresh = claudeNativeCopy(layout);
+      if (!fresh || fresh.entries.join('\n') !== entries.join('\n')) throw new Error('installation changed');
+      for (const file of [entry, ...versionFiles]) if (stat(file)) fs.unlinkSync(file);
+      if (stat(versions)?.isDirectory() && !fs.readdirSync(versions).length) fs.rmdirSync(versions);
+    },
+  };
+}
+
+export function migrateCopies(ctx: AppContext, adapter: ToolAdapter, result: ToolActionResult, dryRun: boolean) {
   const { layout, platform } = ctx;
   const notes: string[] = [];
   const seen = new Set<string>();
@@ -294,19 +339,115 @@ export function migrateCopies(
     notes.push(`Migration failed for ${label}: ${sanitizeDetail(err instanceof Error ? err.message : String(err))}`);
     result.migrationPending = true;
   }
-  const pkg = adapter.pkg!;
-  for (const prefix of prefixes) migrate(() => npmCopy(layout, prefix, pkg, result), `${pkg} at ${prefix}`);
+  if (adapter.pkg) {
+    const pkg = adapter.pkg;
+    const targetVersion = result.version;
+    for (const prefix of npmGlobalPrefixes(layout)) {
+      const label = `global ${pkg} at ${prefix}`;
+      const run = () => {
+        let copy: ReturnType<typeof globalPackage>;
+        try {
+          copy = globalPackage(layout, prefix, pkg, result.tool);
+        } catch (err) {
+          if (err instanceof UnverifiedInstallation || (err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            notes.push(`Retained ${label}: ${sanitizeDetail((err as Error).message)}`);
+            return;
+          }
+          failed(label, err);
+          return;
+        }
+        if (!copy) return;
+        for (const file of copy.entries) seen.add(key(file));
+        if (!targetVersion || semverCompare(copy.version, targetVersion) >= 0) return;
+        try {
+          if (!dryRun && !(ready ??= launcherReady())) throw new Error('managed launcher failed its version check');
+          if (platform.processes.findUsingPath(copy.dir).length) throw new Error('in use');
+          if (dryRun) {
+            notes.push(`Would upgrade ${label} (${copy.version} -> ${targetVersion})`);
+            return;
+          }
+          upgradeGlobalPackage(layout, prefix, pkg, targetVersion);
+          const updated = globalPackage(layout, prefix, pkg, result.tool);
+          if (!updated || updated.version !== targetVersion)
+            throw new Error(`npm installed unexpected version ${updated?.version || 'missing'}`);
+          notes.push(`Upgraded ${label} (${copy.version} -> ${targetVersion})`);
+        } catch (err) {
+          failed(label, err);
+        }
+      };
+      run();
+    }
+  }
   if (adapter.name === 'pi') migrate(() => piCopy(layout, adapter), 'Pi installer');
   if (adapter.name === 'opencode')
     migrate(() => standaloneOpenCode(layout, dryRun && result.outcome !== 'reused'), 'standalone OpenCode');
+  if (adapter.name === 'claude') migrate(() => claudeNativeCopy(layout), 'Claude native installer');
+
+  const activeProgram =
+    result.program && fs.existsSync(result.program)
+      ? key(fs.realpathSync(result.program))
+      : result.program
+        ? key(result.program)
+        : null;
+  const ownedHandled = new Set<string>();
+  function tryOwnedPackage(file: string) {
+    if (seen.has(key(file))) return;
+    let owner: ReturnType<typeof packageManagerOwner>;
+    try {
+      owner = packageManagerOwner(layout, file);
+    } catch {
+      owner = null;
+    }
+    if (!owner) return;
+    const realKey = key(owner.path);
+    const ownerKey = `${owner.manager}:${owner.kind}:${owner.name}`;
+    if (seen.has(realKey) || ownedHandled.has(ownerKey)) {
+      seen.add(key(file));
+      seen.add(realKey);
+      return;
+    }
+    ownedHandled.add(ownerKey);
+    const label = packageManagerLabel(owner);
+    try {
+      if (!dryRun && !(ready ??= launcherReady())) throw new Error('managed launcher failed its version check');
+      if (activeProgram && realKey === activeProgram)
+        throw new Error(`managed launcher still uses the ${label} installation`);
+      if (platform.processes.findUsingPath(owner.path).length) throw new Error('in use');
+      if (dryRun) {
+        notes.push(`Would uninstall ${label} after verification`);
+        return;
+      }
+      uninstallOwnedPackage(layout, owner);
+      notes.push(`Removed ${label} (${owner.path})`);
+    } catch (err) {
+      failed(label, err);
+    } finally {
+      seen.add(key(file));
+      seen.add(realKey);
+    }
+  }
+  const ownedCandidates = new Set<string>();
+  for (const { path: file } of inspectCommandPath(adapter, layout).conflicts) ownedCandidates.add(file);
   const vendor = adapter.findVendorEntry?.(layout);
-  if (vendor && !seen.has(key(vendor))) {
-    notes.push(`Retained external entry: ${vendor}`);
-    seen.add(key(vendor));
+  if (vendor) ownedCandidates.add(vendor);
+  const ownedBin = packageManagerCandidate(layout, adapter.binName);
+  if (ownedBin) ownedCandidates.add(ownedBin);
+  for (const file of ownedCandidates) {
+    if (fs.lstatSync(file, { throwIfNoEntry: false })) tryOwnedPackage(file);
+  }
+  if (vendor) {
+    if (!seen.has(key(vendor))) {
+      if (!activeProgram || key(vendor) !== activeProgram) notes.push(`Retained external entry: ${vendor}`);
+      seen.add(key(vendor));
+    }
   }
   for (const { path: file } of inspectCommandPath(adapter, layout).conflicts) {
     const command = key(layout.platform === 'win32' ? file.replace(/\.(cmd|ps1)$/i, '') : file);
     if (seen.has(command) || seen.has(key(file))) continue;
+    if (activeProgram && key(file) === activeProgram) {
+      seen.add(key(file));
+      continue;
+    }
     seen.add(command);
     notes.push(`Retained unverified entry: ${file}`);
   }

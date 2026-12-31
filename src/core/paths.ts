@@ -2,9 +2,6 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AppLayout, ShellProfile } from './contracts.js';
 
-export const DEFAULT_PROVIDER = 'deepseek';
-export const DEFAULT_MODEL = 'deepseek-flash';
-export const DEFAULT_EFFORT = 'high';
 export const UPDATE_INTERVAL_HOURS = 24;
 
 export interface LayoutOptions {
@@ -26,10 +23,8 @@ export function createLayout({
 
   const bin = path.join(root, 'bin');
   const lib = path.join(root, 'lib');
-  const assets = path.join(lib, 'assets');
   const apps = path.join(root, 'apps');
 
-  const creds = path.join(root, 'credentials');
   const state = path.join(root, 'state.json');
   const logs = path.join(root, 'logs');
   const tmp = path.join(root, 'tmp');
@@ -50,10 +45,8 @@ export function createLayout({
     managedRoot: root,
     binDir: bin,
     libDir: lib,
-    assetsDir: assets,
     appsDir: apps,
 
-    credsDir: creds,
     stateFile: state,
     logsDir: logs,
     stagingDir: tmp,
@@ -63,8 +56,6 @@ export function createLayout({
     managedBinVariants: (toolName: string) =>
       isWin ? [path.join(bin, `${toolName}.cmd`), path.join(bin, `${toolName}.ps1`)] : [path.join(bin, toolName)],
     appDir: (toolName: string) => path.join(apps, toolName),
-    credentialFile: (providerId: string = DEFAULT_PROVIDER) =>
-      path.join(creds, isWin ? `${providerId}.dpapi` : `${providerId}.cred`),
     piAgentDir: () => env.PI_CODING_AGENT_DIR || path.join(home, '.pi', 'agent'),
     opencodeConfigDir: () =>
       env.OPENCODE_CONFIG_DIR ? path.resolve(env.OPENCODE_CONFIG_DIR) : path.join(xdgConfig, 'opencode'),

@@ -39,7 +39,6 @@ export function nativeRemoval(layout: AppLayout, file: string, owned: () => bool
 
 export function retryNotice(title: string, opts: InstallOptions, operation = 'request') {
   return (attempt: number, seconds: number) => {
-    if (opts.scheduled) return;
     const message = `${title} ${operation} interrupted. Retrying in ${seconds}s (${attempt}/3)`;
     if (opts.progress) opts.progress(message);
     else process.stderr.write(message + '\n');

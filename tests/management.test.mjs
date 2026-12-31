@@ -15,22 +15,17 @@ import {
   buildDoctor,
   buildInfo,
   buildList,
-  configureProvider,
   createContext,
   deployAll,
   ensureLaunchers,
   installOrUpdateTool,
   acceptInstallation,
-  modelStatusForTool,
-  removeCredential,
   removeTool,
   renderDoctor,
   renderInfo,
   renderList,
   runInstallers,
-  saveValidatedCredential,
   updateTools,
-  verifyInstalledTools,
 } from '../dist/services.js';
 
 function fixture(t, platformName = process.platform, extra = {}) {
@@ -70,36 +65,6 @@ test('directory-only fallback never evicts a stale directory', async t => {
   }
 });
 
-test('credential writes wait for updates and merge into the latest state', async t => {
-  const ctx = fixture(t);
-  const { layout } = ctx;
-  const state = loadState(layout);
-  state.provider = 'none';
-  saveState(layout, state);
-  let saved = false;
-  ctx.platform.credentials.save = () => {
-    saved = true;
-    return { backend: 'fixture' };
-  };
-  const release = await acquireLock(layout);
-  const validation = { at: new Date().toISOString(), ok: true, provider: 'deepseek' };
-  const change = saveValidatedCredential(ctx, 'deepseek', 'fixture', validation);
-  try {
-    await new Promise(resolve => setTimeout(resolve, 100));
-    assert.equal(saved, false);
-    state.tools.codex = { management: 'managed', version: '1.2.3' };
-    saveState(layout, state);
-  } finally {
-    await release();
-  }
-  await change;
-  const after = loadState(layout);
-  assert.equal(saved, true);
-  assert.equal(after.provider, 'deepseek');
-  assert.deepEqual(after.keyValidation, validation);
-  assert.equal(after.tools.codex.version, '1.2.3');
-});
-
 test('Windows scheduled launcher is relocatable and handles Unicode paths', t => {
   const { home } = fixture(t).layout;
   for (const label of ['ASCII', '\u4e2d\u6587\u76ee\u5f55', 'R\u00e9sum\u00e9']) {
@@ -112,6 +77,7 @@ test('Windows scheduled launcher is relocatable and handles Unicode paths', t =>
     assert.ok(!content.includes(layout.managedRoot));
     assert.doesNotMatch(content, /AGX_HOME/);
     assert.ok(content.includes('%~dp0..\\bin'));
+    assert.match(content, /SET "AGX_SCHEDULED=1"/);
     if (process.platform !== 'win32') continue;
     write(path.join(layout.libDir, 'cli.js'), 'console.log(JSON.stringify(process.argv.slice(2)))');
     const r = spawnSync(process.env.ComSpec, ['/d', '/c', '"' + script + '"'], {
@@ -123,33 +89,8 @@ test('Windows scheduled launcher is relocatable and handles Unicode paths', t =>
       env: { ...process.env, PATH: path.dirname(process.execPath) + ';' + process.env.SystemRoot + '\\System32' },
     });
     assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(JSON.parse(r.stdout), ['update', '--scheduled']);
+    assert.deepEqual(JSON.parse(r.stdout), ['update']);
   }
-});
-
-test('Linux credential removal distinguishes missing items from errors', { skip: process.platform !== 'linux' }, t => {
-  const ctx = fixture(t, 'linux');
-  const { layout, platform } = ctx;
-  const secret = path.join(layout.home, 'secret-tool');
-  write(
-    path.join(layout.home, 'busctl'),
-    `#!/bin/sh
-case "$2" in
-  call) echo 'o "/org/freedesktop/secrets/collection/login"' ;;
-  get-property) echo 'b false' ;;
-esac
-`,
-  );
-  write(secret, '#!/bin/sh\nexit 1\n');
-  assert.equal(platform.credentials.remove(), false);
-  write(secret, '#!/bin/sh\necho "clear failed" >&2\nexit 1\n');
-  assert.throws(() => platform.credentials.remove(), /clear failed/);
-  write(secret, '#!/bin/sh\nexit 0\n');
-  assert.equal(platform.credentials.remove(), true);
-
-  fs.mkdirSync(layout.credentialFile(), { recursive: true });
-  assert.throws(() => platform.credentials.remove());
-  assert.ok(fs.statSync(layout.credentialFile()).isDirectory());
 });
 
 test('launcher writes refuse unknown files before changing the companion shim', async t => {
@@ -158,7 +99,7 @@ test('launcher writes refuse unknown files before changing the companion shim', 
     const { layout } = ctx;
     const entry = layout.managedBinVariants('agx').at(-1);
     write(entry, 'custom command\n');
-    await assert.rejects(updateTools(ctx, [], { scheduled: true }), /Unrecognized launcher/);
+    await assert.rejects(updateTools(ctx, [], {}), /Unrecognized launcher/);
     assert.equal(fs.readFileSync(entry, 'utf8'), 'custom command\n');
     if (platform === 'win32') assert.equal(fs.existsSync(layout.managedBin('agx')), false);
     const tool = layout.managedBinVariants('codex').at(-1);
@@ -290,63 +231,28 @@ test('Windows bindNative attempts all rollbacks even when one restore fails', t 
   assert.match(fs.readFileSync(agyCmd, 'utf8'), /C:\\old\\agy\.exe/);
 });
 
-test('a missing program stays enrolled after a failed scheduled repair until removal', async t => {
+test('a missing program stays enrolled after a failed repair until removal', async t => {
   const ctx = fixture(t);
   const { layout } = ctx;
   const state = loadState(layout);
-  state.tools.codex = { management: 'managed', version: '1.0.0', verification: { status: 'passed' } };
+  state.tools.codex = { management: 'managed', version: '1.0.0' };
   state.tools.pi = { management: 'disabled' };
   saveState(layout, state);
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
-  const failed = await updateTools(ctx, [], { scheduled: true });
+  const failed = await updateTools(ctx, [], {});
   assert.equal(failed.results[0].ok, false);
   assert.equal(buildInfo(ctx, 'codex', { state: failed.state }).installed, false);
   assert.equal(failed.state.tools.codex.management, 'managed');
-  assert.equal(failed.state.tools.codex.verification, undefined);
-  const again = await updateTools(ctx, [], { scheduled: true });
+  const again = await updateTools(ctx, [], {});
   assert.deepEqual(
     again.results.map(r => r.tool),
     ['codex'],
   );
   assert.equal(fetch.mock.callCount(), 2);
   removeTool(ctx, 'codex');
-  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
+  assert.deepEqual((await updateTools(ctx, [], {})).results, []);
   assert.equal(loadState(layout).tools.codex.management, 'disabled');
   assert.equal(fetch.mock.callCount(), 2);
-});
-
-test('model checks only run for successful, bound tools without a matching pass', async t => {
-  const ctx = fixture(t);
-  const { layout } = ctx;
-  const state = loadState(layout);
-  const claude = { tool: 'claude', ok: true, outcome: 'reused', action: 'Reused' };
-  const other = { management: 'managed', verification: { status: 'failed' } };
-  state.tools.codex = other;
-  state.tools.claude = { management: 'managed' };
-  const pkg = adapterByName('claude').pkg;
-  write(
-    path.join(layout.appDir('claude'), 'node_modules', pkg, 'package.json'),
-    JSON.stringify({ name: pkg, version: '1.2.3' }),
-  );
-  write(adapterByName('claude').resolveBin(layout), 'fixture');
-  const check = result => verifyInstalledTools(ctx, state, [result]);
-  assert.deepEqual(await check(claude), []);
-  if (process.platform === 'win32') {
-    const [cmd, ps1] = layout.managedBinVariants('claude');
-    write(cmd, '@echo off\r\nREM managed by agx\r\necho {"result":"OK"}\r\n');
-    write(ps1, '# managed by agx\n');
-  } else write(layout.managedBin('claude'), '#!/bin/sh\n# managed by agx\necho \'{"result":"OK"}\'\n');
-  for (const outcome of ['failed', 'deferred', 'skipped', 'preview']) {
-    assert.deepEqual(await check({ ...claude, ok: outcome !== 'failed', outcome }), []);
-  }
-  assert.equal(state.tools.claude.verification, undefined);
-  assert.equal((await check(claude))[0]?.ok, true);
-  const saved = loadState(layout).tools;
-  assert.equal(saved.claude.verification.status, 'passed');
-  assert.deepEqual(saved.codex, other);
-  assert.deepEqual(await check(claude), []);
-  state.tools.claude.verification.status = 'failed';
-  assert.equal((await check(claude))[0]?.ok, true);
 });
 
 test('native removal refuses changed files even when the path is unchanged', t => {
@@ -556,17 +462,6 @@ test(
   },
 );
 
-test('auth remove still clears the credential when state.json is corrupt', async t => {
-  const ctx = fixture(t);
-  write(ctx.layout.stateFile, '{corrupt');
-  const remove = t.mock.method(ctx.platform.credentials, 'remove', () => true);
-  const { result, stateWarning } = await removeCredential(ctx, 'deepseek');
-  assert.equal(result, true);
-  assert.deepEqual(remove.mock.calls[0].arguments, ['deepseek']);
-  assert.equal(fs.readFileSync(ctx.layout.stateFile, 'utf8'), '{corrupt');
-  assert.match(stateWarning, /Cannot load/);
-});
-
 test('deferred npm reinstall keeps Claude opted out until it completes', async t => {
   const { ctx, state } = npmFixture(t, 'claude');
   state.tools.claude = { management: 'disabled', version: '1.0.0' };
@@ -582,40 +477,6 @@ test('ensurePath reports dangling profile symlinks clearly', { skip: process.pla
   const rc = path.join(layout.home, '.bashrc');
   fs.symlinkSync(path.join(layout.home, 'missing-target'), rc);
   assert.throws(() => ctx.platform.profile.ensurePath(), /Broken profile symlink/);
-});
-
-test('verification follows provider settings and is cleared even while a provider is inactive', async t => {
-  const ctx = fixture(t);
-  const state = loadState(ctx.layout);
-  const verification = {
-    provider: 'deepseek',
-    configuredModel: state.defaultModel,
-    configuredEffort: state.reasoningEffort,
-    status: 'passed',
-    model: 'reported',
-  };
-  state.tools.pi = { verification };
-  state.keyValidation = { provider: 'deepseek', ok: true };
-  assert.match(modelStatusForTool('pi', state), /^Last check passed/);
-  assert.match(modelStatusForTool('pi', state, true), /^Connected/);
-  for (const patch of [{ defaultModel: 'other' }, { reasoningEffort: 'low' }]) {
-    assert.match(modelStatusForTool('pi', { ...state, ...patch }), /^Unverified/);
-  }
-  const changed = structuredClone(state);
-  configureProvider(changed, 'none', state.defaultModel, state.reasoningEffort);
-  assert.equal(changed.keyValidation, null);
-  assert.equal(changed.tools.pi.verification, undefined);
-  state.provider = 'none';
-  state.tools.codex = { verification: { status: 'passed' } };
-  saveState(ctx.layout, state);
-  t.mock.method(ctx.platform.credentials, 'remove', () => false);
-  const result = await removeCredential(ctx, 'deepseek');
-  assert.equal(result.stateWarning, null);
-  const after = loadState(ctx.layout);
-  assert.equal(after.keyValidation, null);
-  assert.equal(after.tools.pi.verification, undefined);
-  assert.equal(after.tools.codex.verification, undefined);
-  assert.equal(after.provider, 'none');
 });
 
 test('an interrupted removal stays opted out across init and automatic repair until retried', async t => {
@@ -642,7 +503,7 @@ test('an interrupted removal stays opted out across init and automatic repair un
   assert.equal(buildList(ctx, { state: pending }).find(row => row.tool === 'codex').status, 'Removal pending');
   const network = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
   t.mock.method(ctx.platform.profile, 'ensurePath', () => false);
-  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
+  assert.deepEqual((await updateTools(ctx, [], {})).results, []);
   assert.deepEqual((await deployAll(ctx, pending, { noSchedule: true })).results, []);
   assert.equal((await updateTools(ctx, ['codex'])).results[0].action, 'Skipped');
   assert.equal(network.mock.callCount(), 0);
@@ -730,7 +591,7 @@ test(
     saveState(layout, state);
     t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
     for (const names of [[], ['codex']]) {
-      const result = await updateTools(ctx, names, { scheduled: true });
+      const result = await updateTools(ctx, names, {});
       assert.deepEqual(
         result.results.map(r => r.tool),
         ['codex'],
@@ -739,7 +600,7 @@ test(
     }
     const next = layout.vendorAgyCandidates()[0];
     write(next, '#!/bin/sh\necho 1.0.1\n');
-    await updateTools(ctx, [], { scheduled: true });
+    await updateTools(ctx, [], {});
     assert.equal(fs.readlinkSync(entry), next);
     assert.equal(loadState(layout).tools.agy.boundTarget, next);
     assert.equal(loadState(layout).tools.agy.version, null);
@@ -751,7 +612,7 @@ test(
 );
 
 test('native discovery ignores aliases of the managed launcher', { skip: process.platform === 'win32' }, async t => {
-  const ctx = fixture(t);
+  const ctx = fixture(t, 'linux');
   const { layout } = ctx;
   const vendor = path.join(layout.home, 'agy');
   const alias = layout.vendorAgyCandidates()[0];
@@ -762,13 +623,13 @@ test('native discovery ignores aliases of the managed launcher', { skip: process
   fs.symlinkSync(entry, alias);
   layout.env.PATH = path.dirname(alias);
   assert.equal(adapterByName('agy').resolveBin(layout), null);
-  const { state } = await updateTools(ctx, [], { scheduled: true });
+  const { state } = await updateTools(ctx, [], {});
   assert.equal(fs.realpathSync(entry), fs.realpathSync(vendor));
   assert.equal(buildInfo(ctx, 'agy', { state }).program, vendor);
 });
 
 test('native bindings survive PATH changes and a failed refresh can still be removed', async t => {
-  const ctx = fixture(t);
+  const ctx = fixture(t, 'linux');
   const { layout } = ctx;
   const name = process.platform === 'win32' ? 'agy.cmd' : 'agy';
   const old = path.join(layout.home, name);
@@ -783,7 +644,7 @@ test('native bindings survive PATH changes and a failed refresh can still be rem
   const original = read();
   write(next, 'next');
   layout.env.PATH = path.dirname(next);
-  const refresh = () => updateTools(ctx, [], { scheduled: true });
+  const refresh = () => updateTools(ctx, [], {});
   const { state } = await refresh();
   const info = buildInfo(ctx, 'agy', { state });
   assert.equal(info.program, old);
@@ -837,7 +698,7 @@ test('a failed first binding leaves no orphaned launchers', async t => {
     if (to === layout.stateFile) throw new Error('write failed');
     return rename(from, to);
   });
-  const { results } = await updateTools(ctx, [], { scheduled: true });
+  const { results } = await updateTools(ctx, [], {});
   assert.equal(results[0].ok, false);
   t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0' }));
   await assert.rejects(runInstallers(ctx, state, [adapterByName('agy')], {}), /write failed/);
@@ -1073,221 +934,6 @@ test('Claude npm defers when a process starts during staging', async t => {
   const result = await installOrUpdateTool('claude', ctx, state);
   assert.equal(result.action, 'Deferred (in use)');
   assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.0');
-});
-
-test('provider none reports npm tools as not checked instead of vendor', async t => {
-  const ctx = fixture(t);
-  const state = { ...loadState(ctx.layout), provider: 'none' };
-  const win = ctx.layout.platform === 'win32';
-  write(
-    ctx.layout.managedBin('codex'),
-    win ? '@ECHO off\r\nREM managed by agx\r\necho 1.0.0\r\n' : '#!/bin/sh\n# managed by agx\necho 1.0.0\n',
-  );
-  ctx.layout.env.PATH = ctx.layout.binDir + path.delimiter + ctx.layout.env.PATH;
-  const result = {
-    tool: 'codex',
-    ok: true,
-    outcome: 'reused',
-    action: 'Reused',
-    runtime: { tool: 'codex', version: '1.0.0', runtime: 'OK', path: 'OK' },
-  };
-  const checks = await acceptInstallation(ctx, state, [result]);
-  assert.equal(checks.failed, false);
-  assert.match(checks.text, /Codex\s+1\.0\.0\s+OK\s+OK\s+Not checked/);
-  assert.doesNotMatch(checks.text, /Vendor/);
-});
-
-test('verified tools keep reported and configured settings distinct', t => {
-  const state = loadState(fixture(t).layout);
-  const cases = [
-    [
-      'pi',
-      [
-        {
-          type: 'message_end',
-          message: {
-            role: 'assistant',
-            model: 'actual',
-            thinkingLevel: 'medium',
-            content: [{ type: 'text', text: 'OK' }],
-          },
-        },
-      ],
-    ],
-    [
-      'codex',
-      [
-        { type: 'turn_context', payload: { model: 'actual', effort: 'medium' } },
-        { type: 'item.completed', item: { type: 'agent_message', text: 'OK' } },
-        { type: 'turn.completed' },
-      ],
-    ],
-    [
-      'opencode',
-      [
-        { type: 'message.updated', properties: { info: { role: 'assistant', modelID: 'actual', variant: 'medium' } } },
-        { type: 'text', part: { text: 'OK' } },
-      ],
-    ],
-    ['claude', [{ result: 'OK', modelUsage: { 'actual[1m]': {} }, effort: 'medium' }]],
-  ];
-  for (const [name, events] of cases) {
-    const result = adapterByName(name).parseVerifyOutput(events.map(event => JSON.stringify(event)).join('\n'));
-    assert.equal(result.ok, true);
-    const verification = {
-      provider: state.provider,
-      configuredModel: state.defaultModel,
-      configuredEffort: state.reasoningEffort,
-      status: 'passed',
-      model: result.model,
-      effort: result.effort,
-    };
-    state.tools[name] = { verification };
-    assert.equal(modelStatusForTool(name, state, true), 'Connected (reported model: actual, reported effort: medium)');
-    verification.effort = null;
-    assert.match(modelStatusForTool(name, state, true), /reported model: actual, configured effort: high/);
-    verification.model = null;
-    assert.match(modelStatusForTool(name, state, true), /configured model: deepseek-flash, configured effort: high/);
-    assert.match(modelStatusForTool(name, state, false), /^Unverified.*key unavailable/);
-  }
-});
-
-test('a locked keyring blocks saves, reads and removal until unlocked', { skip: process.platform !== 'linux' }, t => {
-  const { layout, platform } = fixture(t);
-  const { credentials } = platform;
-  const flag = path.join(layout.home, 'locked');
-  const called = path.join(layout.home, 'called');
-  write(flag, 'yes');
-  write(
-    path.join(layout.home, 'secret-tool'),
-    `#!/bin/sh
-echo "$1" >> "${called}"
-exit 1
-`,
-  );
-  write(
-    path.join(layout.home, 'busctl'),
-    `#!/bin/sh
-if [ "$2" = call ]; then echo 'o "/org/freedesktop/secrets/collection/login"'
-elif [ -f "${flag}" ]; then echo 'b true'
-else echo 'b false'; fi
-`,
-  );
-  assert.equal(credentials.status().available, false);
-  assert.throws(() => credentials.read(), /locked/);
-  assert.throws(() => credentials.save('fixture'), /locked/);
-  assert.throws(() => credentials.remove(), /locked/);
-  assert.equal(fs.existsSync(called), false);
-  fs.unlinkSync(flag);
-  assert.equal(credentials.status().backend, 'secret-tool');
-  assert.equal(credentials.read(), null);
-  assert.equal(fs.readFileSync(called, 'utf8').trim(), 'lookup');
-  write(flag, 'yes');
-  assert.equal(credentials.status().available, false);
-});
-
-test(
-  'Linux distinguishes unavailable or temporary keyrings from persistent storage',
-  { skip: process.platform !== 'linux' },
-  t => {
-    const { layout, platform } = fixture(t);
-    const store = platform.credentials;
-    write(path.join(layout.home, 'systemd-creds'), '#!/bin/sh\necho "unrecognized option --user" >&2\nexit 1\n');
-    assert.match(store.status().detail, /systemd-creds --user/);
-    write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 1\n');
-    const gdbus = path.join(layout.home, 'gdbus');
-    write(gdbus, '#!/bin/sh\nexit 1\n');
-    assert.equal(store.status().available, false);
-    write(
-      gdbus,
-      `#!/bin/sh
-echo "(objectpath '/org/freedesktop/secrets/collection/session',)"
-`,
-    );
-    assert.match(store.status().detail, /temporary/);
-    assert.throws(() => store.save('fixture'), /temporary/);
-    assert.throws(() => store.remove(), /temporary/);
-    write(
-      gdbus,
-      `#!/bin/sh
-case "$*" in
-  *ReadAlias*) echo "(objectpath '/org/freedesktop/secrets/collection/login',)" ;;
-  *) echo '(<false>,)' ;;
-esac
-`,
-    );
-    assert.equal(store.status().backend, 'secret-tool');
-    assert.equal(fs.existsSync(layout.credsDir), false);
-  },
-);
-
-test(
-  'a D-Bus outage preserves the keyring selection and verification state',
-  { skip: process.platform !== 'linux' },
-  async t => {
-    const ctx = fixture(t);
-    const {
-      layout,
-      platform: { credentials },
-    } = ctx;
-    const bus = path.join(layout.home, 'busctl');
-    const marker = path.join(layout.credsDir, 'deepseek.keyring');
-    const probe = `#!/bin/sh
-if [ "$2" = call ]; then echo 'o "/org/freedesktop/secrets/collection/login"'
-else echo 'b false'; fi
-`;
-    write(bus, probe);
-    write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 1\n');
-    assert.throws(() => credentials.save('fixture'), /save failed/);
-    assert.equal(fs.existsSync(marker), false);
-    write(
-      path.join(layout.home, 'secret-tool'),
-      `#!/bin/sh
-if [ "$1" = store ]; then
-  read -r input
-  [ "$input" = fixture ] || exit 1
-fi
-exit 0
-`,
-    );
-    const validation = { ok: true, at: new Date().toISOString(), provider: 'deepseek' };
-    await saveValidatedCredential(ctx, 'deepseek', 'fixture', validation);
-    assert.equal(fs.statSync(marker).size, 0);
-    write(bus, '#!/bin/sh\nexit 1\n');
-    write(path.join(layout.home, 'systemd-creds'), '#!/bin/sh\necho probe\n');
-    const offline = createContext({ layout });
-    assert.equal(offline.platform.credentials.status().available, false);
-    assert.throws(() => offline.platform.credentials.read(), /D-Bus/);
-    assert.throws(() => offline.platform.credentials.save('replacement'), /D-Bus/);
-    await assert.rejects(removeCredential(offline, 'deepseek'), /D-Bus/);
-    assert.deepEqual(loadState(layout).keyValidation, validation);
-    assert.equal(fs.existsSync(layout.credentialFile()), false);
-    write(bus, probe);
-    assert.equal(offline.platform.credentials.status().backend, 'secret-tool');
-    assert.equal((await removeCredential(offline, 'deepseek')).result, true);
-    assert.equal(fs.existsSync(marker), false);
-    assert.equal(loadState(layout).keyValidation, null);
-  },
-);
-
-test('a known keyring with an unreadable lock state blocks fallback', { skip: process.platform !== 'linux' }, t => {
-  const {
-    layout,
-    platform: { credentials },
-  } = fixture(t);
-  write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 1\n');
-  write(path.join(layout.home, 'systemd-creds'), '#!/bin/sh\necho probe\n');
-  write(
-    path.join(layout.home, 'busctl'),
-    `#!/bin/sh
-if [ "$2" = call ]; then echo 'o "/org/freedesktop/secrets/collection/login"'
-else exit 1; fi
-`,
-  );
-  assert.equal(credentials.status().available, false);
-  assert.throws(() => credentials.save('fixture'), /Cannot determine/);
-  assert.throws(() => credentials.remove(), /Cannot determine/);
-  assert.equal(fs.existsSync(layout.credsDir), false);
 });
 
 test('native removal rechecks the recorded file after process checks', t => {

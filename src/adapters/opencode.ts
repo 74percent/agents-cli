@@ -1,16 +1,7 @@
 import path from 'node:path';
 import type { ToolAdapter } from '../core/contracts.js';
-import { parseJsonLines, pathEntry, readJsonLoose, sourceEnvOr } from '../core/system.js';
-import { leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
-
-const MANAGEMENT_SUBCOMMANDS = new Set(['upgrade', 'update', 'uninstall', 'service', 'auth', 'debug', 'completion']);
-
-interface OpenCodeEvent {
-  type?: string;
-  error?: { message?: string; type?: string };
-  part?: { text?: string };
-  properties?: { info?: { role?: string; modelID?: string; variant?: string } };
-}
+import { pathEntry, sourceEnvOr } from '../core/system.js';
+import { inspectNpmTool, npmBinPath } from './index.js';
 
 export const opencodeAdapter: ToolAdapter = {
   name: 'opencode',
@@ -78,61 +69,8 @@ export const opencodeAdapter: ToolAdapter = {
   },
 
   notes: () => [],
-  isManagementCommand: args => {
-    const cmd = leadingCommand(args);
-    return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
-  },
 
   applyAntiAutoUpdateEnv(env) {
     if (!env.OPENCODE_DISABLE_AUTOUPDATE) env.OPENCODE_DISABLE_AUTOUPDATE = '1';
-  },
-
-  prepareProviderLaunch({ args, env, layout, provider, key }) {
-    if (provider.envKey && !env[provider.envKey]) env[provider.envKey] = key;
-    if (!env.OPENCODE_CONFIG_CONTENT && !env.OPENCODE_CONFIG) {
-      let obj = readJsonLoose<Record<string, unknown>>(path.join(layout.assetsDir, 'opencode-defaults.json'));
-      if (obj) {
-        if (env.AGX_VERIFY_NO_TOOLS === '1') {
-          obj = structuredClone(obj);
-          const agents = (obj.agents as Record<string, Record<string, unknown>>) || {};
-          agents.build = agents.build || {};
-          agents.build.permissions = [{ action: '*', resource: '*', effect: 'deny' }];
-          obj.agents = agents;
-        }
-        env.OPENCODE_CONFIG_CONTENT = JSON.stringify(obj);
-      }
-    }
-    const out = [...args];
-    if (!hasFlag(args, ['--standalone', '--server'])) {
-      out.unshift('--standalone');
-    }
-    return { args: out, env };
-  },
-
-  createVerifyPlan: () => ({
-    args: ['run', '--format', 'json', 'Reply with the single word OK.'],
-    cleanup: () => {},
-  }),
-
-  parseVerifyOutput(stdout) {
-    const events = parseJsonLines<OpenCodeEvent>(stdout);
-    let text = '';
-    let model: string | null = null;
-    let effort: string | null = null;
-    for (const ev of events) {
-      const info = ev.properties?.info;
-      if (ev.type === 'message.updated' && info?.role === 'assistant') {
-        if (typeof info.modelID === 'string') model = info.modelID;
-        if (typeof info.variant === 'string') effort = info.variant;
-      }
-      if (ev.type === 'error') {
-        return { ok: false, detail: ev.error?.message || ev.error?.type || 'OpenCode returned an error' };
-      }
-      if (ev.type === 'text' && typeof ev.part?.text === 'string') {
-        text += ev.part.text;
-      }
-    }
-    if (!text.trim()) return { ok: false, detail: 'No assistant text' };
-    return { ok: true, model, text: text.trim(), effort };
   },
 };

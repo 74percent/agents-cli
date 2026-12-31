@@ -62,8 +62,15 @@ function buildRunUpdateScript(layout: AppLayout): string {
 PATH=${quotePosix(layout.binDir)}:"$HOME/.local/share/pi-node/current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export PATH
 ${shellNodeLookup()}
-export PATH="$(dirname -- "$NODE"):$PATH"
-exec "$NODE" ${quotePosix(path.join(layout.libDir, 'cli.js'))} update --scheduled
+NODE_DIR=$(dirname -- "$NODE")
+case ":$PATH:" in
+  *":$NODE_DIR:"*) ;;
+  *) PATH="$PATH:$NODE_DIR" ;;
+esac
+export PATH
+AGX_SCHEDULED=1
+export AGX_SCHEDULED
+exec "$NODE" ${quotePosix(path.join(layout.libDir, 'cli.js'))} update
 `;
 }
 

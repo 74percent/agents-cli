@@ -4,27 +4,43 @@
 
 agx retries interrupted downloads, timeouts, and temporary HTTP errors after
 2 seconds and then 5 seconds. Each attempt starts from the beginning. A size
-or checksum mismatch stops the installation. agx never retries model requests.
+or checksum mismatch stops the installation.
 
 If setup still fails, open a new terminal and run the suggested command, such
-as `agx install claude`. Setup skips model checks for failed installations.
+as `agx install claude`. Setup skips cleanup for failed installations.
 
 ## Previous installations
 
-Explicit setup and installation can replace verified user-owned global
-npm packages and recognized Pi and OpenCode copies. A working managed
-launcher must report the expected version before external cleanup.
-Unknown packages and layouts stay in place. External native Claude files
-are outside agx ownership. Inspect them with `agx info claude`.
+Explicit setup and installation can upgrade or remove recognized previous
+copies. A working managed launcher must report the expected version first.
+`agx update` and scheduled updates never migrate external installations.
+
+- Existing global npm copies use one rule under and outside your home:
+  outdated copies are upgraded with npm; current or newer copies are
+  skipped. They are never uninstalled.
+- Homebrew casks and formulae on macOS are removed with `brew uninstall
+  --cask` or `brew uninstall --formula`.
+- apt packages on Ubuntu/Debian are identified with `dpkg-query -S` and
+  removed with `apt-get remove -y` (using non-interactive sudo when not root).
+- winget packages on Windows are removed with `winget uninstall --id <id>
+  --exact`.
+- Recognized Pi, standalone OpenCode and Claude native layouts are removed
+  only after their files are verified.
+- Unknown layouts and unverified copies stay in place and are reported.
+
+agx never deletes files owned by another package manager directly. System
+package managers are called non-interactively; agx never prompts for
+credentials. If upgrade or cleanup fails, the migration reports the failure
+and keeps the old copy. Check the package and retry with `agx init` or
+`agx install <tool>`. If a system package manager needs privileges that
+non-interactive access cannot provide, run the reported command manually.
 
 ## Reading the installation report
 
 `Restart required` means the current PATH does not yet select the configured
 launcher. Start a new terminal and run `agx doctor`. For a conflict check
 `agx info <tool>`. `Mismatch` means the launcher reported a different
-version. Run `agx install <tool>` to repair it. `No key` skips connectivity.
-`Cached` reuses a previous success. If a check fails, verify the credential
-store with `agx auth status` and retry the affected install.
+version. Run `agx install <tool>` to repair it.
 
 ## The shell finds a different installation
 
@@ -37,6 +53,10 @@ user PATH only. System PATH entries, aliases, and shell functions may still take
 precedence. Check the command in the affected shell. agx leaves vendor files intact.
 Lower-priority commands appear under `Other entries` in `agx info <tool>`.
 They do not trigger a PATH warning.
+
+Rerun `agx init` or `agx install <tool>` after an official installer adds
+its own PATH line to a shell profile; agx moves its marked block back to the
+end and keeps `~/.agx/bin` first.
 
 If PowerShell blocks a script, use `agx.cmd` explicitly. Before PATH setup,
 run `& "$HOME\.agx\bin\agx.cmd" list` in PowerShell.
@@ -53,6 +73,7 @@ to check the new version. On musl Linux the vendor installer is unsupported.
 
 If an update reports an incomplete rollback, keep the backup at the path in the
 error message. Check the active installation with `agx info <tool>` before retrying.
+
 ## Automatic updates are unavailable
 
 The schedule in `agx doctor` reflects the last registration attempt. Check the
@@ -66,45 +87,11 @@ current scheduler directly.
 
 Logs live in `~/.agx/logs/update.log` (rotated at 5 MB × 3).
 
-## Key prompt is skipped or credential lookup fails
-
-Run `agx doctor` and `agx auth status` in the same terminal as the affected CLI.
-`Key: not set` means agx checked the store and found no key. An unavailable store or
-an unreadable key causes `agx auth status` to exit with code 1. Restore access and
-retry before replacing the key.
-
-- **Linux** needs `secret-tool` plus `busctl` or `gdbus` for Secret Service.
-  Check the user D-Bus session, select a persistent default keyring, and unlock it
-  in your keyring manager. A session-only keyring loses its contents on logout.
-  If the default keyring is locked or its lock state cannot be read, agx stops
-  credential operations until you restore access.
-- **Linux without a persistent keyring** needs working `systemd-creds --user`
-  encryption and decryption (systemd 256+).
-- **macOS** uses the login Keychain. **Windows** uses the current user's DPAPI.
-
-For keys saved through Secret Service, agx creates an empty
-`~/.agx/credentials/deepseek.keyring` marker. It keeps agx from switching stores
-while D-Bus is offline. The key stays in the keyring. `systemd-creds` stores
-ciphertext in `deepseek.cred` in the same directory.
-
-Use `agx auth set` in an interactive terminal. Never put a key in command arguments.
-To manage tools without provider defaults, run `agx init --provider none`.
-
-## A tool uses a different model or account
-
-A fresh `Connected` result confirms a CLI response. It cannot guarantee the
-model or reasoning effort if the CLI omits those fields. A cached result
-does not test the current network. A missing key skips the check.
-
-Check Pi’s `auth.json` and any existing Anthropic credentials in the environment.
-If agx detects an incompatible endpoint override, the launcher skips the managed
-key and defaults. agy always uses its own vendor login.
-
 ## An update stops with an ownership or lock error
 
 If a launcher is unrecognized, agx leaves it in place. Check the file before moving
-or renaming it. Credential changes and updates share a lock. Input and remote
-credential validation happen before the lock is acquired.
+or renaming it. Updates share a lock with other mutations. Scheduled updates
+skip a busy lock and write a deferred entry to `~/.agx/logs/update.log`.
 
 On macOS without `lockf`, agx uses an exclusive loopback socket for mutual exclusion.
 A busy port defers the update. If only directory locking is available, agx will not

@@ -1,26 +1,14 @@
 import type { AppLayout, PlatformDriver } from '../core/contracts.js';
 import { createLayout } from '../core/paths.js';
 import { createLinuxPlatform } from './linux.js';
-import { NoSecureStoreError } from '../core/system.js';
 import { createDarwinPlatform } from './darwin.js';
 import { createWin32Platform } from './win32.js';
-
-export { NoSecureStoreError };
 
 function createUnsupportedPlatform(layout: AppLayout): PlatformDriver {
   const osName = layout.platform;
   return {
     name: osName,
-    capabilities: { manage: false, credentials: false, schedule: false, nativeBash: osName === 'darwin' },
-    credentials: {
-      status: () => ({ available: false, backend: null, detail: `Secure storage on ${osName} is not supported` }),
-      displayLocation: () => 'Unavailable',
-      read: () => null,
-      save: () => {
-        throw new NoSecureStoreError(`Secure storage on ${osName} is not supported`);
-      },
-      remove: () => false,
-    },
+    capabilities: { manage: false, schedule: false, nativeBash: osName === 'darwin' },
     processes: { findUsingPath: () => [] },
     shims: { writeCoreLaunchers: () => {}, writeToolLauncher: () => false, bindNative: () => {} },
     profile: { ensurePath: () => false, backupShellProfiles: () => {} },

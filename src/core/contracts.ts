@@ -12,9 +12,7 @@ export interface AppLayout {
   managedRoot: string;
   binDir: string;
   libDir: string;
-  assetsDir: string;
   appsDir: string;
-  credsDir: string;
   stateFile: string;
   logsDir: string;
   stagingDir: string;
@@ -23,7 +21,6 @@ export interface AppLayout {
   managedBin: (toolName: string) => string;
   managedBinVariants: (toolName: string) => string[];
   appDir: (toolName: string) => string;
-  credentialFile: (providerId?: string) => string;
   piAgentDir: () => string;
   opencodeConfigDir: () => string;
   opencodeDataDir: () => string;
@@ -92,12 +89,6 @@ export interface ToolActionResult {
   detail?: string;
 }
 
-export interface CredentialStatus {
-  available: boolean;
-  backend: string | null;
-  detail: string;
-}
-
 export interface SchedulerResult {
   ok: boolean;
   type: string;
@@ -110,14 +101,7 @@ export interface SchedulerResult {
 
 export interface PlatformDriver {
   name: string;
-  capabilities: { manage: boolean; credentials: boolean; schedule: boolean; nativeBash: boolean };
-  credentials: {
-    status: () => CredentialStatus;
-    displayLocation: (providerId?: string) => string;
-    read: (providerId?: string) => { key: string; backend: string } | null;
-    save: (key: string, providerId?: string) => { backend: string };
-    remove: (providerId?: string) => boolean;
-  };
+  capabilities: { manage: boolean; schedule: boolean; nativeBash: boolean };
   processes: {
     findUsingPath: (dir: string) => Array<{ pid: number; exe: string }>;
   };
@@ -147,22 +131,9 @@ export interface ToolStateRecord {
   managedSha256?: string | null;
   lastResult?: string;
   lastUpdateAt?: string;
-  verification?: {
-    provider?: string;
-    configuredModel?: string;
-    configuredEffort?: string;
-    status: 'passed' | 'failed';
-    model: string | null;
-    effort: string | null;
-    detail: string;
-    at: string;
-  };
 }
 
 export interface AppState {
-  provider: string;
-  defaultModel: string;
-  reasoningEffort: string;
   updateIntervalHours: number;
   tools: Record<string, ToolStateRecord>;
   updateTask: {
@@ -173,62 +144,7 @@ export interface AppState {
     detail?: string;
     updatedAt?: string;
   } | null;
-  keyValidation: {
-    at: string;
-    ok: boolean;
-    provider?: string;
-    model?: string | null;
-    effort?: string | null;
-    reasoning?: boolean;
-    responseModel?: string | null;
-  } | null;
   createdAt?: string;
-}
-
-export type AnyConfigArgFn = (
-  args: string[],
-  predicate: (key: string, value: string) => boolean,
-) => { key: string; value: string } | null;
-
-export interface ProviderProfile {
-  id: string;
-  title: string;
-  envKey: string | null;
-  baseUrl?: string;
-  anthropicBaseUrl?: string;
-  defaultModel: string | null;
-  defaultEffort: string | null;
-  requiresCredential: boolean;
-  detectUnsafeOverride: (params: {
-    toolName: string;
-    args: string[];
-    env: NodeJS.ProcessEnv;
-    layout: AppLayout;
-    cwd?: string;
-    anyConfigArg?: AnyConfigArgFn;
-  }) => string | null;
-  validateCredential: (
-    key: string,
-    opts?: { model?: string; effort?: string },
-  ) => Promise<{
-    ok: boolean;
-    skipped?: boolean;
-    kind?: 'network' | 'auth' | 'model' | 'http';
-    status?: number;
-    message?: string;
-    model?: string;
-    effort?: string;
-    reasoning?: boolean;
-    responseModel?: string | null;
-  }>;
-}
-
-export interface VerifyParsedOutput {
-  ok: boolean;
-  detail?: string;
-  model?: string | null;
-  text?: string;
-  effort?: string | null;
 }
 
 export interface ToolAdapter {
@@ -252,21 +168,8 @@ export interface ToolAdapter {
   ) => ToolStatus;
   describePaths: (layout: AppLayout, cwd?: string) => PathEntry[];
   notes: (layout: AppLayout) => string[];
-  isManagementCommand: (args: string[]) => boolean;
   redirectUpdateCommand?: (args: string[]) => string[] | null;
-  hasExistingVendorCredentials?: (env: NodeJS.ProcessEnv) => boolean;
-  applyAntiAutoUpdateEnv: (env: NodeJS.ProcessEnv) => void;
-  prepareProviderLaunch:
-    | ((input: {
-        args: string[];
-        env: NodeJS.ProcessEnv;
-        layout: AppLayout;
-        provider: ProviderProfile;
-        key: string;
-      }) => { args: string[]; env: NodeJS.ProcessEnv })
-    | null;
-  createVerifyPlan: ((layout: AppLayout) => { args: string[]; cleanup: () => void }) | null;
-  parseVerifyOutput: ((stdout: string) => VerifyParsedOutput) | null;
+  applyAntiAutoUpdateEnv: (env: NodeJS.ProcessEnv, layout: AppLayout) => void;
 }
 
 export type Progress = (message: string, received?: number, total?: number) => void;
@@ -275,7 +178,6 @@ export interface InstallOptions {
   operation?: 'init' | 'install' | 'update';
   progress?: Progress;
   dryRun?: boolean;
-  scheduled?: boolean;
   noSchedule?: boolean;
   scriptPath?: string;
 }

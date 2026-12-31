@@ -1,27 +1,7 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { ToolAdapter } from '../core/contracts.js';
-import { parseJsonLines, pathEntry, safeRm, sourceEnvOr } from '../core/system.js';
-import { leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
-
-const MANAGEMENT_SUBCOMMANDS = new Set(['install', 'remove', 'uninstall', 'update', 'list', 'config', 'auth', 'mcp']);
-
-interface PiEvent {
-  type?: string;
-  message?:
-    | {
-        role?: string;
-        stopReason?: string;
-        errorMessage?: string;
-        model?: string;
-        provider?: string;
-        thinkingLevel?: string;
-        content?: Array<{ type?: string; text?: string }>;
-      }
-    | string;
-  error?: string;
-}
+import { pathEntry, sourceEnvOr } from '../core/system.js';
+import { inspectNpmTool, leadingCommand, npmBinPath } from './index.js';
 
 export const piAdapter: ToolAdapter = {
   name: 'pi',
@@ -69,92 +49,15 @@ export const piAdapter: ToolAdapter = {
     ];
   },
 
-  notes(layout) {
-    if (fs.existsSync(path.join(layout.piAgentDir(), 'auth.json'))) {
-      return ['Pi uses auth.json credentials before a managed API key. No changes to auth.json'];
-    }
-    return [];
-  },
+  notes: () => [],
 
-  isManagementCommand: args => {
+  redirectUpdateCommand: args => {
     const cmd = leadingCommand(args);
-    return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
+    return cmd === 'update' && args.length === 1 ? ['update', 'pi'] : null;
   },
 
-  applyAntiAutoUpdateEnv(env) {
+  applyAntiAutoUpdateEnv(env, layout) {
     if (!env.PI_SKIP_VERSION_CHECK) env.PI_SKIP_VERSION_CHECK = '1';
-  },
-
-  prepareProviderLaunch({ args, env, layout, provider, key }) {
-    if (provider.envKey && !env[provider.envKey]) env[provider.envKey] = key;
-    if (!env.PI_SELF_UPDATE_COMMAND) {
-      env.PI_SELF_UPDATE_COMMAND = `${layout.managedBin('agx')} update pi`;
-    }
-    const out: string[] = [];
-    if (!hasFlag(args, ['--model', '--provider']) && provider.defaultModel) {
-      out.push('--provider', provider.id, '--model', provider.defaultModel);
-    }
-    if (!hasFlag(args, ['--thinking']) && provider.defaultEffort) {
-      out.push('--thinking', provider.defaultEffort);
-    }
-    return { args: [...out, ...args], env };
-  },
-
-  createVerifyPlan() {
-    const tempAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agx-pi-verify-'));
-    return {
-      args: [
-        '--agent-dir',
-        tempAgentDir,
-        '--print',
-        '--no-tools',
-        '--no-session',
-        '--no-extensions',
-        '--no-mcp',
-        '--no-skills',
-        '--no-prompt-templates',
-        '--no-context-files',
-        '--mode',
-        'json',
-        'Reply with the single word OK.',
-      ],
-      cleanup: () => safeRm(tempAgentDir),
-    };
-  },
-
-  parseVerifyOutput(stdout) {
-    const events = parseJsonLines<PiEvent>(stdout);
-    for (const ev of events) {
-      if (
-        ev.type === 'message_end' &&
-        ev.message &&
-        typeof ev.message === 'object' &&
-        ev.message.role === 'assistant'
-      ) {
-        const msg = ev.message;
-        if (msg.stopReason === 'error' || msg.errorMessage) {
-          return { ok: false, detail: String(msg.errorMessage || 'Pi returned an error').slice(0, 300) };
-        }
-        const content = Array.isArray(msg.content) ? msg.content : [];
-        const text = content
-          .map(c => (c?.type === 'text' ? c.text || '' : ''))
-          .join('')
-          .trim();
-        if (text) {
-          return {
-            ok: true,
-            model: msg.model || null,
-            provider: msg.provider || 'deepseek',
-            text,
-            effort: msg.thinkingLevel || null,
-          };
-        }
-      }
-    }
-    const err = events.find(e => e.type === 'error');
-    const detail = err
-      ? (typeof err.message === 'string' ? err.message : err.error) || 'Pi returned an error'
-      : 'No assistant response';
-    return { ok: false, detail };
+    if (!env.PI_SELF_UPDATE_COMMAND) env.PI_SELF_UPDATE_COMMAND = `${layout.managedBin('agx')} update pi`;
   },
 };

@@ -1,6 +1,6 @@
 {
   "name": "@74percent/agx",
-  "version": "1.1.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Manage agy, Claude Code, Codex, OpenCode, and Pi from one terminal.",
   "license": "MIT",

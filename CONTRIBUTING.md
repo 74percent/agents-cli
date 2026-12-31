@@ -22,16 +22,16 @@ git diff --check
 
 `npm run check` checks formatting and types, builds the CLI, and runs the tests.
 The deployment check uses a temporary home and runs the deployed manager offline.
-Linux also runs the full CLI integration tests with local HTTP fixtures and offline npm;
-other platforms run the platform-neutral smoke tests.
-The suite needs no provider key. Run live installations and scheduler changes
-only in a disposable account.
+Linux also runs the full CLI integration tests with local HTTP fixtures and
+offline npm; other platforms run the platform-neutral smoke tests. The suite
+runs offline with synthetic data. Before a release, run the real-machine plan in
+[docs/TESTING.md](docs/TESTING.md).
 
 ### Try a local build
 
 ```sh
 npm run build
-node dist/cli.js init --provider none --dry-run
+node dist/cli.js init --dry-run
 ```
 
 Remove `--dry-run` to install the manager and enabled tools. To deploy the
@@ -42,12 +42,6 @@ inspect without installing, run `node dist/cli.js list` after a build.
 dependency licenses in `dist/NOTICE`. The manager has no external runtime
 dependencies. Review the build output before deploying.
 
-### Release history
-
-The project is distributed as source. Build and deploy from a checkout, or
-tag a revision and share the tag for reproducible installs. Earlier revisions
-were also published to the npm registry.
-
 ### Release checklist
 
 1. Merge the release changes into `main`.
@@ -56,10 +50,6 @@ were also published to the npm registry.
    with Node.js 22 and 26. CI runs the same matrix.
 4. Commit, tag the commit as `v<version>`, and push `main` and the tag. Do not
    publish the package to npm; it is marked private.
-
-Upgrading a deployed `v1.0.0` source installation is supported by
-`npm run deploy`; it replaces the unbundled library only after verifying
-`~/.agx/lib` ownership.
 
 ## Code conventions
 
@@ -71,7 +61,7 @@ Upgrading a deployed `v1.0.0` source installation is supported by
   and operating system integrations in `src/platform/`.
 - Check the current system’s capabilities. Avoid assumptions about how it was started.
 - Keep `list` and `info` read-only. Verify ownership before replacing files.
-  Preserve vendor settings, credentials, sessions, and unrelated installations.
+  Preserve vendor settings, sessions, and unrelated installations.
 
 ## Pull requests
 

@@ -24,6 +24,7 @@ import {
   shortOutput,
 } from '../core/system.js';
 import { nativeRemoval, retryNotice } from './common.js';
+import { brewOwner } from './brew.js';
 
 export function agyRemovalFiles(layout: AppLayout, record: ToolStateRecord) {
   const file = layout.vendorAgyCandidates()[0];
@@ -56,14 +57,14 @@ export async function installOrReuseNativeVendor(
       action: 'Failed',
       detail: 'Existing vendor entry failed its version check.',
     };
-  if (installed.installed) {
+  const brew = installed.installed && installed.program ? brewOwner(layout, installed.program) : null;
+  if (installed.installed && !brew) {
     recordToolState(state, adapter.name, {
       version: installed.version || null,
 
       lastResult: 'Vendor managed (detected)',
     });
-    if (!opts.dryRun && !opts.scheduled)
-      appendLog(layout, `${adapter.name} reused, vendor managed: ${installed.version || 'unknown'}`);
+    if (!opts.dryRun) appendLog(layout, `${adapter.name} reused, vendor managed: ${installed.version || 'unknown'}`);
     return {
       tool: adapter.name,
       ok: true,
@@ -147,6 +148,15 @@ export async function installOrReuseNativeVendor(
     opts.progress?.(`Verifying ${adapter.title}`);
     const check = adapter.inspect(layout, { inspectOnly: false });
     if (!check.installed || !check.healthy) throw new Error(`${adapter.name} installed but version check failed`);
+    if (brew && check.program) {
+      let current = check.program;
+      try {
+        current = fs.realpathSync(current);
+      } catch {
+        /* keep the reported path */
+      }
+      if (current === brew.path) throw new Error(`${adapter.name} installer did not replace the Homebrew installation`);
+    }
     recordToolState(state, adapter.name, {
       version: check.version || null,
 

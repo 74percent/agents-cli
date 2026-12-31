@@ -164,7 +164,7 @@ test('GET gets a fresh timeout per attempt and stops after three attempts', asyn
   assert.deepEqual(delays, [2000, 5000]);
 });
 
-test('permanent errors, validation failures and model requests are never retried', async t => {
+test('permanent errors and non-GET operations are never retried', async t => {
   const delays = captureBackoff(t);
   const url = 'https://example.test/test';
   const responses = [404, 200, 503, 0];

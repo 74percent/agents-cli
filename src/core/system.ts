@@ -504,13 +504,6 @@ export function assertManagedLauncher(
   return st;
 }
 
-export class NoSecureStoreError extends Error {
-  constructor(message?: string) {
-    super(message || 'No secure credential store available');
-    this.name = 'NoSecureStoreError';
-  }
-}
-
 export function isMuslLinux(): boolean {
   return fs.existsSync('/lib/ld-musl-x86_64.so.1') || fs.existsSync('/lib/ld-musl-aarch64.so.1');
 }

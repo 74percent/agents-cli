@@ -4,12 +4,10 @@ import { spawnSync } from 'node:child_process';
 import type { AppLayout, PlatformDriver } from '../core/contracts.js';
 import {
   assertManagedLauncher,
-  checkLayoutDirectory,
   cleanSecretEnv,
   ensureFileContent,
   findExecutable,
   isOwnedWindowsLauncher,
-  NoSecureStoreError,
   nowIso,
   pathKey,
   pruneBackupsForPrefix,
@@ -34,20 +32,17 @@ const runPs = (ps: string, script: string, input?: string, timeout = 20_000) =>
     env: cleanSecretEnv(process.env),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-const DPAPI_SETUP = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; ";
-const DPAPI_PROTECT = '[Security.Cryptography.ProtectedData]::Protect($bytes,$null,"CurrentUser")';
-const DPAPI_UNPROTECT = '[Security.Cryptography.ProtectedData]::Unprotect($blob,$null,"CurrentUser")';
-const cmdShim = (tool: string | null, scheduled = false) =>
+const cmdShim = (tool: string | null, update = false) =>
   `@ECHO off
 REM managed by agx
 SETLOCAL
-${scheduled ? 'SET "PATH=%~dp0..\\bin;%LOCALAPPDATA%\\pi-node\\current;%ProgramFiles%\\nodejs;%PATH%"\n' : ''}SET "AGX_NODE=node"
+${update ? 'SET "PATH=%~dp0..\\bin;%LOCALAPPDATA%\\pi-node\\current;%ProgramFiles%\\nodejs;%PATH%"\nSET "AGX_SCHEDULED=1"\n' : ''}SET "AGX_NODE=node"
 where /Q node 2>NUL || (
   IF EXIST "%LOCALAPPDATA%\\pi-node\\current\\node.exe" (SET "AGX_NODE=%LOCALAPPDATA%\\pi-node\\current\\node.exe") ^
   ELSE IF EXIST "%ProgramFiles%\\nodejs\\node.exe" (SET "AGX_NODE=%ProgramFiles%\\nodejs\\node.exe") ^
   ELSE (ECHO agx: Node.js ^>= 22.19.0 is required 1>&2 & EXIT /B 127)
 )
-"%AGX_NODE%" ${scheduled ? '"%~dp0cli.js" update --scheduled' : tool ? `"%~dp0..\\lib\\launcher.js" ${tool} %*` : '"%~dp0..\\lib\\cli.js" %*'}
+"%AGX_NODE%" ${update ? '"%~dp0cli.js" update' : tool ? `"%~dp0..\\lib\\launcher.js" ${tool} %*` : '"%~dp0..\\lib\\cli.js" %*'}
 EXIT /B %ERRORLEVEL%
 `.replace(/\n/g, '\r\n');
 
@@ -150,36 +145,6 @@ export function prependWindowsPath(current: string, bin: string): string {
 }
 
 export function createWin32Platform(layout: AppLayout): PlatformDriver {
-  let dpapiReady: boolean | undefined;
-  const dpapiOk = (): boolean => {
-    const ps = findPs(layout.env.PATH);
-    if (!ps) return false;
-    if (dpapiReady !== undefined) return dpapiReady;
-    const r = runPs(
-      ps,
-      DPAPI_SETUP + `$bytes=[byte[]]@(42); $blob=${DPAPI_PROTECT}; [Console]::Write((${DPAPI_UNPROTECT})[0])`,
-      undefined,
-      10_000,
-    );
-    return (dpapiReady = !r.error && r.status === 0 && r.stdout.trim() === '42');
-  };
-  const dpapiFile = (id: string) => {
-    const file = layout.credentialFile(id);
-    checkLayoutDirectory(layout, layout.credsDir);
-    const st = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (st && !st.isFile()) throw new Error('Expected a regular DPAPI credential file.');
-    return file;
-  };
-  const dpapiTransform = (script: string, input: string, trimOutput: boolean): string => {
-    const ps = findPs(layout.env.PATH);
-    if (!ps) throw new NoSecureStoreError('Windows DPAPI requires PowerShell.');
-    const r = runPs(ps, DPAPI_SETUP + '$inputText=[Console]::In.ReadToEnd(); ' + script, input);
-    const out = trimOutput ? (r.stdout || '').trim() : r.stdout || '';
-    if (r.error || r.status !== 0 || !out)
-      throw new Error('Windows DPAPI failed. Check the Windows account and PowerShell access.');
-    return out;
-  };
-
   const backupUserPath = (value: string) => {
     try {
       fs.mkdirSync(layout.backupsDir, { recursive: true });
@@ -192,45 +157,7 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
 
   return {
     name: 'win32',
-    capabilities: { manage: true, credentials: true, schedule: true, nativeBash: false },
-    credentials: {
-      status: () =>
-        dpapiOk()
-          ? { available: true, backend: 'windows-dpapi', detail: `Using Windows DPAPI (${layout.credentialFile()})` }
-          : { available: false, backend: null, detail: 'Windows DPAPI is unavailable. Refusing plaintext storage.' },
-      displayLocation: (id = 'deepseek') => layout.credentialFile(id),
-      read(id = 'deepseek') {
-        const file = dpapiFile(id);
-        if (!fs.existsSync(file)) return null;
-        const input = fs.readFileSync(file).toString('base64');
-        const key = dpapiTransform(
-          `$blob=[Convert]::FromBase64String($inputText.Trim()); [Console]::Write([Text.Encoding]::UTF8.GetString(${DPAPI_UNPROTECT}))`,
-          input,
-          false,
-        );
-        return { backend: 'windows-dpapi', key };
-      },
-      save(key, id = 'deepseek') {
-        const file = dpapiFile(id);
-        if (!dpapiOk()) throw new NoSecureStoreError(this.status().detail);
-        const output = dpapiTransform(
-          `$bytes=[Text.Encoding]::UTF8.GetBytes($inputText); [Console]::Write([Convert]::ToBase64String(${DPAPI_PROTECT}))`,
-          key,
-          true,
-        );
-        const blob = Buffer.from(output, 'base64');
-        if (!blob.length || blob.toString('base64') !== output) throw new Error('Invalid Windows DPAPI response.');
-        fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
-        writeFileAtomic(file, blob, 0o600);
-        return { backend: 'windows-dpapi' };
-      },
-      remove(id = 'deepseek') {
-        const file = dpapiFile(id);
-        if (!fs.existsSync(file)) return false;
-        fs.unlinkSync(file);
-        return true;
-      },
-    },
+    capabilities: { manage: true, schedule: true, nativeBash: false },
     processes: {
       findUsingPath(dir) {
         const ps = findPs(layout.env.PATH);

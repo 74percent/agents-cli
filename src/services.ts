@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type {
   AppContext,
@@ -9,19 +8,13 @@ import type {
   PathEntry,
   PlatformDriver,
   Progress,
-  ProviderProfile,
+  RuntimeCheck,
   SchedulerResult,
   ToolActionResult,
   ToolAdapter,
   ToolStateRecord,
 } from './core/contracts.js';
-import {
-  DEFAULT_EFFORT,
-  DEFAULT_MODEL,
-  UPDATE_INTERVAL_HOURS,
-  createLayout,
-  type LayoutOptions,
-} from './core/paths.js';
+import { UPDATE_INTERVAL_HOURS, createLayout, type LayoutOptions } from './core/paths.js';
 import {
   appendLog,
   ensureRootDirs,
@@ -35,8 +28,6 @@ import {
   assertManagedLauncher,
   atomicTempTarget,
   checkLayoutDirectory,
-  cleanSecretEnv,
-  execAsync,
   inspectManagedPrefix,
   nowIso,
   pathEntries,
@@ -46,23 +37,13 @@ import {
   statPath,
   sweepStages,
 } from './core/system.js';
-import { withLock } from './core/lock.js';
 import { createPlatform } from './platform/index.js';
 import { ADAPTERS, adapterByName, inspectCommandPath } from './adapters/index.js';
-import { probeLauncher, checkPath, summarize, type Acceptance } from './acceptance.js';
-import { providerById } from './providers.js';
+import { probeLauncher, checkPath, summarize } from './acceptance.js';
 import { installOrUpdateNpm, uninstallManagedNpmPackage } from './installers/npm.js';
 
-import { migrateCopies, npmPrefixes } from './installers/migrate.js';
+import { migrateCopies } from './installers/migrate.js';
 import { agyRemovalFiles, installOrReuseNativeVendor } from './installers/native.js';
-
-interface VerifyResult {
-  tool: string;
-  ok: boolean;
-  detail: string;
-  model?: string | null;
-  effort?: string | null;
-}
 
 export interface ContextOptions extends Omit<LayoutOptions, 'platform'> {
   platformName?: LayoutOptions['platform'];
@@ -73,60 +54,6 @@ export interface ContextOptions extends Omit<LayoutOptions, 'platform'> {
 export function createContext(opts: ContextOptions = {}): AppContext {
   const layout = opts.layout || createLayout({ home: opts.home, env: opts.env, platform: opts.platformName });
   return { layout, platform: opts.platform || createPlatform(layout) };
-}
-
-function clearVerification(state: AppState, providerId?: string): void {
-  if (!providerId || !state.keyValidation?.provider || state.keyValidation.provider === providerId) {
-    state.keyValidation = null;
-  }
-  for (const tool of Object.values(state.tools)) {
-    if (!providerId || !tool.verification?.provider || tool.verification.provider === providerId) {
-      delete tool.verification;
-    }
-  }
-}
-
-export function configureProvider(state: AppState, provider: string, model: string, effort: string): void {
-  if (provider !== state.provider || model !== state.defaultModel || effort !== state.reasoningEffort) {
-    clearVerification(state);
-  }
-  state.provider = provider;
-  state.defaultModel = model;
-  state.reasoningEffort = effort;
-}
-
-export async function removeCredential(ctx: AppContext, providerId: string) {
-  return withLock(ctx.layout, { waitMs: 60_000 }, () => {
-    const result = ctx.platform.credentials.remove(providerId);
-    let stateWarning: string | null = null;
-    if (fs.existsSync(ctx.layout.stateFile)) {
-      try {
-        const state = loadState(ctx.layout);
-        clearVerification(state, providerId);
-        saveState(ctx.layout, state);
-      } catch (err) {
-        stateWarning = (err as Error).message;
-      }
-    }
-    return { result, stateWarning };
-  });
-}
-
-/** Call only after the interactive prompt and remote validation have finished. */
-export async function saveValidatedCredential(
-  ctx: AppContext,
-  providerId: string,
-  key: string,
-  validation: NonNullable<AppState['keyValidation']>,
-): Promise<void> {
-  await withLock(ctx.layout, { waitMs: 60_000 }, () => {
-    const state = loadState(ctx.layout);
-    ctx.platform.credentials.save(key, providerId);
-    clearVerification(state);
-    state.provider = providerId;
-    state.keyValidation = { ...validation, provider: providerId };
-    saveState(ctx.layout, state);
-  });
 }
 
 function inspectTool(layout: AppLayout, adapter: ToolAdapter, record?: ToolStateRecord) {
@@ -214,21 +141,10 @@ export function installationCompleted(result: ToolActionResult) {
 async function runInstaller(adapter: ToolAdapter, ctx: AppContext, state: AppState, opts: InstallOptions) {
   const execCtx = { ...ctx, state: opts.dryRun ? structuredClone(state) : state };
   const install = adapter.kind === 'native' ? installOrReuseNativeVendor : installOrUpdateNpm;
-  const previousVersion = state.tools[adapter.name]?.version;
   const result = await install(adapter, execCtx, opts);
   if (!opts.dryRun) {
     const record = (state.tools[adapter.name] ??= {});
-    const completed = installationCompleted(result);
-    const replaced = result.outcome === 'installed';
-    if (
-      record.verification &&
-      (replaced ||
-        previousVersion !== record.version ||
-        (!completed && !inspectTool(ctx.layout, adapter, record).healthy))
-    ) {
-      delete record.verification;
-    }
-    if (completed) record.management = 'managed';
+    if (installationCompleted(result)) record.management = 'managed';
   }
   return result;
 }
@@ -261,7 +177,6 @@ export function cleanupStaging(layout: AppLayout): number {
     updateScript,
     ...['agx', ...ADAPTERS.map(a => a.name)].flatMap(layout.managedBinVariants),
   ];
-  if (layout.platform !== 'darwin') files.push(layout.credentialFile());
   for (const dir of new Set(files.map(file => path.dirname(file)))) {
     checkLayoutDirectory(layout, dir);
     if (!fs.existsSync(dir)) continue;
@@ -336,7 +251,6 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
         const record = state.tools[result.tool];
         const check = result.runtime;
         const reason = `launcher ${check.runtime}, PATH ${check.path}${check.conflict ? `: ${check.conflict}` : ''}`;
-        delete record.verification;
         record.lastResult = 'Launcher check failed';
         Object.assign(result, {
           ok: false,
@@ -353,17 +267,13 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
 // Only explicit setup can migrate outside installations. Updates never opt in.
 export function migrateInstallations(ctx: AppContext, results: ToolActionResult[], opts: InstallOptions) {
   const eligible = results.filter(
-    r =>
-      r.ok &&
-      (r.outcome === 'installed' || r.outcome === 'reused' || (opts.dryRun && r.outcome === 'preview')) &&
-      adapterByName(r.tool)?.kind === 'npm',
+    r => r.ok && (r.outcome === 'installed' || r.outcome === 'reused' || (opts.dryRun && r.outcome === 'preview')),
   );
-  if (!eligible.length || opts.scheduled) return;
+  if (!eligible.length) return;
   opts.progress?.('Checking previous installations');
-  const prefixes = npmPrefixes(ctx.layout);
   for (const result of eligible) {
     const adapter = adapterByName(result.tool)!;
-    const notes = migrateCopies(ctx, adapter, result, prefixes, Boolean(opts.dryRun));
+    const notes = migrateCopies(ctx, adapter, result, Boolean(opts.dryRun));
     for (const message of notes) {
       if (!opts.dryRun) appendLog(ctx.layout, `${result.tool}: ${message}`);
       result.detail = [result.detail, message].filter(Boolean).join(', ');
@@ -509,163 +419,10 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   return result;
 }
 
-function modelCheck(name: string, state: Partial<AppState> | null | undefined, provider: ProviderProfile) {
-  const model = state?.defaultModel || provider.defaultModel || DEFAULT_MODEL;
-  const effort = state?.reasoningEffort || provider.defaultEffort || DEFAULT_EFFORT;
-  const saved = state?.tools?.[name]?.verification;
-  const verification =
-    saved?.provider === provider.id && saved.configuredModel === model && saved.configuredEffort === effort
-      ? saved
-      : null;
-  return { model, effort, verification };
-}
-
-export function modelStatusForTool(toolName: string, state?: Partial<AppState> | null, hasKey?: boolean): string {
-  if (toolName === 'agy') return 'Uses vendor authentication. Run agy login to sign in.';
-  const provider = providerById(state?.provider);
-  if (!provider || !provider.requiresCredential) return 'No managed provider configured (pure CLI management mode).';
-  const { model, effort, verification: v } = modelCheck(toolName, state, provider);
-  if (hasKey === false) return `Unverified (configured: ${model} / ${effort}, ${provider.title} key unavailable)`;
-  if (v?.status === 'passed') {
-    const describe = (field: string, reported: string | null, configured: string) =>
-      reported ? `reported ${field}: ${reported}` : `configured ${field}: ${configured}`;
-    const status = hasKey ? 'Connected' : 'Last check passed';
-    return `${status} (${describe('model', v.model, model)}, ${describe('effort', v.effort, effort)})`;
-  }
-  if (v?.status === 'failed')
-    return `${hasKey ? 'Failed' : 'Last check failed'}: ${v.detail || 'unknown error'} (configured: ${model} / ${effort})`;
-  const reason = hasKey ? 'no model test recorded' : 'credential not checked';
-  return `Unverified (configured: ${model} / ${effort}, ${reason})`;
-}
-
-export async function verifyOneTool(
-  adapter: ToolAdapter,
-  ctx: AppContext,
-  opts: { args?: string[]; timeout?: number } = {},
-): Promise<VerifyResult> {
-  if (!adapter.createVerifyPlan || !adapter.parseVerifyOutput)
-    return { tool: adapter.name, ok: false, detail: 'No verification command available' };
-  const plan = adapter.createVerifyPlan(ctx.layout);
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agx-model-test-'));
-  try {
-    const r = await execAsync(ctx.layout.managedBin(adapter.name), opts.args || plan.args, {
-      cwd,
-      env: {
-        ...cleanSecretEnv(ctx.layout.env),
-        HOME: ctx.layout.home,
-        USERPROFILE: ctx.layout.home,
-        AGX_VERIFY_NO_TOOLS: '1',
-      },
-      timeout: opts.timeout ?? 120_000,
-    });
-    const parsed = adapter.parseVerifyOutput(r.stdout);
-    const combined = sanitizeDetail(`${r.stderr || ''}\n${r.stdout || ''}`);
-    if (!r.ok || !parsed.ok)
-      return {
-        tool: adapter.name,
-        ok: false,
-        detail: (parsed.ok ? r.error : parsed.detail) || combined.slice(0, 300) || 'No valid response',
-      };
-    return {
-      tool: adapter.name,
-      ok: true,
-      model: parsed.model || null,
-      effort: parsed.effort || null,
-      detail: `Response: ${sanitizeDetail(parsed.text || 'OK').slice(0, 100)}`,
-    };
-  } finally {
-    try {
-      plan.cleanup?.();
-    } catch {
-      /* ignore */
-    }
-    try {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-export async function verifyInstalledTools(
-  ctx: AppContext,
-  state: AppState,
-  installs: ToolActionResult[],
-  progress?: Progress,
-): Promise<VerifyResult[]> {
-  const results: VerifyResult[] = [];
-  const provider = providerById(state.provider);
-  if (!provider?.requiresCredential) return results;
-  const targets = ADAPTERS.filter(a => {
-    if (a.kind === 'native' || !isToolManaged(state.tools[a.name])) return false;
-    if (!installs.some(r => r.tool === a.name && installationCompleted(r))) return false;
-    if (modelCheck(a.name, state, provider).verification?.status === 'passed') return false;
-    const status = inspectTool(ctx.layout, a, state.tools[a.name]);
-    return status.healthy && status.bound;
-  });
-  for (const adapter of targets) {
-    progress?.(
-      `[${results.length + 1}/${targets.length}] Checking ${provider.title} connectivity with ${adapter.title}`,
-    );
-    const r: VerifyResult = await verifyOneTool(adapter, ctx).catch(() => ({
-      tool: adapter.name,
-      ok: false,
-      detail: 'CLI connectivity test failed',
-    }));
-    results.push(r);
-    state.tools[adapter.name] = {
-      ...(state.tools[adapter.name] || {}),
-      verification: {
-        provider: state.provider,
-        configuredModel: state.defaultModel,
-        configuredEffort: state.reasoningEffort,
-        status: r.ok ? 'passed' : 'failed',
-        model: r.ok ? (r.model ?? null) : null,
-        effort: r.ok ? (r.effort ?? null) : null,
-        detail: r.ok ? 'Connected' : 'CLI connectivity test failed',
-        at: nowIso(),
-      },
-    };
-    saveState(ctx.layout, state);
-  }
-  return results;
-}
-
-export async function acceptInstallation(
-  ctx: AppContext,
-  state: AppState,
-  results: ToolActionResult[],
-  progress?: Progress,
-  originalPath?: string,
-) {
-  const eligible = results.filter(r => r.runtime?.runtime === 'OK' && adapterByName(r.tool)?.kind === 'npm');
-  const provider = providerById(state.provider);
-  let credentials: Acceptance['model'] = 'Not checked';
-  if (eligible.length && provider?.requiresCredential) {
-    try {
-      credentials = ctx.platform.credentials.read(provider.id)?.key ? 'Cached' : 'No key';
-    } catch {
-      credentials = 'Unavailable';
-    }
-  }
-  const checks = credentials === 'Cached' ? await verifyInstalledTools(ctx, state, eligible, progress) : [];
-  const rows = results.map((r): Acceptance => {
+export function acceptInstallation(ctx: AppContext, results: ToolActionResult[], originalPath?: string) {
+  const rows = results.map((r): RuntimeCheck => {
     checkPath(ctx.layout, r, originalPath);
-    const runtime = r.runtime ?? { tool: r.tool, version: r.version || null, runtime: 'Skipped', path: 'Missing' };
-    const check = checks.find(c => c.tool === r.tool);
-    const model =
-      runtime.runtime !== 'OK'
-        ? 'Not checked'
-        : adapterByName(r.tool)?.kind === 'native'
-          ? 'Login required'
-          : check
-            ? check.ok
-              ? 'Connected'
-              : 'Failed'
-            : credentials === 'Cached' && modelCheck(r.tool, state, provider!).verification?.status !== 'passed'
-              ? 'Unavailable'
-              : credentials;
-    return { ...runtime, model };
+    return r.runtime ?? { tool: r.tool, version: r.version || null, runtime: 'Skipped', path: 'Missing' };
   });
   return summarize(rows);
 }
@@ -827,8 +584,6 @@ export function buildDoctor(ctx: AppContext, state?: Partial<AppState> | null) {
     binDir: layout.binDir,
     binOnPath: pathEntries(layout.env.PATH, layout.platform).some(d => pathKey(d, layout.platform) === binKey),
     capabilities: platform.capabilities,
-    provider: providerById(state?.provider)?.id || null,
-    credentials: platform.credentials.status(),
     scheduler: state?.updateTask || null,
     logFile: readLogPath(layout),
     activeLock: fs.existsSync(path.join(layout.lockDir, 'update.lock.d')),
@@ -851,9 +606,7 @@ export function renderDoctor(r: ReturnType<typeof buildDoctor>): string {
     `Node.js        v${r.nodeVersion}`,
     `Managed root   ${r.managedRoot}`,
     `Bin on PATH    ${r.binOnPath ? 'yes' : `no (add ${r.binDir})`}`,
-    `Capabilities   manage=${r.capabilities.manage}, credentials=${r.capabilities.credentials}, schedule=${r.capabilities.schedule}`,
-    `Provider       ${r.provider || 'none'}`,
-    `Credentials    ${r.credentials.available ? `available (${r.credentials.backend})` : `unavailable — ${r.credentials.detail}`}`,
+    `Capabilities   manage=${r.capabilities.manage}, schedule=${r.capabilities.schedule}`,
     `Scheduler      ${r.scheduler?.detail || 'Not registered'}`,
     `Active lock    ${r.activeLock ? 'yes' : 'no'}`,
     `Staging items  ${r.stagingCount}`,

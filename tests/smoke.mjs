@@ -155,7 +155,6 @@ await test('init dry-run with disabled tools writes nothing', () => {
     fs.mkdirSync(root, { recursive: true });
     const state = {
       ...createInitialState(),
-      provider: 'none',
       tools: Object.fromEntries(
         ['agy', 'claude', 'codex', 'opencode', 'pi'].map(tool => [tool, { management: 'disabled' }]),
       ),
@@ -163,7 +162,7 @@ await test('init dry-run with disabled tools writes nothing', () => {
     const file = path.join(root, 'state.json');
     fs.writeFileSync(file, JSON.stringify(state));
     const before = fs.readFileSync(file, 'utf8');
-    const res = runCli(['init', '--provider', 'none', '--no-schedule', '--dry-run'], { home });
+    const res = runCli(['init', '--no-schedule', '--dry-run'], { home });
     assert.equal(res.status, 0, res.stderr + res.stdout);
     assert.match(res.stdout, /Preview only\. No changes will be made\./);
     assert.equal(fs.readFileSync(file, 'utf8'), before);
@@ -221,7 +220,7 @@ await linuxTest('npm removes its own package, keeps data, and respects opt-out o
     assert.equal(fs.readFileSync(path.join(prefix, 'notes'), 'utf8'), 'keep');
     assert.equal(fs.readFileSync(config, 'utf8'), 'model = "custom"');
     assert.equal(runCli(['remove', 'codex'], { home }).status, 0);
-    assert.equal(runCli(['update', '--scheduled'], { home }).status, 0);
+    assert.equal(runCli(['update'], { home }).status, 0);
     assert.equal(fs.existsSync(entry), false);
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'state.json'))).tools.codex.management, 'disabled');
   } finally {
@@ -271,7 +270,7 @@ await linuxTest('remove agy preserves a pre-existing executable and user setting
     const res = runCli(['remove', 'agy'], { home });
     assert.equal(res.status, 0);
     assert.equal(fs.existsSync(path.join(cliRoot, 'bin', 'agy')), false);
-    assert.equal(runCli(['update', '--scheduled'], { home }).status, 0);
+    assert.equal(runCli(['update'], { home }).status, 0);
     assert.equal(fs.existsSync(path.join(cliRoot, 'bin', 'agy')), false);
     assert.equal(fs.existsSync(vendor), true);
     assert.equal(fs.existsSync(path.join(dataDir, 'settings.json')), true);
@@ -311,7 +310,7 @@ await linuxTest('Claude removal keeps an unowned installation and settings', () 
     assert.equal(fs.existsSync(path.join(wrapperDir, 'claude')), false);
     assert.ok(fs.existsSync(entry));
     assert.ok(fs.existsSync(versionFile));
-    assert.equal(runCli(['update', '--scheduled'], { home }).status, 0);
+    assert.equal(runCli(['update'], { home }).status, 0);
     assert.equal(fs.existsSync(path.join(wrapperDir, 'claude')), false);
     assert.equal(fs.readFileSync(path.join(claudeConfigDir, 'settings.json'), 'utf8'), '{"model":"x"}\n');
   } finally {
@@ -319,7 +318,7 @@ await linuxTest('Claude removal keeps an unowned installation and settings', () 
   }
 });
 
-await linuxTest('init and install distinguish retained copies, failed cleanup and cached model checks', async () => {
+await linuxTest('init and install distinguish retained copies', async () => {
   const home = makeTemp();
   const name = '@opencode/cli';
   const version = '2.0.0';
@@ -345,31 +344,19 @@ await linuxTest('init and install distinguish retained copies, failed cleanup an
     put(app + '.bin/opencode', '#!/bin/sh\n[ "$1" = --version ] || exit 9\necho 2.0.0\n');
     const old = put('.opencode/bin/opencode', 'old');
     const tools = Object.fromEntries(['agy', 'claude', 'pi', 'codex'].map(tool => [tool, { management: 'disabled' }]));
-    tools.opencode = {
-      management: 'managed',
-      version,
-      verification: {
-        status: 'passed',
-        provider: 'deepseek',
-        configuredModel: 'deepseek-flash',
-        configuredEffort: 'high',
-      },
-    };
+    tools.opencode = { management: 'managed', version };
     put('.agx/state.json', { ...createInitialState(), tools });
     const invoke = (...args) => runCliAsync(args, { home, env });
-    const setup = await invoke('init', '--no-schedule', '--no-key');
+    const setup = await invoke('init', '--no-schedule');
     assert.equal(setup.status, 0, setup.stderr + setup.stdout);
     assert.match(setup.stdout, /Retained standalone OpenCode/);
     assert.doesNotMatch(setup.stdout, /retry agx install|Setup incomplete/i);
-    put('.agx/credentials/deepseek.cred', 'fixture');
-    put('bin/systemd-creds', '#!/bin/sh\necho testing-only\n');
-    assert.match(setup.stdout, /OpenCode\s+2\.0\.0\s+OK\s+Restart required\s+No key/);
+    assert.match(setup.stdout, /OpenCode\s+2\.0\.0\s+OK\s+Restart required/);
     env.PATH = path.join(home, '.agx/bin') + ':' + env.PATH;
     const install = await invoke('install', 'opencode');
     assert.equal(install.status, 0, install.stderr + install.stdout);
-    assert.match(install.stdout, /OpenCode\s+2\.0\.0\s+OK\s+OK\s+Cached/);
+    assert.match(install.stdout, /OpenCode\s+2\.0\.0\s+OK\s+OK/);
     assert.match(install.stdout, /1\/1 managed launchers runnable/);
-    assert.doesNotMatch(install.stderr, /Checking DeepSeek connectivity/);
     assert.equal(fs.readFileSync(old, 'utf8'), 'old');
     const conflict = put('bin/opencode', '#!/bin/sh\nexit 75\n');
     const shadowed = runCli(['doctor', '--json'], {
@@ -386,30 +373,6 @@ await linuxTest('init and install distinguish retained copies, failed cleanup an
     assert.equal(mismatch.status, 1);
     assert.equal(JSON.parse(mismatch.stdout).runtime[0].runtime, 'Mismatch');
     fs.writeFileSync(real, '#!/bin/sh\n[ "$1" = --version ] || exit 9\necho 2.0.0\n');
-    const pkg = 'old/lib/node_modules/' + name;
-    put(pkg + '/package.json', { name, version: '1.0.0', bin: { opencode: 'index.js' } });
-    const target = put(pkg + '/index.js', 'old');
-    fs.mkdirSync(path.join(home, 'old/bin'), { recursive: true });
-    fs.symlinkSync(target, path.join(home, 'old/bin/opencode'));
-    put('bin/npm', '#!/bin/sh\nif [ "$1" = prefix ]; then echo "$npm_config_prefix"; exit 0; fi\nexit 1\n');
-    for (const args of [
-      ['init', '--no-schedule', '--no-key'],
-      ['install', 'opencode'],
-    ]) {
-      const failure = await invoke(...args);
-      assert.equal(failure.status, 1, failure.stderr + failure.stdout);
-      assert.match(failure.stdout, /Migration failed.*npm uninstall failed/);
-      assert.match(failure.stdout, /retry agx install opencode/);
-      assert.ok(fs.existsSync(target));
-    }
-    fs.unlinkSync(path.join(home, 'bin/npm'));
-    const current = JSON.parse(fs.readFileSync(path.join(home, '.agx/state.json'), 'utf8'));
-    delete current.tools.opencode.verification;
-    put('.agx/state.json', current);
-    const rejected = await invoke('init', '--no-schedule', '--no-key');
-    assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
-    assert.match(rejected.stdout, /OpenCode\s+2\.0\.0\s+OK\s+OK\s+Failed/);
-    assert.doesNotMatch(rejected.stdout, /Setup complete/);
   } finally {
     server.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -509,27 +472,6 @@ await linuxTest('in-use tool defers update and keeps old program', async () => {
       }
     }
     server.close();
-    fs.rmSync(home, { recursive: true, force: true });
-  }
-});
-
-await linuxTest('credential store fails closed without a backend', async () => {
-  const home = makeTemp();
-  try {
-    const script = `import { createPlatform } from './dist/platform/index.js';
-      import { createLayout } from './dist/core/paths.js';
-      import { NoSecureStoreError } from './dist/platform/index.js';
-      const platform = createPlatform(createLayout());
-      if (platform.credentials.status().available) process.exit(1);
-      try { platform.credentials.save('dummy'); process.exit(2); }
-      catch (err) { if (!(err instanceof NoSecureStoreError)) throw err; }`;
-    const res = spawnSync(node, ['--input-type=module', '-e', script], {
-      cwd: projectRoot,
-      env: { HOME: home, USERPROFILE: home, PATH: home },
-    });
-    assert.equal(res.status, 0, res.stderr.toString());
-    assert.deepEqual(fs.readdirSync(home), []);
-  } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

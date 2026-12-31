@@ -54,15 +54,23 @@ try {
   const original = stamp();
   assert.equal(deploy().status, 0);
   assert.equal(stamp(), original, 'An unchanged manager should be reused');
-  fs.writeFileSync(metadata, JSON.stringify({ name: pkg.name, version: '0.0.1', type: 'module' }));
-  fs.mkdirSync(path.join(layout.libDir, 'core'));
+  // Reject entries that are neither bundled nor part of a recognizable v1.0.0 deployment.
+  fs.mkdirSync(path.join(layout.libDir, 'unexpected'));
   assert.match(deploy().stderr, /Cannot confirm ownership/);
-  fs.rmdirSync(path.join(layout.libDir, 'core'));
+  fs.rmdirSync(path.join(layout.libDir, 'unexpected'));
+  // Simulate a v1.0.0 source deployment: unbundled tsc output, lockfile and production dependencies.
+  fs.writeFileSync(metadata, JSON.stringify({ name: 'agx', version: '1.0.0', type: 'module' }));
+  fs.mkdirSync(path.join(layout.libDir, 'core'));
+  fs.mkdirSync(path.join(layout.libDir, 'adapters'));
+  fs.mkdirSync(path.join(layout.libDir, 'node_modules'));
+  fs.writeFileSync(path.join(layout.libDir, 'package-lock.json'), '{}\n');
   const upgrade = deploy();
   assert.equal(upgrade.status, 0, upgrade.stderr);
   assert.equal(JSON.parse(fs.readFileSync(metadata, 'utf8')).name, pkg.name);
-  assert.equal(fs.existsSync(path.join(layout.libDir, 'core')), false);
-  assert.equal(fs.existsSync(path.join(layout.libDir, 'node_modules')), false);
+  assert.equal(JSON.parse(fs.readFileSync(metadata, 'utf8')).version, pkg.version);
+  for (const removed of ['adapters', 'core', 'node_modules', 'package-lock.json']) {
+    assert.equal(fs.existsSync(path.join(layout.libDir, removed)), false, removed);
+  }
   console.log('Isolated deployment passed');
 } finally {
   fs.rmSync(home, { recursive: true, force: true });

@@ -147,12 +147,6 @@ export async function fetchJson<T = unknown>(urlString: string, opts: RequestOpt
   }
 }
 
-export async function fetchText(urlString: string, opts: RequestOptions = {}): Promise<string> {
-  const res = await httpRequest(urlString, { ...opts, headers: { Accept: 'text/plain', ...(opts.headers || {}) } });
-  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-  return res.body.toString('utf8');
-}
-
 export async function downloadFile(
   urlString: string,
   dest: string,

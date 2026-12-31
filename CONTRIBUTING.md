@@ -21,8 +21,9 @@ git diff --check
 ```
 
 `npm run check` checks formatting and types, builds the CLI, and runs the tests.
-The deployment check uses a temporary home and runs the packed CLI offline.
-Linux also runs integration tests with local HTTP fixtures and offline npm.
+The deployment check uses a temporary home and runs the deployed manager offline.
+Linux also runs the full CLI integration tests with local HTTP fixtures and offline npm;
+other platforms run the platform-neutral smoke tests.
 The suite needs no provider key. Run live installations and scheduler changes
 only in a disposable account.
 
@@ -46,6 +47,19 @@ dependencies. Review the build output before deploying.
 The project is distributed as source. Build and deploy from a checkout, or
 tag a revision and share the tag for reproducible installs. Earlier revisions
 were also published to the npm registry.
+
+### Release checklist
+
+1. Merge the release changes into `main`.
+2. Set the same version in `package.json` and `package-lock.json`.
+3. Run `npm run check` and `node tests/deploy.mjs` on Linux, macOS, and Windows
+   with Node.js 22 and 26. CI runs the same matrix.
+4. Commit, tag the commit as `v<version>`, and push `main` and the tag. Do not
+   publish the package to npm; it is marked private.
+
+Upgrading a deployed `v1.0.0` source installation is supported by
+`npm run deploy`; it replaces the unbundled library only after verifying
+`~/.agx/lib` ownership.
 
 ## Code conventions
 

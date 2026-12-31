@@ -13,10 +13,7 @@ const projectRoot = path.resolve(__dirname, '..');
 const cli = path.join(projectRoot, 'dist', 'cli.js');
 const node = process.execPath;
 
-if (process.platform !== 'linux') {
-  console.log('Linux integration tests skipped on this platform.');
-  process.exit(0);
-}
+const linux = process.platform === 'linux';
 
 let passed = 0;
 let failed = 0;
@@ -31,6 +28,14 @@ async function test(name, fn) {
     console.error(`FAIL ${name}`);
     console.error(err && err.stack ? err.stack : err);
   }
+}
+
+async function linuxTest(name, fn) {
+  if (!linux) {
+    console.log(`SKIP ${name} (Linux only)`);
+    return;
+  }
+  await test(name, fn);
 }
 
 function makeTemp(prefix = 'agx-test-') {
@@ -143,7 +148,32 @@ await test('Unicode project path is reported without crashing', () => {
   }
 });
 
-await test('npm removes its own package, keeps data, and respects opt-out on update', () => {
+await test('init dry-run with disabled tools writes nothing', () => {
+  const home = makeTemp();
+  try {
+    const root = path.join(home, '.agx');
+    fs.mkdirSync(root, { recursive: true });
+    const state = {
+      ...createInitialState(),
+      provider: 'none',
+      tools: Object.fromEntries(
+        ['agy', 'claude', 'codex', 'opencode', 'pi'].map(tool => [tool, { management: 'disabled' }]),
+      ),
+    };
+    const file = path.join(root, 'state.json');
+    fs.writeFileSync(file, JSON.stringify(state));
+    const before = fs.readFileSync(file, 'utf8');
+    const res = runCli(['init', '--provider', 'none', '--no-schedule', '--dry-run'], { home });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /Preview only\. No changes will be made\./);
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.deepEqual(fs.readdirSync(root), ['state.json']);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+await linuxTest('npm removes its own package, keeps data, and respects opt-out on update', () => {
   const home = makeTemp();
   try {
     const root = path.join(home, '.agx');
@@ -199,7 +229,7 @@ await test('npm removes its own package, keeps data, and respects opt-out on upd
   }
 });
 
-await test('remove rejects unknown ownership and honors the update lock', () => {
+await linuxTest('remove rejects unknown ownership and honors the update lock', () => {
   const home = makeTemp();
   try {
     const root = path.join(home, '.agx');
@@ -222,7 +252,7 @@ await test('remove rejects unknown ownership and honors the update lock', () => 
   }
 });
 
-await test('remove agy preserves a pre-existing executable and user settings', () => {
+await linuxTest('remove agy preserves a pre-existing executable and user settings', () => {
   const home = makeTemp();
   try {
     const cliRoot = path.join(home, '.agx');
@@ -250,7 +280,7 @@ await test('remove agy preserves a pre-existing executable and user settings', (
   }
 });
 
-await test('Claude removal keeps an unowned installation and settings', () => {
+await linuxTest('Claude removal keeps an unowned installation and settings', () => {
   const home = makeTemp();
   try {
     const version = '2.1.358';
@@ -289,7 +319,7 @@ await test('Claude removal keeps an unowned installation and settings', () => {
   }
 });
 
-await test('init and install distinguish retained copies, failed cleanup and cached model checks', async () => {
+await linuxTest('init and install distinguish retained copies, failed cleanup and cached model checks', async () => {
   const home = makeTemp();
   const name = '@opencode/cli';
   const version = '2.0.0';
@@ -386,7 +416,7 @@ await test('init and install distinguish retained copies, failed cleanup and cac
   }
 });
 
-await test('network error preserves installed old program', async () => {
+await linuxTest('network error preserves installed old program', async () => {
   const home = makeTemp();
   let attempts = 0;
   const server = http.createServer((req, res) => {
@@ -426,7 +456,7 @@ await test('network error preserves installed old program', async () => {
   }
 });
 
-await test('in-use tool defers update and keeps old program', async () => {
+await linuxTest('in-use tool defers update and keeps old program', async () => {
   const home = makeTemp();
   const server = http.createServer((req, res) => {
     const meta = {
@@ -483,7 +513,7 @@ await test('in-use tool defers update and keeps old program', async () => {
   }
 });
 
-await test('credential store fails closed without a backend', async () => {
+await linuxTest('credential store fails closed without a backend', async () => {
   const home = makeTemp();
   try {
     const script = `import { createPlatform } from './dist/platform/index.js';

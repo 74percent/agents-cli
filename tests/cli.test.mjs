@@ -440,6 +440,61 @@ test('unreadable state is preserved instead of resetting opt-outs', t => {
   assert.equal(fs.readFileSync(state, 'utf8'), '{');
 });
 
+test('v1.0.0 state files remain loadable', t => {
+  const { home, env, write } = fixture(t);
+  const layout = createLayout({ home, env });
+  const at = '2026-01-01T00:00:00Z';
+  const legacy = {
+    schemaVersion: 3,
+    provider: 'deepseek',
+    defaultModel: DEFAULT_MODEL,
+    reasoningEffort: DEFAULT_EFFORT,
+    updateIntervalHours: 24,
+    tools: {
+      claude: {
+        management: 'managed',
+        version: '2.1.0',
+        managedVersion: '2.1.0',
+        managedSha256: 'abc',
+        reusedRelease: false,
+        source: 'Native download',
+        pkg: null,
+        pendingCleanup: [],
+        lastError: null,
+        installedAt: at,
+        lastUpdateAt: at,
+        lastResult: 'Reused',
+        verification: {
+          status: 'passed',
+          provider: 'deepseek',
+          configuredModel: DEFAULT_MODEL,
+          configuredEffort: DEFAULT_EFFORT,
+          model: DEFAULT_MODEL,
+          effort: DEFAULT_EFFORT,
+          detail: 'Connected',
+          at,
+        },
+      },
+    },
+    updateTask: {
+      type: 'systemd',
+      unit: 'agx-update.timer',
+      service: 'agx-update.service',
+      action: 'Registered',
+      detail: 'Check every 24 hours',
+      updatedAt: at,
+    },
+    keyValidation: { at, ok: true, provider: 'deepseek', model: DEFAULT_MODEL, effort: DEFAULT_EFFORT },
+    createdAt: at,
+  };
+  write(layout.stateFile, JSON.stringify(legacy));
+  const loaded = loadState(layout);
+  assert.equal(loaded.provider, 'deepseek');
+  assert.equal(loaded.tools.claude.management, 'managed');
+  assert.equal(loaded.tools.claude.version, '2.1.0');
+  assert.equal(loaded.tools.claude.verification?.status, 'passed');
+});
+
 test('state preserves opt-outs and rejects invalid enrollment without overwriting it', t => {
   const { home, env, write } = fixture(t);
   const layout = createLayout({ home, env });

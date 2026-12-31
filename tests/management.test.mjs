@@ -1076,10 +1076,14 @@ test('Claude npm defers when a process starts during staging', async t => {
 });
 
 test('provider none reports npm tools as not checked instead of vendor', async t => {
-  const ctx = fixture(t, 'linux');
+  const ctx = fixture(t);
   const state = { ...loadState(ctx.layout), provider: 'none' };
-  write(ctx.layout.managedBin('codex'), '#!/bin/sh\n# managed by agx\necho 1.0.0\n');
-  ctx.layout.env.PATH = ctx.layout.binDir + ':' + ctx.layout.env.PATH;
+  const win = ctx.layout.platform === 'win32';
+  write(
+    ctx.layout.managedBin('codex'),
+    win ? '@ECHO off\r\nREM managed by agx\r\necho 1.0.0\r\n' : '#!/bin/sh\n# managed by agx\necho 1.0.0\n',
+  );
+  ctx.layout.env.PATH = ctx.layout.binDir + path.delimiter + ctx.layout.env.PATH;
   const result = {
     tool: 'codex',
     ok: true,

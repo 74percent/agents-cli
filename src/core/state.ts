@@ -45,11 +45,12 @@ export function createInitialState(): AppState {
 const isObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const optionalString = (value: unknown) => value === undefined || typeof value === 'string';
+const oneOf = (value: unknown, allowed: readonly string[]) => typeof value === 'string' && allowed.includes(value);
 
 function validVerification(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isObject(value)) return false;
-  if (value.status !== undefined && !['passed', 'failed'].includes(String(value.status))) return false;
+  if (value.status !== undefined && !oneOf(value.status, ['passed', 'failed'])) return false;
   return (
     optionalString(value.provider) &&
     optionalString(value.configuredModel) &&
@@ -63,8 +64,7 @@ function validVerification(value: unknown): boolean {
 
 function validToolRecord(value: unknown): value is ToolStateRecord {
   if (!isObject(value)) return false;
-  if (value.management !== undefined && !['managed', 'disabled', 'removing'].includes(String(value.management)))
-    return false;
+  if (value.management !== undefined && !oneOf(value.management, ['managed', 'disabled', 'removing'])) return false;
   return (
     (value.boundTarget === undefined || typeof value.boundTarget === 'string') &&
     (value.version === undefined || value.version === null || typeof value.version === 'string') &&
@@ -78,7 +78,7 @@ function validToolRecord(value: unknown): value is ToolStateRecord {
 function validState(value: unknown): value is AppState {
   if (!isObject(value)) return false;
   return (
-    ['deepseek', 'none'].includes(String(value.provider)) &&
+    oneOf(value.provider, ['deepseek', 'none']) &&
     typeof value.defaultModel === 'string' &&
     Boolean(value.defaultModel.trim()) &&
     typeof value.reasoningEffort === 'string' &&

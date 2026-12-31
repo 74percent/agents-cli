@@ -2,18 +2,8 @@
 set -eu
 
 REPO="${AGX_REPO:-74percent/agents-cli}"
-VERSION="${AGX_VERSION:-}"
-if [ -n "$VERSION" ]; then
-  case "$VERSION" in
-    v*) ;;
-    *) VERSION="v$VERSION" ;;
-  esac
-  ASSET="agx-$VERSION.tar.gz"
-  URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
-else
-  ASSET="agx.tar.gz"
-  URL="https://github.com/$REPO/releases/latest/download/$ASSET"
-fi
+ASSET="agx.tar.gz"
+URL="https://github.com/$REPO/releases/latest/download/$ASSET"
 
 fail() {
   echo "agx installer: $*" >&2
@@ -60,4 +50,9 @@ tar -xzf "$tmp/$ASSET" -C "$tmp"
 [ -f "$tmp/dist/cli.js" ] || fail "release archive is missing dist/cli.js"
 
 echo "Installing agx and initializing the environment..."
-node "$tmp/dist/cli.js" init "$@"
+# curl | sh leaves stdin on a pipe; use the controlling terminal when present.
+if (: </dev/tty) 2>/dev/null; then
+  node "$tmp/dist/cli.js" init "$@" </dev/tty
+else
+  node "$tmp/dist/cli.js" init "$@"
+fi

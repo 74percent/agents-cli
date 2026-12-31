@@ -111,24 +111,34 @@ export function safeRm(target: string | null | undefined): void {
   }
 }
 
+const VENDOR_DIR_ENV = [
+  'CODEX_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'PI_CODING_AGENT_DIR',
+  'PI_CODING_AGENT_SESSION_DIR',
+  'OPENCODE_CONFIG_DIR',
+  'OPENCODE_CONFIG',
+  'OPENCODE_CONFIG_CONTENT',
+  'OPENCODE_DB',
+];
+
 /** A disposable user environment for read-only CLI probes. */
 export function isolatedEnv(base: NodeJS.ProcessEnv, prefix = 'agx-probe-') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return {
-    home,
-    env: {
-      ...base,
-      HOME: home,
-      USERPROFILE: home,
-      XDG_CONFIG_HOME: path.join(home, '.config'),
-      XDG_DATA_HOME: path.join(home, '.local', 'share'),
-      XDG_CACHE_HOME: path.join(home, '.cache'),
-      XDG_STATE_HOME: path.join(home, '.local', 'state'),
-      APPDATA: path.join(home, 'AppData', 'Roaming'),
-      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
-      DISABLE_AUTOUPDATER: '1',
-    },
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    XDG_DATA_HOME: path.join(home, '.local', 'share'),
+    XDG_CACHE_HOME: path.join(home, '.cache'),
+    XDG_STATE_HOME: path.join(home, '.local', 'state'),
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+    DISABLE_AUTOUPDATER: '1',
   };
+  for (const key of VENDOR_DIR_ENV) delete env[key];
+  return { home, env };
 }
 
 export function fileSha256(filePath: string): string | null {

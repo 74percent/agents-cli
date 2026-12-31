@@ -36,12 +36,8 @@ jobs:
           cp -R package.json assets README.md LICENSE SECURITY.md CONTRIBUTING.md docs release/agx/
           tar -czf agx.tar.gz -C release/agx .
           (cd release/agx && zip -qr ../../agx.zip .)
-          cp agx.tar.gz "agx-${TAG}.tar.gz"
-          cp agx.zip "agx-${TAG}.zip"
           sha256sum agx.tar.gz > agx.tar.gz.sha256
           sha256sum agx.zip > agx.zip.sha256
-          sha256sum "agx-${TAG}.tar.gz" > "agx-${TAG}.tar.gz.sha256"
-          sha256sum "agx-${TAG}.zip" > "agx-${TAG}.zip.sha256"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -52,7 +48,3 @@ jobs:
             agx.tar.gz.sha256
             agx.zip
             agx.zip.sha256
-            agx-${{ github.ref_name }}.tar.gz
-            agx-${{ github.ref_name }}.tar.gz.sha256
-            agx-${{ github.ref_name }}.zip
-            agx-${{ github.ref_name }}.zip.sha256

@@ -53,8 +53,7 @@ git push origin v1.2.3
 
 The Release workflow runs `npm run check`, packages the built CLI and assets,
 writes SHA-256 checksums, and creates a GitHub Release. The curl and PowerShell
-installers use the latest stable asset names (`agx.tar.gz`, `agx.zip`); pinned
-installs use `AGX_VERSION` with tag-specific assets (`agx-v1.2.3.tar.gz`, `agx-v1.2.3.zip`).
+installers always download the latest stable assets (`agx.tar.gz`, `agx.zip`).
 
 ### Release history
 

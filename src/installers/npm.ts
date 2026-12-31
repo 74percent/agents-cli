@@ -358,11 +358,12 @@ export async function installOrUpdateNpm(
     const verify = () => runVersionCheck(stageBin, adapter.versionArgs, { timeout: 25_000 });
     const matches = (check: ReturnType<typeof verify>) =>
       check.ok && !!check.version && semverCompare(check.version, latest) === 0;
-    const stageCheck = verify();
+    let stageCheck = verify();
     if (!matches(stageCheck)) {
       // One deterministic retry for a transient command failure without a version.
-      const retry = stageCheck.retryable && !stageCheck.version && verify();
-      if (!retry || !matches(retry)) {
+      if (stageCheck.retryable && !stageCheck.version) stageCheck = verify();
+      if (!matches(stageCheck)) {
+        // Only the final failure determines recovery eligibility.
         if (stageCheck.retryable && !stageCheck.version) await opts.recover?.(adapter, 'stage-version');
         throw new Error(`Staging check failed: ${stageCheck.error || stageCheck.version || 'mismatch'}`);
       }

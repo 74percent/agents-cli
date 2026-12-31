@@ -5,23 +5,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo = if ($env:AGX_REPO) { $env:AGX_REPO } else { '74percent/agents-cli' }
-$Version = $env:AGX_VERSION
-if ($Version) {
-  if (-not $Version.StartsWith('v')) { $Version = "v$Version" }
-  $Asset = "agx-$Version.zip"
-  $Url = "https://github.com/$Repo/releases/download/$Version/$Asset"
-} else {
-  $Asset = 'agx.zip'
-  $Url = "https://github.com/$Repo/releases/latest/download/$Asset"
-}
+$Asset = 'agx.zip'
+$Url = "https://github.com/$Repo/releases/latest/download/$Asset"
 
 foreach ($Command in @('node', 'npm')) {
   if (-not (Get-Command $Command -ErrorAction SilentlyContinue)) {
     throw "$Command is required. Install Node.js >= 22.19.0 first."
   }
 }
-& node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=19)?0:1)'
-if ($LASTEXITCODE -ne 0) {
+$NodeVersion = [version]((& node -v).Trim().TrimStart('v'))
+if ($NodeVersion -lt [version]'22.19.0') {
   throw 'Node.js >= 22.19.0 is required.'
 }
 

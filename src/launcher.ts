@@ -34,7 +34,7 @@ export async function runLaunchedTool(toolName: string, userArgs: string[] = pro
     adapter.applyAntiAutoUpdateEnv(env);
     const isolated = isolatedEnv(env);
     try {
-      return spawnInteractive(binPath, userArgs, isolated.env, { onWarn: warn });
+      return await spawnInteractive(binPath, userArgs, isolated.env, { onWarn: warn });
     } finally {
       safeRm(isolated.home);
     }

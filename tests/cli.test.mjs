@@ -14,6 +14,7 @@ import {
   checkPackageCompatibility,
   inspectManagedPrefix,
   parseVersion,
+  isolatedEnv,
   satisfiesNodeRange,
   semverCompare,
 } from '../dist/core/system.js';
@@ -365,6 +366,70 @@ test('remove checks the state before unbinding a launcher', t => {
   assert.ok(fs.existsSync(entry));
 });
 
+test('isolated probe environments clear vendor directory overrides', t => {
+  const env = {
+    PATH: 'x',
+    CODEX_HOME: 'a',
+    CLAUDE_CONFIG_DIR: 'b',
+    PI_CODING_AGENT_DIR: 'c',
+    OPENCODE_CONFIG_DIR: 'd',
+    OPENCODE_CONFIG: 'e',
+    OPENCODE_DB: 'f',
+  };
+  const isolated = isolatedEnv(env);
+  try {
+    for (const key of [
+      'CODEX_HOME',
+      'CLAUDE_CONFIG_DIR',
+      'PI_CODING_AGENT_DIR',
+      'OPENCODE_CONFIG_DIR',
+      'OPENCODE_CONFIG',
+      'OPENCODE_DB',
+    ]) {
+      assert.equal(Object.hasOwn(isolated.env, key), false);
+    }
+    assert.equal(isolated.env.HOME, isolated.home);
+    assert.equal(fs.existsSync(isolated.home), true);
+  } finally {
+    fs.rmSync(isolated.home, { recursive: true, force: true });
+  }
+});
+
+test('launcher version probes wait for the child and isolate its environment', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agents launcher '));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const bin = path.join(
+    home,
+    '.agx',
+    'apps',
+    'codex',
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'codex.cmd' : 'codex',
+  );
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  const body =
+    process.platform === 'win32'
+      ? '@echo off\r\ntimeout /t 1 /nobreak >nul\r\nif not exist "%HOME%" exit /b 3\r\nif defined CODEX_HOME exit /b 4\r\necho 1.2.3\r\n'
+      : '#!/bin/sh\nsleep 1\n[ -d "$HOME" ] || exit 3\n[ -z "$CODEX_HOME" ] || exit 4\necho 1.2.3\n';
+  fs.writeFileSync(bin, body, { mode: 0o755 });
+  const res = spawnSync(process.execPath, [path.join(root, 'dist', 'launcher.js'), 'codex', '--version'], {
+    encoding: 'utf8',
+    timeout: 10000,
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      CODEX_HOME: path.join(home, 'vendor-codex'),
+      CLAUDE_CONFIG_DIR: path.join(home, 'vendor-claude'),
+      PI_CODING_AGENT_DIR: path.join(home, 'vendor-pi'),
+      OPENCODE_CONFIG_DIR: path.join(home, 'vendor-opencode'),
+    },
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /1\.2\.3/);
+});
+
 test('unreadable state is preserved instead of resetting opt-outs', t => {
   const { home, run, write } = fixture(t);
   const state = path.join(home, '.agx', 'state.json');
@@ -392,6 +457,9 @@ test('state preserves opt-outs and rejects invalid enrollment without overwritin
     { ...state, aiRecovery: 'yes' },
     { ...state, defaultModel: '' },
     { ...state, tools: { codex: { boundTarget: 42 } } },
+    { ...state, provider: ['deepseek'] },
+    { ...state, tools: { codex: { management: ['disabled'] } } },
+    { ...state, tools: { codex: { verification: { status: ['passed'] } } } },
     { ...state, tools: { codex: { verification: { status: 'maybe' } } } },
   ]) {
     const raw = JSON.stringify(invalid);

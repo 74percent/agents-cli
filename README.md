@@ -37,13 +37,11 @@ and runs `agx init`:
 curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh | sh
 ```
 
-Pass setup options after `--`, or pin a release with `AGX_VERSION`:
+Pass setup options after `--`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh |
   sh -s -- --provider none --no-key
-
-AGX_VERSION=v1.1.0 curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh | sh
 ```
 
 On Windows PowerShell, use the PowerShell installer:
@@ -54,8 +52,11 @@ irm https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.
 
 Both paths require Node.js `>=22.19.0` and npm. Set `AGX_REPO` to install from a
 fork. Releases are published from tags like `v1.2.3` by the Release workflow;
-the latest assets are `agx.tar.gz` / `agx.zip` and versioned assets are
-`agx-v1.2.3.tar.gz` / `agx-v1.2.3.zip`.
+the latest assets are `agx.tar.gz` and `agx.zip`.
+
+This path replaces only **agx's own** npm distribution. Installing or updating
+Claude, Codex, OpenCode and Pi still uses the npm registry, and agy uses Google's
+installer.
 
 ### What the final check means
 

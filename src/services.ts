@@ -311,29 +311,35 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
     try {
       write();
     } catch (err) {
+      const transientCodes = ['EIO', 'EAGAIN', 'ETXTBSY', 'EINTR'];
       const code = (err as NodeJS.ErrnoException)?.code;
-      const transient =
-        Boolean(code) &&
-        ['EIO', 'EAGAIN', 'ETXTBSY', 'EINTR'].includes(code!) &&
-        installationCompleted(result) &&
-        result.outcome !== 'retained';
+      const transient = typeof code === 'string' && transientCodes.includes(code);
+      if (!transient || !installationCompleted(result) || result.outcome === 'retained') throw err;
+      let finalError: unknown = err;
       let retried = false;
-      if (transient) {
-        try {
-          checkLaunchers(ctx, state, [adapter]);
-          const current = inspectTool(ctx.layout, adapter);
-          if (current.healthy && current.version === result.version) {
+      let ownershipOrVersionFailed = false;
+      try {
+        checkLaunchers(ctx, state, [adapter]);
+        const current = inspectTool(ctx.layout, adapter);
+        if (!current.healthy || current.version !== result.version) {
+          ownershipOrVersionFailed = true;
+        } else {
+          try {
             write();
-            retried = inspectTool(ctx.layout, adapter).bound;
+            if (inspectTool(ctx.layout, adapter).bound) retried = true;
+            else ownershipOrVersionFailed = true;
+          } catch (retryErr) {
+            finalError = retryErr;
           }
-        } catch {
-          /* retry failed; keep the original error */
         }
+      } catch {
+        ownershipOrVersionFailed = true;
       }
-      if (!retried) {
-        await recover?.(adapter, 'launcher-write');
-        throw err;
-      }
+      if (retried) continue;
+      const finalCode = (finalError as NodeJS.ErrnoException)?.code;
+      const finalTransient = typeof finalCode === 'string' && transientCodes.includes(finalCode);
+      if (finalTransient && !ownershipOrVersionFailed) await recover?.(adapter, 'launcher-write');
+      throw err;
     }
   }
   if (opts.operation)

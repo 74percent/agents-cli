@@ -14,3 +14,8 @@ Installation and updates run third-party software under the current user account
 Review the tool sources and use a trusted registry. Launchers can pass credentials to
 child processes. Treat project settings and plugins as code running with your permissions.
 Use a disposable environment when testing installation, removal, and credential handling.
+
+The key prompt validates a new key with DeepSeek. During setup, supported CLIs
+can also send short test requests. Never paste an API key into a command line,
+public issue, or screenshot. Review `agx doctor --json` and `agx info` output for
+personal paths before sharing it.

@@ -15,7 +15,7 @@ export class LockBusyError extends Error {
 }
 
 const DEFAULT_STALE_MS = 60_000;
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 function pidAlive(pid: number | undefined): boolean {
   if (!pid || typeof pid !== 'number' || Number.isNaN(pid)) return false;
@@ -28,7 +28,11 @@ function pidAlive(pid: number | undefined): boolean {
 }
 
 function readOwner(file: string): { pid: number; nonce?: string } | null {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 function kernelLockKey(lockDir: string): string {
@@ -39,7 +43,7 @@ function kernelLockKey(lockDir: string): string {
 
 function tryAcquireNetMutex(address: net.ListenOptions): Promise<(() => Promise<void>) | null> {
   return new Promise((resolve, reject) => {
-    const server = net.createServer((socket) => socket.destroy());
+    const server = net.createServer(socket => socket.destroy());
     let settled = false;
     server.once('error', (err: NodeJS.ErrnoException) => {
       if (settled) return;
@@ -54,21 +58,28 @@ function tryAcquireNetMutex(address: net.ListenOptions): Promise<(() => Promise<
       }
       settled = true;
       let closed = false;
-      resolve(() => new Promise<void>((done) => {
-        if (closed) return done();
-        closed = true;
-        server.close(() => done());
-      }));
+      resolve(
+        () =>
+          new Promise<void>(done => {
+            if (closed) return done();
+            closed = true;
+            server.close(() => done());
+          }),
+      );
     };
     server.listen(address, onListening);
   });
 }
 
 function tryAcquireLockfMutex(lockFile: string): Promise<(() => Promise<void>) | null | 'unavailable'> {
-  return new Promise((resolve) => {
-    const child = spawn('/usr/bin/lockf', ['-s', '-k', '-t', '0', lockFile, '/bin/sh', '-c', 'printf locked; cat >/dev/null'], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
+  return new Promise(resolve => {
+    const child = spawn(
+      '/usr/bin/lockf',
+      ['-s', '-k', '-t', '0', lockFile, '/bin/sh', '-c', 'printf locked; cat >/dev/null'],
+      {
+        stdio: ['pipe', 'pipe', 'ignore'],
+      },
+    );
     let settled = false;
     let output = '';
     const finish = (val: (() => Promise<void>) | null | 'unavailable') => {
@@ -76,21 +87,44 @@ function tryAcquireLockfMutex(lockFile: string): Promise<(() => Promise<void>) |
       settled = true;
       resolve(val);
     };
-    child.stdin.on('error', () => { /* ignore EPIPE on close */ });
+    child.stdin.on('error', () => {
+      /* ignore EPIPE on close */
+    });
     child.once('error', () => finish('unavailable'));
     child.stdout.on('data', (chunk: Buffer) => {
       output += chunk.toString('utf8');
       if (output.includes('locked')) {
         let released = false;
-        finish(() => new Promise<void>((done) => {
-          if (released) return done();
-          released = true;
-          const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } done(); }, 2000);
-          timer.unref?.();
-          child.once('exit', () => { clearTimeout(timer); done(); });
-          try { child.stdin.end(); } catch { /* ignore */ }
-          try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        }));
+        finish(
+          () =>
+            new Promise<void>(done => {
+              if (released) return done();
+              released = true;
+              const timer = setTimeout(() => {
+                try {
+                  child.kill('SIGKILL');
+                } catch {
+                  /* ignore */
+                }
+                done();
+              }, 2000);
+              timer.unref?.();
+              child.once('exit', () => {
+                clearTimeout(timer);
+                done();
+              });
+              try {
+                child.stdin.end();
+              } catch {
+                /* ignore */
+              }
+              try {
+                child.kill('SIGTERM');
+              } catch {
+                /* ignore */
+              }
+            }),
+        );
       }
     });
     child.once('exit', () => finish(null));
@@ -146,7 +180,10 @@ export async function acquireLock(
     try {
       // Without a kernel mutex we can still create a fresh lock atomically,
       // but no observation of a stale path is safe enough to evict its owner.
-      for (const [entry, ownerPath] of [[legacyFile, legacyFile], [lockEntry, ownerFile]]) {
+      for (const [entry, ownerPath] of [
+        [legacyFile, legacyFile],
+        [lockEntry, ownerFile],
+      ]) {
         const st = fs.lstatSync(entry, { throwIfNoEntry: false });
         if (!st) continue;
         const owner = readOwner(ownerPath);
@@ -160,7 +197,11 @@ export async function acquireLock(
 
       fs.mkdirSync(lockEntry, { mode: 0o700 });
       try {
-        fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, nonce, startedAt: Date.now(), createdAt: nowIso() }), { mode: 0o600 });
+        fs.writeFileSync(
+          ownerFile,
+          JSON.stringify({ pid: process.pid, nonce, startedAt: Date.now(), createdAt: nowIso() }),
+          { mode: 0o600 },
+        );
       } catch (writeErr) {
         safeRm(lockEntry);
         throw writeErr;

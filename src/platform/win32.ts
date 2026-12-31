@@ -24,16 +24,22 @@ const TASK_NAME = 'AgxUpdate';
 const psQ = (v: string) => `'${String(v).replace(/'/g, "''")}'`;
 const findPs = (pathEnv?: string) =>
   findExecutable('powershell.exe', pathEnv, 'win32') || findExecutable('pwsh.exe', pathEnv, 'win32');
-const UTF8_PREAMBLE = '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Text.UTF8Encoding]::new($false);';
+const UTF8_PREAMBLE =
+  '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Text.UTF8Encoding]::new($false);';
 const runPs = (ps: string, script: string, input?: string, timeout = 20_000) =>
   spawnSync(ps, ['-NoProfile', '-NonInteractive', '-Command', `${UTF8_PREAMBLE}${script}`], {
-    input, encoding: 'utf8', timeout, maxBuffer: 10 * 1024 * 1024,
-    env: cleanSecretEnv(process.env), stdio: ['pipe', 'pipe', 'pipe'],
+    input,
+    encoding: 'utf8',
+    timeout,
+    maxBuffer: 10 * 1024 * 1024,
+    env: cleanSecretEnv(process.env),
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
 const DPAPI_SETUP = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; ";
 const DPAPI_PROTECT = '[Security.Cryptography.ProtectedData]::Protect($bytes,$null,"CurrentUser")';
 const DPAPI_UNPROTECT = '[Security.Cryptography.ProtectedData]::Unprotect($blob,$null,"CurrentUser")';
-const cmdShim = (tool: string | null, scheduled = false) => `@ECHO off
+const cmdShim = (tool: string | null, scheduled = false) =>
+  `@ECHO off
 REM managed by agx
 SETLOCAL
 ${scheduled ? 'SET "PATH=%~dp0..\\bin;%LOCALAPPDATA%\\pi-node\\current;%ProgramFiles%\\nodejs;%PATH%"\n' : ''}SET "AGX_NODE=node"
@@ -75,11 +81,19 @@ function splitWinArgs(commandLine: string): string[] {
       const ch = commandLine[i];
       if (ch === '\\') {
         let bs = 0;
-        while (i < n && commandLine[i] === '\\') { bs++; i++; }
+        while (i < n && commandLine[i] === '\\') {
+          bs++;
+          i++;
+        }
         if (i < n && commandLine[i] === '"') {
           arg += '\\'.repeat(Math.floor(bs / 2));
-          if (bs % 2 === 1) { arg += '"'; i++; }
-          else { inQuotes = !inQuotes; i++; }
+          if (bs % 2 === 1) {
+            arg += '"';
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+            i++;
+          }
         } else {
           arg += '\\'.repeat(bs);
         }
@@ -127,13 +141,25 @@ export function matchesWindowsProcessPath(
   return false;
 }
 
+export function prependWindowsPath(current: string, bin: string): string {
+  const key = pathKey(bin, 'win32');
+  if (pathEntries(current, 'win32').some(dir => pathKey(dir, 'win32') === key)) return current;
+  const entry = bin.includes(';') ? `"${bin}"` : bin;
+  return current ? `${entry};${current}` : entry;
+}
+
 export function createWin32Platform(layout: AppLayout): PlatformDriver {
   let dpapiReady: boolean | undefined;
   const dpapiOk = (): boolean => {
     const ps = findPs(layout.env.PATH);
     if (!ps) return false;
     if (dpapiReady !== undefined) return dpapiReady;
-    const r = runPs(ps, DPAPI_SETUP + `$bytes=[byte[]]@(42); $blob=${DPAPI_PROTECT}; [Console]::Write((${DPAPI_UNPROTECT})[0])`, undefined, 10_000);
+    const r = runPs(
+      ps,
+      DPAPI_SETUP + `$bytes=[byte[]]@(42); $blob=${DPAPI_PROTECT}; [Console]::Write((${DPAPI_UNPROTECT})[0])`,
+      undefined,
+      10_000,
+    );
     return (dpapiReady = !r.error && r.status === 0 && r.stdout.trim() === '42');
   };
   const dpapiFile = (id: string) => {
@@ -147,8 +173,9 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
     const ps = findPs(layout.env.PATH);
     if (!ps) throw new NoSecureStoreError('Windows DPAPI requires PowerShell.');
     const r = runPs(ps, DPAPI_SETUP + '$inputText=[Console]::In.ReadToEnd(); ' + script, input);
-    const out = trimOutput ? (r.stdout || '').trim() : (r.stdout || '');
-    if (r.error || r.status !== 0 || !out) throw new Error('Windows DPAPI failed. Check the Windows account and PowerShell access.');
+    const out = trimOutput ? (r.stdout || '').trim() : r.stdout || '';
+    if (r.error || r.status !== 0 || !out)
+      throw new Error('Windows DPAPI failed. Check the Windows account and PowerShell access.');
     return out;
   };
 
@@ -157,28 +184,39 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
       fs.mkdirSync(layout.backupsDir, { recursive: true });
       fs.writeFileSync(path.join(layout.backupsDir, `win32-user-path.bak-${Date.now()}`), value, 'utf8');
       pruneBackupsForPrefix(layout.backupsDir, 'win32-user-path');
-    } catch { /* ignore */ }
+    } catch {
+      throw new Error('Could not back up the Windows user PATH. Left it unchanged.');
+    }
   };
 
   return {
     name: 'win32',
     capabilities: { manage: true, credentials: true, schedule: true, nativeBash: false },
     credentials: {
-      status: () => dpapiOk()
-        ? { available: true, backend: 'windows-dpapi', detail: `Using Windows DPAPI (${layout.credentialFile()})` }
-        : { available: false, backend: null, detail: 'Windows DPAPI is unavailable. Refusing plaintext storage.' },
+      status: () =>
+        dpapiOk()
+          ? { available: true, backend: 'windows-dpapi', detail: `Using Windows DPAPI (${layout.credentialFile()})` }
+          : { available: false, backend: null, detail: 'Windows DPAPI is unavailable. Refusing plaintext storage.' },
       displayLocation: (id = 'deepseek') => layout.credentialFile(id),
       read(id = 'deepseek') {
         const file = dpapiFile(id);
         if (!fs.existsSync(file)) return null;
         const input = fs.readFileSync(file).toString('base64');
-        const key = dpapiTransform(`$blob=[Convert]::FromBase64String($inputText.Trim()); [Console]::Write([Text.Encoding]::UTF8.GetString(${DPAPI_UNPROTECT}))`, input, false);
+        const key = dpapiTransform(
+          `$blob=[Convert]::FromBase64String($inputText.Trim()); [Console]::Write([Text.Encoding]::UTF8.GetString(${DPAPI_UNPROTECT}))`,
+          input,
+          false,
+        );
         return { backend: 'windows-dpapi', key };
       },
       save(key, id = 'deepseek') {
         const file = dpapiFile(id);
         if (!dpapiOk()) throw new NoSecureStoreError(this.status().detail);
-        const output = dpapiTransform(`$bytes=[Text.Encoding]::UTF8.GetBytes($inputText); [Console]::Write([Convert]::ToBase64String(${DPAPI_PROTECT}))`, key, true);
+        const output = dpapiTransform(
+          `$bytes=[Text.Encoding]::UTF8.GetBytes($inputText); [Console]::Write([Convert]::ToBase64String(${DPAPI_PROTECT}))`,
+          key,
+          true,
+        );
         const blob = Buffer.from(output, 'base64');
         if (!blob.length || blob.toString('base64') !== output) throw new Error('Invalid Windows DPAPI response.');
         fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
@@ -196,16 +234,23 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
       findUsingPath(dir) {
         const ps = findPs(layout.env.PATH);
         if (!ps) return [];
-        const r = runPs(ps, `Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne ${process.pid} } | ForEach-Object { [PSCustomObject]@{ pid = $_.ProcessId; exe = $_.ExecutablePath; commandLine = $_.CommandLine } } | ConvertTo-Json -Compress`, undefined, 15_000);
+        const r = runPs(
+          ps,
+          `Get-CimInstance Win32_Process -EA SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne ${process.pid} } | ForEach-Object { [PSCustomObject]@{ pid = $_.ProcessId; exe = $_.ExecutablePath; commandLine = $_.CommandLine } } | ConvertTo-Json -Compress`,
+          undefined,
+          15_000,
+        );
         if (r.error || !r.stdout?.trim()) return [];
         let parsed: Array<{ pid?: number; exe?: string | null; commandLine?: string | null }>;
         try {
           const raw = JSON.parse(r.stdout.trim()) as unknown;
-          parsed = Array.isArray(raw) ? raw : [raw as { pid?: number; exe?: string | null; commandLine?: string | null }];
+          parsed = Array.isArray(raw)
+            ? raw
+            : [raw as { pid?: number; exe?: string | null; commandLine?: string | null }];
         } catch {
           return [];
         }
-        return parsed.flatMap((proc) => {
+        return parsed.flatMap(proc => {
           const pid = Number(proc.pid);
           if (!Number.isInteger(pid) || pid <= 0) return [];
           return matchesWindowsProcessPath(proc, dir) ? [{ pid, exe: proc.exe || 'unknown' }] : [];
@@ -231,14 +276,16 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
         const [cmd, ps1] = layout.managedBinVariants(name);
         const files: Array<[string, string]> = [
           [cmd, `@ECHO off\nREM managed by agx\n"${target}" %*\nEXIT /B %ERRORLEVEL%\n`],
-          [ps1, `# managed by agx\n$t=${psQ(target)}\nif ($MyInvocation.ExpectingInput) { $input | & $t @args } else { & $t @args }\nexit $LASTEXITCODE\n`],
+          [
+            ps1,
+            `# managed by agx\n$t=${psQ(target)}\nif ($MyInvocation.ExpectingInput) { $input | & $t @args } else { & $t @args }\nexit $LASTEXITCODE\n`,
+          ],
         ];
-        const olds = files.map(([file]) => assertManagedLauncher(file) && fs.readFileSync(file));
+        for (const [file] of files) assertManagedLauncher(file);
         const undo: Array<() => void> = [];
         try {
-          for (let i = 0; i < files.length; i++) {
-            const [file, content] = files[i];
-            const old = olds[i];
+          for (const [file, content] of files) {
+            const old = assertManagedLauncher(file) && fs.readFileSync(file);
             if (!ensureFileContent(file, content, 0o644)) continue;
             undo.push(() => {
               if (!isOwnedWindowsLauncher(file) || fs.readFileSync(file, 'utf8') !== content) return;
@@ -250,8 +297,11 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
         } catch (err) {
           const rollbackErrors: string[] = [];
           for (const restore of undo.reverse()) {
-            try { restore(); }
-            catch (re) { rollbackErrors.push((re as Error).message); }
+            try {
+              restore();
+            } catch (re) {
+              rollbackErrors.push((re as Error).message);
+            }
           }
           if (rollbackErrors.length) {
             throw new Error(`${(err as Error).message} (rollback failed: ${rollbackErrors.join('; ')})`);
@@ -263,23 +313,18 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
     profile: {
       ensurePath() {
         const ps = findPs(layout.env.PATH);
-        if (!ps) return false;
+        if (!ps) throw new Error('PowerShell is required to configure the Windows user PATH.');
         const get = runPs(ps, "[Environment]::GetEnvironmentVariable('Path', 'User')");
-        if (get.error || get.status !== 0) return false;
+        if (get.error || get.status !== 0) throw new Error('Could not read the Windows user PATH.');
         const cur = (get.stdout || '').replace(/[\r\n]+$/, '');
-        const parts = pathEntries(cur, 'win32');
-        const norm = (p: string) => pathKey(p, 'win32');
-        if (parts.some((p) => norm(p) === norm(layout.binDir))) {
-          if (!pathEntries(process.env.PATH, 'win32').some((p) => norm(p) === norm(layout.binDir))) {
-            process.env.PATH = `${layout.binDir};${process.env.PATH || ''}`;
-          }
-          return false;
+        const next = prependWindowsPath(cur, layout.binDir);
+        if (next !== cur) {
+          backupUserPath(cur + '\n');
+          const set = runPs(ps, `[Environment]::SetEnvironmentVariable('Path', ${psQ(next)}, 'User')`);
+          if (set.error || set.status !== 0) throw new Error('Could not update the Windows user PATH.');
         }
-        backupUserPath(cur + '\n');
-        const set = runPs(ps, `[Environment]::SetEnvironmentVariable('Path', ${psQ([layout.binDir, ...parts].join(';'))}, 'User')`);
-        if (set.error || set.status !== 0) return false;
-        process.env.PATH = `${layout.binDir};${process.env.PATH || ''}`;
-        return true;
+        process.env.PATH = prependWindowsPath(process.env.PATH || '', layout.binDir);
+        return next !== cur;
       },
       backupShellProfiles() {
         const ps = findPs(layout.env.PATH);
@@ -293,14 +338,33 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
         const ps = findPs(layout.env.PATH);
         if (!ps) return { ok: false, type: 'none', action: 'Not registered', detail: 'PowerShell is unavailable' };
         const hours = Math.max(1, Math.round(intervalHours));
-        const r = runPs(ps, `$ErrorActionPreference='Stop'; $a=New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c "'+${psQ(path.join(layout.libDir, 'run-update.cmd'))}+'"'); $t1=New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $t2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Hours ${hours}); $s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Register-ScheduledTask -TaskName ${psQ(TASK_NAME)} -Action $a -Trigger @($t1,$t2) -Settings $s -Force | Out-Null`, undefined, 25_000);
+        const r = runPs(
+          ps,
+          `
+$ErrorActionPreference='Stop'
+$a=New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c "'+${psQ(path.join(layout.libDir, 'run-update.cmd'))}+'"')
+$t1=New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$t2=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Hours ${hours})
+$s=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName ${psQ(TASK_NAME)} -Action $a -Trigger @($t1,$t2) -Settings $s -Force | Out-Null
+`,
+          undefined,
+          25_000,
+        );
         if (r.error || r.status !== 0) {
           const detail = shortOutput(r.stderr || r.stdout) || 'Register-ScheduledTask failed';
           appendLog(layout, `Windows Scheduled Task registration failed: ${sanitizeDetail(detail)}`);
           return { ok: false, type: 'none', action: 'Failed', detail, updatedAt: nowIso() };
         }
         appendLog(layout, `Windows Scheduled Task registered: ${TASK_NAME}`);
-        return { ok: true, type: 'schtasks', unit: TASK_NAME, action: 'Registered/updated', detail: `Check at logon and every ${hours} hours (Task Scheduler)`, updatedAt: nowIso() };
+        return {
+          ok: true,
+          type: 'schtasks',
+          unit: TASK_NAME,
+          action: 'Registered/updated',
+          detail: `Check at logon and every ${hours} hours (Task Scheduler)`,
+          updatedAt: nowIso(),
+        };
       },
     },
   };

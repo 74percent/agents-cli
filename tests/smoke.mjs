@@ -39,8 +39,14 @@ function makeTemp(prefix = 'agx-test-') {
 function runCli(args, { home, cwd, env = {} } = {}) {
   return spawnSync(node, [cli, ...args], {
     cwd: cwd || home,
-    env: { PATH: path.dirname(node) + path.delimiter + '/usr/bin:/bin', HOME: home, USERPROFILE: home,
-        npm_config_cache: path.join(home, 'cache'), npm_config_registry: 'http://127.0.0.1:1', ...env },
+    env: {
+      PATH: path.dirname(node) + path.delimiter + '/usr/bin:/bin',
+      HOME: home,
+      USERPROFILE: home,
+      npm_config_cache: path.join(home, 'cache'),
+      npm_config_registry: 'http://127.0.0.1:1',
+      ...env,
+    },
     encoding: 'utf8',
     timeout: 30000,
   });
@@ -50,8 +56,14 @@ function runCliAsync(args, { home, cwd, env = {} } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(node, [cli, ...args], {
       cwd: cwd || home,
-      env: { PATH: path.dirname(node) + path.delimiter + '/usr/bin:/bin', HOME: home, USERPROFILE: home,
-        npm_config_cache: path.join(home, 'cache'), npm_config_registry: 'http://127.0.0.1:1', ...env },
+      env: {
+        PATH: path.dirname(node) + path.delimiter + '/usr/bin:/bin',
+        HOME: home,
+        USERPROFILE: home,
+        npm_config_cache: path.join(home, 'cache'),
+        npm_config_registry: 'http://127.0.0.1:1',
+        ...env,
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -64,9 +76,9 @@ function runCliAsync(args, { home, cwd, env = {} } = {}) {
       }
       reject(new Error('CLI timeout'));
     }, 30000);
-    child.stdout.on('data', (d) => (stdout += d));
-    child.stderr.on('data', (d) => (stderr += d));
-    child.on('error', (err) => {
+    child.stdout.on('data', d => (stdout += d));
+    child.stderr.on('data', d => (stderr += d));
+    child.on('error', err => {
       clearTimeout(timer);
       reject(err);
     });
@@ -78,11 +90,11 @@ function runCliAsync(args, { home, cwd, env = {} } = {}) {
 }
 
 function listen(server) {
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 }
 
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 await test('help and list/info JSON work with empty home', () => {
@@ -95,7 +107,10 @@ await test('help and list/info JSON work with empty home', () => {
     assert.equal(list.status, 0);
     const items = JSON.parse(list.stdout);
     assert.equal(items.length, 5);
-    assert.deepEqual(items.map((x) => x.tool), ['pi', 'opencode', 'codex', 'claude', 'agy']);
+    assert.deepEqual(
+      items.map(x => x.tool),
+      ['pi', 'opencode', 'codex', 'claude', 'agy'],
+    );
     const paths = runCli(['list', '--paths', '--json'], { home });
     assert.equal(paths.status, 0);
     const info = runCli(['info', 'codex', '--json'], { home });
@@ -119,9 +134,9 @@ await test('Unicode project path is reported without crashing', () => {
     const res = runCli(['info', 'pi', '--json'], { home, cwd: project });
     assert.equal(res.status, 0);
     const info = JSON.parse(res.stdout);
-    const projectPaths = info.paths.filter((p) => p.category === 'Project settings').map((p) => p.path);
+    const projectPaths = info.paths.filter(p => p.category === 'Project settings').map(p => p.path);
     assert.ok(projectPaths.length > 0);
-    assert.ok(projectPaths.every((p) => p.includes('Résumé Project')));
+    assert.ok(projectPaths.every(p => p.includes('Résumé Project')));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -141,13 +156,23 @@ await test('npm removes its own package, keeps data, and respects opt-out on upd
     fs.writeFileSync(config, 'model = "custom"');
     fs.writeFileSync(entry, '#!/bin/sh\n# managed by agx\n');
     fs.writeFileSync(path.join(prefix, 'notes'), 'keep');
-    fs.writeFileSync(path.join(prefix, 'package.json'), JSON.stringify({
-      name: 'agx-codex', description: 'Managed by agx', private: true,
-      version: '0.0.0', dependencies: { '@openai/codex': '1.0.0' },
-    }));
-    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({
-      name: '@openai/codex', version: '1.0.0',
-    }));
+    fs.writeFileSync(
+      path.join(prefix, 'package.json'),
+      JSON.stringify({
+        name: 'agx-codex',
+        description: 'Managed by agx',
+        private: true,
+        version: '0.0.0',
+        dependencies: { '@openai/codex': '1.0.0' },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify({
+        name: '@openai/codex',
+        version: '1.0.0',
+      }),
+    );
 
     const dryRun = runCli(['remove', 'codex', '--dry-run'], { home });
     assert.equal(dryRun.status, 0, dryRun.stderr);
@@ -181,9 +206,13 @@ await test('remove rejects unknown ownership and honors the update lock', () => 
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"user-project"}');
     assert.match(runCli(['remove', 'pi'], { home }).stderr, /ownership/);
-    fs.writeFileSync(path.join(root, 'lock', 'update.lock'), JSON.stringify({
-      pid: process.pid, startedAt: Date.now(),
-    }));
+    fs.writeFileSync(
+      path.join(root, 'lock', 'update.lock'),
+      JSON.stringify({
+        pid: process.pid,
+        startedAt: Date.now(),
+      }),
+    );
     assert.equal(runCli(['remove', 'codex'], { home }).status, 1);
     assert.ok(fs.existsSync(path.join(dir, 'package.json')));
   } finally {
@@ -350,7 +379,8 @@ await test('credential store fails closed without a backend', async () => {
       try { platform.credentials.save('dummy'); process.exit(2); }
       catch (err) { if (!(err instanceof NoSecureStoreError)) throw err; }`;
     const res = spawnSync(node, ['--input-type=module', '-e', script], {
-      cwd: projectRoot, env: { HOME: home, USERPROFILE: home, PATH: home },
+      cwd: projectRoot,
+      env: { HOME: home, USERPROFILE: home, PATH: home },
     });
     assert.equal(res.status, 0, res.stderr.toString());
     assert.deepEqual(fs.readdirSync(home), []);

@@ -9,15 +9,30 @@ export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 export const MAX_LOG_FILES = 3;
 
 export function ensureRootDirs(layout: AppLayout): void {
-  const privateDirs = [layout.managedRoot, layout.credsDir, layout.backupsDir, layout.logsDir, layout.stagingDir, layout.lockDir];
+  const privateDirs = [
+    layout.managedRoot,
+    layout.credsDir,
+    layout.backupsDir,
+    layout.logsDir,
+    layout.stagingDir,
+    layout.lockDir,
+  ];
   const publicDirs = [layout.binDir, layout.libDir, layout.assetsDir, layout.appsDir, layout.configDir];
   const dirs = [...privateDirs, ...publicDirs];
   for (const dir of dirs) checkLayoutDirectory(layout, dir);
   for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
   for (const dir of privateDirs) {
-    try { fs.chmodSync(dir, 0o700); } catch { /* ignore */ }
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      /* ignore */
+    }
   }
-  try { fs.chmodSync(layout.appsDir, 0o755); } catch { /* ignore */ }
+  try {
+    fs.chmodSync(layout.appsDir, 0o755);
+  } catch {
+    /* ignore */
+  }
 }
 
 export function createInitialState(): AppState {
@@ -35,7 +50,11 @@ export function createInitialState(): AppState {
 }
 
 type LegacyRecord = ToolStateRecord & {
-  managed?: boolean; disabled?: boolean; removalPending?: boolean; installed?: boolean; bound?: boolean;
+  managed?: boolean;
+  disabled?: boolean;
+  removalPending?: boolean;
+  installed?: boolean;
+  bound?: boolean;
 };
 
 export function migrateState(raw: Partial<AppState> & { tools: Record<string, LegacyRecord> }): AppState {
@@ -45,7 +64,8 @@ export function migrateState(raw: Partial<AppState> & { tools: Record<string, Le
     if (!record.management && (raw.schemaVersion ?? 1) < STATE_SCHEMA_VERSION) {
       if (removalPending) record.management = 'removing';
       else if (disabled) record.management = 'disabled';
-      else if (managed ?? Boolean(installed || record.installedAt || record.managedVersion)) record.management = 'managed';
+      else if (managed ?? Boolean(installed || record.installedAt || record.managedVersion))
+        record.management = 'managed';
     }
     tools[name] = record;
   }
@@ -65,9 +85,15 @@ export function migrateState(raw: Partial<AppState> & { tools: Record<string, Le
 export function loadState(layout: AppLayout): AppState {
   try {
     const data = JSON.parse(fs.readFileSync(layout.stateFile, 'utf8')) as unknown;
-    if (!data || typeof data !== 'object' || Array.isArray(data) || !('tools' in data) ||
-      !(data as { tools: unknown }).tools || typeof (data as { tools: unknown }).tools !== 'object' ||
-      Array.isArray((data as { tools: unknown }).tools)) {
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data) ||
+      !('tools' in data) ||
+      !(data as { tools: unknown }).tools ||
+      typeof (data as { tools: unknown }).tools !== 'object' ||
+      Array.isArray((data as { tools: unknown }).tools)
+    ) {
       throw new Error('Expected a tools object');
     }
     return migrateState(data as Partial<AppState> & { tools: Record<string, ToolStateRecord> });
@@ -94,7 +120,11 @@ export function isToolManaged(record?: ToolStateRecord): boolean {
 
 export function recordToolState(state: AppState, toolName: string, fields: ToolStateRecord): void {
   state.tools = state.tools || {};
-  state.tools[toolName] = { ...(state.tools[toolName] || {}), ...fields, lastUpdateAt: fields.lastUpdateAt || nowIso() };
+  state.tools[toolName] = {
+    ...(state.tools[toolName] || {}),
+    ...fields,
+    lastUpdateAt: fields.lastUpdateAt || nowIso(),
+  };
 }
 
 export function readLogPath(layout: AppLayout): string {
@@ -109,12 +139,22 @@ export function appendLog(layout: AppLayout, message: string): void {
     if (st && st.size >= MAX_LOG_BYTES) {
       for (let i = MAX_LOG_FILES - 1; i >= 1; i--) {
         if (fs.existsSync(`${logFile}.${i}`)) {
-          try { fs.renameSync(`${logFile}.${i}`, `${logFile}.${i + 1}`); } catch { /* ignore */ }
+          try {
+            fs.renameSync(`${logFile}.${i}`, `${logFile}.${i + 1}`);
+          } catch {
+            /* ignore */
+          }
         }
       }
-      try { fs.renameSync(logFile, `${logFile}.1`); } catch { /* ignore */ }
+      try {
+        fs.renameSync(logFile, `${logFile}.1`);
+      } catch {
+        /* ignore */
+      }
       safeRm(`${logFile}.${MAX_LOG_FILES + 1}`);
     }
     fs.appendFileSync(logFile, `[${nowIso()}] ${String(message).replace(/[\r\n]+/g, ' ')}\n`, { mode: 0o600 });
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }

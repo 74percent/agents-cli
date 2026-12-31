@@ -29,7 +29,7 @@ const EXTRA_NODE_BIN_DIRS = [
 ];
 
 function shellNodeLookup(): string {
-  const candidates = EXTRA_NODE_BIN_DIRS.map((d) => `${d}/node`).join(' ');
+  const candidates = EXTRA_NODE_BIN_DIRS.map(d => `${d}/node`).join(' ');
   return `is_node_supported() {
   _v=$("$1" -v 2>/dev/null) || return 1
   _v=\${_v#v}; _major=\${_v%%.*}; _rest=\${_v#*.}; _minor=\${_rest%%.*}
@@ -48,11 +48,25 @@ fi
 
 function buildShellLauncher(toolName: string | null): string {
   const target = toolName ? `"$dir/../lib/launcher.js" ${toolName} "$@"` : `"$dir/../lib/cli.js" "$@"`;
-  return `#!/bin/sh\n# managed by agx\nself=$0\ncase "$self" in */*) ;; *) self=$(command -v -- "$self" 2>/dev/null) || exit 127 ;; esac\ndir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd) || exit 1\n${shellNodeLookup()}\nexec "$NODE" ${target}\n`;
+  return `#!/bin/sh
+# managed by agx
+self=$0
+case "$self" in */*) ;; *) self=$(command -v -- "$self" 2>/dev/null) || exit 127 ;; esac
+dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd) || exit 1
+${shellNodeLookup()}
+exec "$NODE" ${target}
+`;
 }
 
 function buildRunUpdateScript(layout: AppLayout): string {
-  return `#!/bin/sh\n# managed by agx\nPATH=${quotePosix(layout.binDir)}:"$HOME/.local/share/pi-node/current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"\nexport PATH\n${shellNodeLookup()}\nexport PATH="$(dirname -- "$NODE"):$PATH"\nexec "$NODE" ${quotePosix(path.join(layout.libDir, 'cli.js'))} update --scheduled\n`;
+  return `#!/bin/sh
+# managed by agx
+PATH=${quotePosix(layout.binDir)}:"$HOME/.local/share/pi-node/current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH
+${shellNodeLookup()}
+export PATH="$(dirname -- "$NODE"):$PATH"
+exec "$NODE" ${quotePosix(path.join(layout.libDir, 'cli.js'))} update --scheduled
+`;
 }
 
 function buildPathBlock(binDir: string, kind: 'posix' | 'fish'): string {
@@ -62,15 +76,11 @@ function buildPathBlock(binDir: string, kind: 'posix' | 'fish'): string {
   }
   return `${PATH_MARKER_START}
 _agx_bin=${quotePosix(binDir)}
-_agx_old_ifs=$IFS; IFS=:; _agx_path=""
-for _agx_p in $PATH; do
-  [ -z "$_agx_p" ] || [ "$_agx_p" = "$_agx_bin" ] && continue
-  _agx_path="\${_agx_path:+$_agx_path:}$_agx_p"
-done
-IFS=$_agx_old_ifs
-PATH="$_agx_bin\${_agx_path:+:$_agx_path}"
-export PATH
-unset _agx_bin _agx_old_ifs _agx_path _agx_p
+case ":\${PATH-}:" in
+  *":$_agx_bin:"*) ;;
+  *) export PATH="$_agx_bin\${PATH:+:$PATH}" ;;
+esac
+unset _agx_bin
 ${PATH_MARKER_END}
 `;
 }
@@ -78,8 +88,12 @@ ${PATH_MARKER_END}
 function replaceSymlink(entry: string, target: string): void {
   const tmp = `${entry}.tmp-${process.pid}-${Date.now()}`;
   fs.symlinkSync(target, tmp);
-  try { fs.renameSync(tmp, entry); }
-  catch (err) { fs.unlinkSync(tmp); throw err; }
+  try {
+    fs.renameSync(tmp, entry);
+  } catch (err) {
+    fs.unlinkSync(tmp);
+    throw err;
+  }
 }
 
 export function createPosixShims(layout: AppLayout) {
@@ -101,8 +115,9 @@ export function createPosixShims(layout: AppLayout) {
       if (isOwnedNativeSymlink(entry, target)) return commit();
       const original = existing && fs.readlinkSync(entry);
       replaceSymlink(entry, target);
-      try { commit(); }
-      catch (err) {
+      try {
+        commit();
+      } catch (err) {
         if (isOwnedNativeSymlink(entry, target)) {
           if (original) replaceSymlink(entry, original);
           else fs.unlinkSync(entry);
@@ -161,7 +176,7 @@ export function createPosixProfile(layout: AppLayout) {
       const cur = process.env.PATH || '';
       const binKey = pathKey(layout.binDir, layout.platform);
       if (!pathEntries(cur, layout.platform).some(d => pathKey(d, layout.platform) === binKey)) {
-        process.env.PATH = `${layout.binDir}${path.delimiter}${cur}`;
+        process.env.PATH = cur ? `${layout.binDir}${path.delimiter}${cur}` : layout.binDir;
       }
       return changed;
     },
@@ -175,8 +190,18 @@ export function createPosixProfile(layout: AppLayout) {
 
 export function registerCronFallback(layout: AppLayout): SchedulerResult {
   const cron = findExecutable('crontab', layout.env.PATH, layout.platform);
-  if (!cron) return { ok: false, type: 'none', action: 'Not registered', detail: 'Native scheduler and crontab are unavailable' };
-  const get = spawnSync(cron, ['-l'], { encoding: 'utf8', timeout: 10_000, env: { ...cleanSecretEnv(layout.env), LC_ALL: 'C' } });
+  if (!cron)
+    return {
+      ok: false,
+      type: 'none',
+      action: 'Not registered',
+      detail: 'Native scheduler and crontab are unavailable',
+    };
+  const get = spawnSync(cron, ['-l'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { ...cleanSecretEnv(layout.env), LC_ALL: 'C' },
+  });
   if (get.error || (get.status !== 0 && !(get.status === 1 && /no crontab for/i.test(get.stderr || '')))) {
     return { ok: false, type: 'none', action: 'Failed', detail: 'Cannot safely read the existing crontab.' };
   }
@@ -184,11 +209,13 @@ export function registerCronFallback(layout: AppLayout): SchedulerResult {
   const cmd = quotePosix(path.join(layout.libDir, 'run-update.sh'));
   const lines = [`@reboot ${cmd} ${CRON_MARKER}`, `0 4 * * * ${cmd} ${CRON_MARKER}`];
   const entries = current.split('\n');
-  if (lines.every((l) => entries.includes(l))) return { ok: true, type: 'cron', action: 'Reused', detail: 'Update schedule already present in crontab' };
-  const existing = entries.filter((l) => !l.endsWith(` ${CRON_MARKER}`)).join('\n');
+  if (lines.every(l => entries.includes(l)))
+    return { ok: true, type: 'cron', action: 'Reused', detail: 'Update schedule already present in crontab' };
+  const existing = entries.filter(l => !l.endsWith(` ${CRON_MARKER}`)).join('\n');
   const next = existing + (existing && !existing.endsWith('\n') ? '\n' : '') + lines.join('\n') + '\n';
   const r = spawnSync(cron, ['-'], { input: next, encoding: 'utf8', timeout: 10_000, env: cleanSecretEnv(layout.env) });
-  if (r.error || r.status !== 0) return { ok: false, type: 'none', action: 'Failed', detail: shortOutput(r.stderr || 'crontab write failed') };
+  if (r.error || r.status !== 0)
+    return { ok: false, type: 'none', action: 'Failed', detail: shortOutput(r.stderr || 'crontab write failed') };
   return { ok: true, type: 'cron', action: 'Registered', detail: 'Registered crontab (@reboot and daily at 04:00)' };
 }
 
@@ -196,11 +223,14 @@ export function findProcessesUsingPathLsof(dir: string, pathEnv: string = proces
   const lsof = findExecutable('lsof', pathEnv);
   if (!lsof) return [];
   const r = spawnSync(lsof, ['-t', '+D', path.resolve(dir)], {
-    encoding: 'utf8', timeout: 10_000, env: cleanSecretEnv(process.env), stdio: ['ignore', 'pipe', 'ignore'],
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: cleanSecretEnv(process.env),
+    stdio: ['ignore', 'pipe', 'ignore'],
   });
   if (r.error || !r.stdout) return [];
   const seen = new Set<number>();
-  return r.stdout.split(/\r?\n/).flatMap((line) => {
+  return r.stdout.split(/\r?\n/).flatMap(line => {
     const pid = Number(line.trim());
     if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || seen.has(pid)) return [];
     seen.add(pid);

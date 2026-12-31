@@ -63,7 +63,10 @@ async function fetchFollowingRedirects(
   }
 }
 
-export async function httpRequest(urlString: string, opts: RequestOptions = {}): Promise<{ status: number; headers: Headers; body: Buffer }> {
+export async function httpRequest(
+  urlString: string,
+  opts: RequestOptions = {},
+): Promise<{ status: number; headers: Headers; body: Buffer }> {
   const maxBytes = opts.maxBytes ?? 120 * 1024 * 1024;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Request timed out')), opts.timeout ?? 30_000);
@@ -94,7 +97,10 @@ export async function httpRequest(urlString: string, opts: RequestOptions = {}):
 }
 
 export async function fetchJson<T = unknown>(urlString: string, opts: RequestOptions = {}): Promise<T> {
-  const res = await httpRequest(urlString, { ...opts, headers: { Accept: 'application/json', ...(opts.headers || {}) } });
+  const res = await httpRequest(urlString, {
+    ...opts,
+    headers: { Accept: 'application/json', ...(opts.headers || {}) },
+  });
   if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
   try {
     return JSON.parse(res.body.toString('utf8')) as T;
@@ -114,7 +120,8 @@ export async function downloadFile(
   dest: string,
   opts: RequestOptions & { expectedSize?: number | null; mode?: number } = {},
 ): Promise<{ size: number; sha256: string }> {
-  const expectedSize = typeof opts.expectedSize === 'number' && Number.isFinite(opts.expectedSize) ? opts.expectedSize : null;
+  const expectedSize =
+    typeof opts.expectedSize === 'number' && Number.isFinite(opts.expectedSize) ? opts.expectedSize : null;
   const maxBytes = opts.maxBytes ?? (expectedSize ? expectedSize + 1024 * 1024 : 1024 * 1024 * 1024);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Download timed out')), opts.timeout ?? 10 * 60 * 1000);

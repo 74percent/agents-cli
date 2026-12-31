@@ -43,7 +43,8 @@ export function createLayout({
   const xdgConfig = env.XDG_CONFIG_HOME || (isWin ? appData : path.join(home, '.config'));
   const xdgData = env.XDG_DATA_HOME || (isWin ? localAppData : path.join(home, '.local', 'share'));
   const xdgCache = env.XDG_CACHE_HOME || (isWin ? path.join(localAppData, 'cache') : path.join(home, '.cache'));
-  const xdgState = env.XDG_STATE_HOME || (isWin ? path.join(localAppData, 'state') : path.join(home, '.local', 'state'));
+  const xdgState =
+    env.XDG_STATE_HOME || (isWin ? path.join(localAppData, 'state') : path.join(home, '.local', 'state'));
 
   return {
     home,
@@ -63,24 +64,19 @@ export function createLayout({
     lockDir: lock,
     managedBin: (toolName: string) => path.join(bin, isWin ? `${toolName}.cmd` : toolName),
     managedBinVariants: (toolName: string) =>
-      isWin
-        ? [path.join(bin, `${toolName}.cmd`), path.join(bin, `${toolName}.ps1`)]
-        : [path.join(bin, toolName)],
+      isWin ? [path.join(bin, `${toolName}.cmd`), path.join(bin, `${toolName}.ps1`)] : [path.join(bin, toolName)],
     appDir: (toolName: string) => path.join(apps, toolName),
     credentialFile: (providerId: string = DEFAULT_PROVIDER) =>
       path.join(creds, isWin ? `${providerId}.dpapi` : `${providerId}.cred`),
     piAgentDir: () => env.PI_CODING_AGENT_DIR || path.join(home, '.pi', 'agent'),
     opencodeConfigDir: () =>
-      env.OPENCODE_CONFIG_DIR
-        ? path.resolve(env.OPENCODE_CONFIG_DIR)
-        : path.join(xdgConfig, 'opencode'),
+      env.OPENCODE_CONFIG_DIR ? path.resolve(env.OPENCODE_CONFIG_DIR) : path.join(xdgConfig, 'opencode'),
     opencodeDataDir: () => path.join(xdgData, 'opencode'),
     opencodeCacheDir: () => path.join(xdgCache, 'opencode'),
     opencodeStateDir: () => path.join(xdgState, 'opencode'),
     codexHome: () => env.CODEX_HOME || path.join(home, '.codex'),
     claudeHome: () => env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'),
-    claudeVendorEntry: () =>
-      path.join(home, '.local', 'bin', isWin ? 'claude.exe' : 'claude'),
+    claudeVendorEntry: () => path.join(home, '.local', 'bin', isWin ? 'claude.exe' : 'claude'),
     claudeVersionsDir: () => path.join(home, '.local', 'share', 'claude', 'versions'),
     claudeCacheDir: () => path.join(home, '.cache', 'claude'),
     claudeStateDir: () => path.join(home, '.local', 'state', 'claude'),
@@ -121,8 +117,4 @@ export function createLayout({
       return profiles;
     },
   };
-}
-
-export function getLayout(): AppLayout {
-  return createLayout();
 }

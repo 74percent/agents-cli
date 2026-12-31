@@ -24,13 +24,16 @@ export const SECRET_ENV_NAMES = [
 export const nowIso = (): string => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
 export function shortOutput(text: unknown, limit = 400): string {
-  const s = String(text || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const s = String(text || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   return s.length > limit ? `${s.slice(0, limit)}…` : s;
 }
 
 export function sanitizeDetail(text: unknown, extraSecrets: Array<string | undefined | null> = []): string {
   let s = shortOutput(text, 500);
-  const secrets = [...SECRET_ENV_NAMES.map((k) => process.env[k]), ...extraSecrets];
+  const secrets = [...SECRET_ENV_NAMES.map(k => process.env[k]), ...extraSecrets];
   for (const secret of secrets) {
     if (secret && secret.length > 4) s = s.split(secret).join('<redacted>');
   }
@@ -84,46 +87,27 @@ export function atomicTempTarget(file: string): string | undefined {
   return /^(.+)\.tmp-\d+-\d+$/.exec(file)?.[1];
 }
 
-export function pathKey(p: string, platform: string = process.platform): string {
-  if (platform === 'win32') {
-    const clean = p.replace(/"/g, '').trim();
-    const resolved = /^[A-Za-z]:[\\/]|^\\\\/.test(clean) ? path.win32.resolve(clean) : path.resolve(clean);
-    return resolved.toLowerCase();
-  }
-  return path.resolve(p);
+export function pathKey(file: string, platform: string = process.platform): string {
+  if (platform !== 'win32') return path.resolve(file);
+  return path.win32.resolve(file.trim().replace(/^"(.*)"$/, '$1')).toLowerCase();
 }
 
-export function pathEntries(pathEnv: string | undefined, platform: string = process.platform): string[] {
-  if (!pathEnv) return [];
-  const sep = platform === 'win32'
-    ? (!pathEnv.includes(';') && !/[A-Za-z]:[\\/]/.test(pathEnv) && pathEnv.includes(':') ? ':' : ';')
-    : (process.platform === 'win32' && /[A-Za-z]:[\\/]/.test(pathEnv) ? ';' : ':');
-  if (platform !== 'win32') return pathEnv.split(sep).filter(Boolean);
-  const out: string[] = [];
-  let cur = '';
-  let inQuotes = false;
-  for (let i = 0; i < pathEnv.length; i++) {
-    const ch = pathEnv[i];
-    if (ch === '"' && (inQuotes || pathEnv.indexOf('"', i + 1) !== -1)) {
-      inQuotes = !inQuotes;
-      continue;
-    }
-    if (ch === sep && !inQuotes) {
-      const clean = cur.replace(/"/g, '').trim();
-      if (clean) out.push(clean);
-      cur = '';
-      continue;
-    }
-    cur += ch;
-  }
-  const last = cur.replace(/"/g, '').trim();
-  if (last) out.push(last);
-  return out;
+/** Parse for lookup only. Preserve the original PATH when writing to the user's profile. */
+export function pathEntries(value: string | undefined, platform: string = process.platform): string[] {
+  if (!value) return [];
+  if (platform !== 'win32') return value.split(':').filter(Boolean);
+  // A quoted Windows directory can itself contain a semicolon.
+  const entries = value.match(/(?:[^;"]+|"[^"]*")+/g) ?? [];
+  return entries.map(entry => entry.replace(/"/g, '').trim()).filter(Boolean);
 }
 
 export function safeRm(target: string | null | undefined): void {
   if (!target) return;
-  try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
+  try {
+    fs.rmSync(target, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
 }
 
 export function isExecutableFile(candidate: string, platform: string = process.platform): boolean {
@@ -135,7 +119,11 @@ export function isExecutableFile(candidate: string, platform: string = process.p
   }
 }
 
-export function findExecutable(name: string, pathEnv: string = process.env.PATH || '', platform: string = process.platform): string | null {
+export function findExecutable(
+  name: string,
+  pathEnv: string = process.env.PATH || '',
+  platform: string = process.platform,
+): string | null {
   for (const dir of pathEntries(pathEnv, platform)) {
     const candidate = path.join(dir, name);
     if (isExecutableFile(candidate, platform)) return candidate;
@@ -149,15 +137,23 @@ export function statPath(p: string | null | undefined) {
     const st = fs.lstatSync(p);
     if (st.isSymbolicLink()) {
       let target: string | null = null;
-      try { target = fs.readlinkSync(p); } catch { /* ignore */ }
+      try {
+        target = fs.readlinkSync(p);
+      } catch {
+        /* ignore */
+      }
       let broken = false;
-      try { fs.statSync(p); } catch { broken = true; }
+      try {
+        fs.statSync(p);
+      } catch {
+        broken = true;
+      }
       return { exists: true, symlink: target, type: 'link' as const, broken };
     }
     return {
       exists: true,
       symlink: null,
-      type: st.isDirectory() ? 'directory' as const : st.isFile() ? 'file' as const : 'other' as const,
+      type: st.isDirectory() ? ('directory' as const) : st.isFile() ? ('file' as const) : ('other' as const),
       broken: false,
     };
   } catch {
@@ -172,7 +168,15 @@ export function pathEntry(
   opts: { source?: string; note?: string; unknown?: boolean } = {},
 ): PathEntry {
   const st = statPath(p);
-  return { category, label, path: p || null, source: opts.source || 'default', note: opts.note || '', ...st, unknown: Boolean(opts.unknown) };
+  return {
+    category,
+    label,
+    path: p || null,
+    source: opts.source || 'default',
+    note: opts.note || '',
+    ...st,
+    unknown: Boolean(opts.unknown),
+  };
 }
 
 export function pathStatusText(e: Pick<PathEntry, 'unknown' | 'path' | 'exists' | 'symlink' | 'broken'>): string {
@@ -191,7 +195,11 @@ export function findDbFiles(root: string | null | undefined, { maxDepth = 3 } = 
   const walk = (dir: string, depth: number) => {
     if (depth > maxDepth) return;
     let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
     for (const ent of entries) {
       if (ent.name === 'sessions' || ent.name === 'node_modules' || ent.name === 'releases') continue;
       const full = path.join(dir, ent.name);
@@ -208,7 +216,11 @@ export function writeFileAtomic(file: string, content: string | Buffer, mode = 0
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
   try {
     fs.writeFileSync(tmp, content, { mode });
-    try { fs.chmodSync(tmp, mode); } catch { /* ignore */ }
+    try {
+      fs.chmodSync(tmp, mode);
+    } catch {
+      /* ignore */
+    }
     fs.renameSync(tmp, file);
   } catch (err) {
     safeRm(tmp);
@@ -216,13 +228,23 @@ export function writeFileAtomic(file: string, content: string | Buffer, mode = 0
   }
 }
 
-export function pruneBackupsForPrefix(backupsDir: string | null | undefined, prefix: string, keep = MAX_BACKUPS_PER_NAME): void {
+export function pruneBackupsForPrefix(
+  backupsDir: string | null | undefined,
+  prefix: string,
+  keep = MAX_BACKUPS_PER_NAME,
+): void {
   if (!backupsDir || !fs.existsSync(backupsDir)) return;
   try {
     const marker = `${prefix}.bak-`;
-    const matches = fs.readdirSync(backupsDir).filter((n) => n.startsWith(marker)).sort().reverse();
+    const matches = fs
+      .readdirSync(backupsDir)
+      .filter(n => n.startsWith(marker))
+      .sort()
+      .reverse();
     for (const old of matches.slice(keep)) safeRm(path.join(backupsDir, old));
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 export function backupFile(file: string, backupsDir: string, { keep = MAX_BACKUPS_PER_NAME } = {}): string | null {
@@ -232,7 +254,11 @@ export function backupFile(file: string, backupsDir: string, { keep = MAX_BACKUP
     const base = path.basename(file);
     const dst = path.join(backupsDir, `${base}.bak-${Date.now()}`);
     fs.copyFileSync(file, dst);
-    try { fs.chmodSync(dst, 0o600); } catch { /* ignore */ }
+    try {
+      fs.chmodSync(dst, 0o600);
+    } catch {
+      /* ignore */
+    }
     pruneBackupsForPrefix(backupsDir, base, keep);
     return dst;
   } catch {
@@ -243,10 +269,16 @@ export function backupFile(file: string, backupsDir: string, { keep = MAX_BACKUP
 export function ensureFileContent(file: string, content: string, mode: number): boolean {
   try {
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) {
-      try { fs.chmodSync(file, mode); } catch { /* ignore */ }
+      try {
+        fs.chmodSync(file, mode);
+      } catch {
+        /* ignore */
+      }
       return false;
     }
-  } catch { /* rewrite */ }
+  } catch {
+    /* rewrite */
+  }
   writeFileAtomic(file, content, mode);
   return true;
 }
@@ -296,12 +328,18 @@ export function inspectManagedPrefix(layout: AppLayout, toolName: string, pkg: s
     optionalDependencies?: Record<string, string>;
     peerDependencies?: Record<string, string>;
   };
-  if (data.name !== `agx-${toolName}` || data.private !== true || data.description !== 'Managed by agx' || data.workspaces) {
+  if (
+    data.name !== `agx-${toolName}` ||
+    data.private !== true ||
+    data.description !== 'Managed by agx' ||
+    data.workspaces
+  ) {
     throw new Error(`Cannot confirm ownership of ${dir}`);
   }
-  const deps = (['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const)
-    .flatMap((k) => Object.keys(data[k] || {}));
-  if (deps.some((d) => d !== pkg)) throw new Error('Unexpected packages in the managed prefix.');
+  const deps = (['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const).flatMap(k =>
+    Object.keys(data[k] || {}),
+  );
+  if (deps.some(d => d !== pkg)) throw new Error('Unexpected packages in the managed prefix.');
   const hasLauncher = ['', '.cmd', '.ps1'].some(ext => lstat(path.join(modules, '.bin', toolName + ext)));
   return { dir, file, packageDir, modules, installed: deps.includes(pkg) || Boolean(lstat(packageDir)) || hasLauncher };
 }
@@ -327,7 +365,11 @@ export function isOwnedLauncherFile(entryPath: string): boolean {
   }
   const st = lstat(entryPath);
   if (!st || !st.isFile() || st.isSymbolicLink()) return false;
-  try { return fs.readFileSync(entryPath, 'utf8').startsWith(MANAGED_LAUNCHER_HEADER); } catch { return false; }
+  try {
+    return fs.readFileSync(entryPath, 'utf8').startsWith(MANAGED_LAUNCHER_HEADER);
+  } catch {
+    return false;
+  }
 }
 
 export function isOwnedNativeSymlink(entryPath: string, expectedTarget: string | null): boolean {
@@ -347,9 +389,12 @@ export function assertManagedLauncher(
   const st = lstat(entryPath);
   if (!st) return null;
   const lower = entryPath.toLowerCase();
-  const owned = lower.endsWith('.cmd') || lower.endsWith('.bat') || lower.endsWith('.ps1')
-    ? isOwnedWindowsLauncher(entryPath)
-    : isNative ? isOwnedNativeSymlink(entryPath, expectedTarget) : isOwnedLauncherFile(entryPath);
+  const owned =
+    lower.endsWith('.cmd') || lower.endsWith('.bat') || lower.endsWith('.ps1')
+      ? isOwnedWindowsLauncher(entryPath)
+      : isNative
+        ? isOwnedNativeSymlink(entryPath, expectedTarget)
+        : isOwnedLauncherFile(entryPath);
   if (!owned) throw new Error(`Unrecognized launcher. Left intact: ${entryPath}`);
   return st;
 }
@@ -384,10 +429,16 @@ function matchesPackageTarget(list: string[], actual: string): boolean {
 
 export function checkPackageCompatibility(
   meta: { os?: string[] | null; cpu?: string[] | null; engines?: { node?: string } | null },
-  { platform = process.platform, arch = process.arch, nodeVersion = process.versions.node }: { platform?: string; arch?: string; nodeVersion?: string } = {},
+  {
+    platform = process.platform,
+    arch = process.arch,
+    nodeVersion = process.versions.node,
+  }: { platform?: string; arch?: string; nodeVersion?: string } = {},
 ): string | null {
-  if (Array.isArray(meta.os) && !matchesPackageTarget(meta.os, platform)) return `Supported platforms: ${meta.os.join(', ')}, current: ${platform}`;
-  if (Array.isArray(meta.cpu) && !matchesPackageTarget(meta.cpu, arch)) return `Supported architectures: ${meta.cpu.join(', ')}, current: ${arch}`;
+  if (Array.isArray(meta.os) && !matchesPackageTarget(meta.os, platform))
+    return `Supported platforms: ${meta.os.join(', ')}, current: ${platform}`;
+  if (Array.isArray(meta.cpu) && !matchesPackageTarget(meta.cpu, arch))
+    return `Supported architectures: ${meta.cpu.join(', ')}, current: ${arch}`;
   if (meta.engines?.node && !satisfiesNodeRange(meta.engines.node, nodeVersion)) {
     return `Node version mismatch. Required: ${meta.engines.node}, current: ${nodeVersion}`;
   }
@@ -409,7 +460,11 @@ export function stripJsonComments(text: string): string {
       else if (c === '"') inStr = false;
       continue;
     }
-    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+      continue;
+    }
     if (c === '/' && n === '/') {
       i += 2;
       while (i < text.length && text[i] !== '\n') i++;
@@ -428,11 +483,19 @@ export function stripJsonComments(text: string): string {
 }
 
 export function readJsonLooseText<T = Record<string, unknown>>(text: unknown): T | null {
-  try { return JSON.parse(stripJsonComments(String(text || ''))) as T; } catch { return null; }
+  try {
+    return JSON.parse(stripJsonComments(String(text || ''))) as T;
+  } catch {
+    return null;
+  }
 }
 
 export function readJsonLoose<T = Record<string, unknown>>(file: string): T | null {
-  try { return readJsonLooseText<T>(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  try {
+    return readJsonLooseText<T>(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 export function parseJsonLines<T = Record<string, unknown>>(text: string): T[] {
@@ -440,7 +503,11 @@ export function parseJsonLines<T = Record<string, unknown>>(text: string): T[] {
   for (const line of String(text || '').split(/\r?\n/)) {
     const s = line.trim();
     if (!s.startsWith('{')) continue;
-    try { items.push(JSON.parse(s) as T); } catch { /* ignore */ }
+    try {
+      items.push(JSON.parse(s) as T);
+    } catch {
+      /* ignore */
+    }
   }
   return items;
 }
@@ -458,25 +525,36 @@ export function execAsync(
 ): Promise<{ ok: boolean; status: number | null; stdout: string; stderr: string; error: string | null }> {
   const timeout = opts.timeout ?? 30_000;
   const maxBuffer = opts.maxBuffer ?? 12 * 1024 * 1024;
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     let settled = false;
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let child: ReturnType<typeof spawn> | undefined;
-    const finish = (r: { ok: boolean; status: number | null; stdout: string; stderr: string; error: string | null }) => {
+    const finish = (r: {
+      ok: boolean;
+      status: number | null;
+      stdout: string;
+      stderr: string;
+      error: string | null;
+    }) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       resolve(r);
     };
-    const timer = timeout > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          try { child?.kill('SIGKILL'); } catch { /* ignore */ }
-          finish({ ok: false, status: null, stdout, stderr, error: 'timeout' });
-        }, timeout)
-      : null;
+    const timer =
+      timeout > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            try {
+              child?.kill('SIGKILL');
+            } catch {
+              /* ignore */
+            }
+            finish({ ok: false, status: null, stdout, stderr, error: 'timeout' });
+          }, timeout)
+        : null;
     try {
       child = spawn(command, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (err) {
@@ -485,11 +563,24 @@ export function execAsync(
     }
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (c: string) => { if (stdout.length < maxBuffer) stdout += c; });
-    child.stderr?.on('data', (c: string) => { if (stderr.length < maxBuffer) stderr += c; });
-    child.on('error', (err) => { if (!timedOut) finish({ ok: false, status: null, stdout, stderr, error: err.message }); });
+    child.stdout?.on('data', (c: string) => {
+      if (stdout.length < maxBuffer) stdout += c;
+    });
+    child.stderr?.on('data', (c: string) => {
+      if (stderr.length < maxBuffer) stderr += c;
+    });
+    child.on('error', err => {
+      if (!timedOut) finish({ ok: false, status: null, stdout, stderr, error: err.message });
+    });
     child.on('close', (status, signal) => {
-      if (!timedOut) finish({ ok: status === 0, status, stdout, stderr, error: status === 0 ? null : `exit code ${status ?? signal}` });
+      if (!timedOut)
+        finish({
+          ok: status === 0,
+          status,
+          stdout,
+          stderr,
+          error: status === 0 ? null : `exit code ${status ?? signal}`,
+        });
     });
   });
 }
@@ -500,7 +591,7 @@ export function spawnInteractive(
   env: NodeJS.ProcessEnv,
   { onWarn = () => {} }: { onWarn?: (msg: string) => void } = {},
 ): Promise<number> {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(binPath, args, { stdio: 'inherit', env });
@@ -516,21 +607,45 @@ export function spawnInteractive(
       if (settled) return;
       settled = true;
       for (const s of sigs) {
-        if (handlers[s]) try { process.removeListener(s, handlers[s]!); } catch { /* ignore */ }
+        if (handlers[s])
+          try {
+            process.removeListener(s, handlers[s]!);
+          } catch {
+            /* ignore */
+          }
       }
       resolve(code);
     };
     for (const s of sigs) {
-      const h = () => { try { child.kill(s); } catch { /* ignore */ } };
+      const h = () => {
+        try {
+          child.kill(s);
+        } catch {
+          /* ignore */
+        }
+      };
       handlers[s] = h;
-      try { process.on(s, h); } catch { /* ignore */ }
+      try {
+        process.on(s, h);
+      } catch {
+        /* ignore */
+      }
     }
-    child.on('error', (err) => { onWarn(`Cannot start ${binPath}: ${err.message}`); done(127); });
-    child.on('exit', (code, signal) => done(typeof code === 'number' ? code : signal ? 128 + (SIGNALS[signal] || 0) : 1));
+    child.on('error', err => {
+      onWarn(`Cannot start ${binPath}: ${err.message}`);
+      done(127);
+    });
+    child.on('exit', (code, signal) =>
+      done(typeof code === 'number' ? code : signal ? 128 + (SIGNALS[signal] || 0) : 1),
+    );
   });
 }
 
-export function runVersionCheck(binPath: string | null | undefined, args: string[] = ['--version'], opts: { timeout?: number } = {}) {
+export function runVersionCheck(
+  binPath: string | null | undefined,
+  args: string[] = ['--version'],
+  opts: { timeout?: number } = {},
+) {
   if (!binPath || !fs.existsSync(binPath)) {
     return { ok: false, version: null as string | null, output: '', error: 'Program entry not found' };
   }
@@ -538,18 +653,24 @@ export function runVersionCheck(binPath: string | null | undefined, args: string
   try {
     const env: NodeJS.ProcessEnv = {
       ...cleanSecretEnv(process.env),
-      HOME: tempHome, USERPROFILE: tempHome,
+      HOME: tempHome,
+      USERPROFILE: tempHome,
       XDG_CONFIG_HOME: path.join(tempHome, '.config'),
       XDG_DATA_HOME: path.join(tempHome, '.local', 'share'),
       XDG_CACHE_HOME: path.join(tempHome, '.cache'),
       XDG_STATE_HOME: path.join(tempHome, '.local', 'state'),
       APPDATA: path.join(tempHome, 'AppData', 'Roaming'),
       LOCALAPPDATA: path.join(tempHome, 'AppData', 'Local'),
-      NO_COLOR: '1', TERM: 'dumb',
+      NO_COLOR: '1',
+      TERM: 'dumb',
     };
     const r = spawn.sync(binPath, args, {
-      cwd: tempHome, env, encoding: 'utf8',
-      timeout: opts.timeout ?? 25_000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: tempHome,
+      env,
+      encoding: 'utf8',
+      timeout: opts.timeout ?? 25_000,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     const output = `${r.stdout || ''}\n${r.stderr || ''}`.trim();
     if (r.error) return { ok: false, version: parseVersion(output), output, error: r.error.message };

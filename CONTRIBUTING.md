@@ -1,30 +1,43 @@
-# Contributing
+# Contributing to agx
 
-Use English for source comments, command output, tests, and documentation.
-Keep changes focused and include a regression test for a behavior change.
+Keep each change focused on one observable behavior. For a bug, include a
+minimal reproduction, expected behavior, and a regression test. Report sensitive
+issues through the [security policy](SECURITY.md).
 
-## Local checks
+## Development
 
-Use Node.js 26 or newer and npm from the same installation.
+Use Node.js 22.19.0 or newer and npm. From the repository root, run
 
 ```sh
 npm ci --ignore-scripts
-npm test
+npm run check
+node tests/deploy.mjs
 git diff --check
 ```
 
-The portable tests cover inspection, argument handling, release selection, and the model catalog.
-Linux also runs integration tests with temporary homes, local HTTP fixtures, and offline npm.
-The suite requires no provider key. Run deployment and live vendor checks only in a disposable
-environment. Avoid changing the home directory of an active development session.
+`npm run check` checks formatting and types, builds the CLI, and runs the tests.
+The deployment check uses a temporary home and needs npm registry access.
+Linux also runs integration tests with local HTTP fixtures and offline npm.
+The suite needs no provider key. Run live installations and scheduler changes
+only in a disposable account.
 
-## Design expectations
+## Code conventions
 
-- Keep `list` and `info` read-only. Report missing or uncertain data explicitly.
-- Use an official package manager for uninstalling packages. Verify ownership first.
-- Preserve user configuration, credentials, history, and third-party installations.
-- Test updates with an existing installation, a network failure, and an active process.
-- Use platform-neutral paths in examples. Never include real logs, keys, or private configurations.
+- Use English for code, comments, terminal output, tests, and documentation.
+- Use strict TypeScript and ESM. Keep the `.js` suffix on local imports.
+- Run `npm run format` before submitting. Prettier handles source, scripts, and tests.
+- Keep argument handling in `src/cli.ts` and lifecycle decisions in `src/services.ts`.
+  Put vendor rules in `src/adapters/`, installation steps in `src/installers/`,
+  and operating system integrations in `src/platform/`.
+- Check the current system’s capabilities. Avoid assumptions about how it was started.
+- Keep `list` and `info` read-only. Verify ownership before replacing files.
+  Preserve vendor settings, credentials, sessions, and unrelated installations.
 
-Describe observable behavior, supported platforms, and the checks you ran in your pull request.
-Changes are contributed under the [MIT license](LICENSE).
+## Pull requests
+
+Describe what changed for users and list the platforms and checks you ran.
+For lifecycle changes, test interrupted operations and recovery as well as
+success. Use temporary homes and synthetic data. Update the help text and
+[README](README.md) together when a command changes.
+
+Contributions are licensed under the [MIT license](LICENSE).

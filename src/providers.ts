@@ -22,7 +22,8 @@ function checkOpenCodeBase(obj: Record<string, unknown> | null): string | null {
   if (!ds || typeof ds !== 'object') return null;
   const settings = ds.settings as Record<string, unknown> | undefined;
   const base = (settings?.baseURL || settings?.baseUrl || ds.baseURL || ds.baseUrl) as string | undefined;
-  if (base && !isOfficialDeepSeekUrl(base)) return 'OpenCode config: DeepSeek baseURL does not point to the official endpoint';
+  if (base && !isOfficialDeepSeekUrl(base))
+    return 'OpenCode config: DeepSeek baseURL does not point to the official endpoint';
   const models = ds.models as Record<string, { settings?: { baseURL?: string; baseUrl?: string } }> | undefined;
   for (const m of Object.values(models || {})) {
     const b = m?.settings?.baseURL || m?.settings?.baseUrl;
@@ -32,14 +33,19 @@ function checkOpenCodeBase(obj: Record<string, unknown> | null): string | null {
 }
 
 function openCodeConfigFiles(layout: AppLayout, cwd?: string): string[] {
-  const files = ['opencode.json', 'opencode.jsonc'].map((f) => path.join(layout.opencodeConfigDir(), f));
+  const files = ['opencode.json', 'opencode.jsonc'].map(f => path.join(layout.opencodeConfigDir(), f));
   const dirs: string[] = [];
   for (let d = path.resolve(cwd || process.cwd()); ; d = path.dirname(d)) {
     dirs.unshift(d);
     if (path.dirname(d) === d) break;
   }
   for (const d of dirs) {
-    files.push(path.join(d, 'opencode.json'), path.join(d, 'opencode.jsonc'), path.join(d, '.opencode', 'opencode.json'), path.join(d, '.opencode', 'opencode.jsonc'));
+    files.push(
+      path.join(d, 'opencode.json'),
+      path.join(d, 'opencode.jsonc'),
+      path.join(d, '.opencode', 'opencode.json'),
+      path.join(d, '.opencode', 'opencode.jsonc'),
+    );
   }
   return files;
 }
@@ -59,21 +65,36 @@ export const deepseekProvider: ProviderProfile = {
       if (env[name] && !isOfficialDeepSeekUrl(env[name])) return `${name} does not use the official DeepSeek endpoint`;
     }
     if (toolName === 'claude') {
-      if (env.ANTHROPIC_BASE_URL && !isOfficialDeepSeekUrl(env.ANTHROPIC_BASE_URL, { claude: true })) return 'ANTHROPIC_BASE_URL does not use the official DeepSeek endpoint';
-      for (const file of [layout.claudeHome(), path.join(cwd || process.cwd(), '.claude')].flatMap((d) => [path.join(d, 'settings.json'), path.join(d, 'settings.local.json')])) {
+      if (env.ANTHROPIC_BASE_URL && !isOfficialDeepSeekUrl(env.ANTHROPIC_BASE_URL, { claude: true }))
+        return 'ANTHROPIC_BASE_URL does not use the official DeepSeek endpoint';
+      for (const file of [layout.claudeHome(), path.join(cwd || process.cwd(), '.claude')].flatMap(d => [
+        path.join(d, 'settings.json'),
+        path.join(d, 'settings.local.json'),
+      ])) {
         const b = readJsonLoose<{ env?: { ANTHROPIC_BASE_URL?: string } }>(file)?.env?.ANTHROPIC_BASE_URL;
-        if (b && !isOfficialDeepSeekUrl(b, { claude: true })) return `Claude config ${file}: ANTHROPIC_BASE_URL does not use the official DeepSeek endpoint`;
+        if (b && !isOfficialDeepSeekUrl(b, { claude: true }))
+          return `Claude config ${file}: ANTHROPIC_BASE_URL does not use the official DeepSeek endpoint`;
       }
     }
     if (toolName === 'pi') {
-      for (const file of [path.join(layout.piAgentDir(), 'models.json'), path.join(cwd || process.cwd(), '.pi', 'models.json')]) {
-        const p = readJsonLoose<{ providers?: { deepseek?: { baseUrl?: string; baseURL?: string; models?: Array<{ baseUrl?: string; baseURL?: string }> } } }>(file)?.providers?.deepseek;
-        if (p && (p.baseUrl || p.baseURL) && !isOfficialDeepSeekUrl(p.baseUrl || p.baseURL)) return `Pi config ${file}: DeepSeek baseUrl does not point to the official endpoint`;
-        if (p?.models?.some((m) => (m?.baseUrl || m?.baseURL) && !isOfficialDeepSeekUrl(m.baseUrl || m.baseURL))) return `Pi model config ${file}: baseUrl does not point to the official endpoint`;
+      for (const file of [
+        path.join(layout.piAgentDir(), 'models.json'),
+        path.join(cwd || process.cwd(), '.pi', 'models.json'),
+      ]) {
+        const p = readJsonLoose<{
+          providers?: {
+            deepseek?: { baseUrl?: string; baseURL?: string; models?: Array<{ baseUrl?: string; baseURL?: string }> };
+          };
+        }>(file)?.providers?.deepseek;
+        if (p && (p.baseUrl || p.baseURL) && !isOfficialDeepSeekUrl(p.baseUrl || p.baseURL))
+          return `Pi config ${file}: DeepSeek baseUrl does not point to the official endpoint`;
+        if (p?.models?.some(m => (m?.baseUrl || m?.baseURL) && !isOfficialDeepSeekUrl(m.baseUrl || m.baseURL)))
+          return `Pi model config ${file}: baseUrl does not point to the official endpoint`;
       }
     }
     if (toolName === 'opencode') {
-      const fromEnv = (env.OPENCODE_CONFIG_CONTENT && checkOpenCodeBase(readJsonLooseText(env.OPENCODE_CONFIG_CONTENT))) ||
+      const fromEnv =
+        (env.OPENCODE_CONFIG_CONTENT && checkOpenCodeBase(readJsonLooseText(env.OPENCODE_CONFIG_CONTENT))) ||
         (env.OPENCODE_CONFIG && checkOpenCodeBase(readJsonLoose(env.OPENCODE_CONFIG)));
       if (fromEnv) return fromEnv;
       for (const file of openCodeConfigFiles(layout, cwd)) {
@@ -82,8 +103,9 @@ export const deepseekProvider: ProviderProfile = {
       }
     }
     if (toolName === 'codex' && anyConfigArg) {
-      const p = anyConfigArg(args, (k) => k === 'model_provider');
-      if (p?.value && p.value !== 'deepseek') return `Codex explicitly selected a different model_provider (${p.value})`;
+      const p = anyConfigArg(args, k => k === 'model_provider');
+      if (p?.value && p.value !== 'deepseek')
+        return `Codex explicitly selected a different model_provider (${p.value})`;
       if (anyConfigArg(args, (k, v) => k.endsWith('base_url') && Boolean(v) && !isOfficialDeepSeekUrl(v))) {
         return 'Codex overridden base_url does not use the official DeepSeek endpoint';
       }
@@ -95,37 +117,84 @@ export const deepseekProvider: ProviderProfile = {
     let res;
     try {
       res = await httpRequest('https://api.deepseek.com/chat/completions', {
-        method: 'POST', timeout: 25_000, maxBytes: 2 * 1024 * 1024,
+        method: 'POST',
+        timeout: 25_000,
+        maxBytes: 2 * 1024 * 1024,
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with the single word OK.' }], max_tokens: 128, stream: false, thinking: { type: 'enabled' }, reasoning_effort: effort }),
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'user', content: 'Reply with the single word OK.' }],
+          max_tokens: 128,
+          stream: false,
+          thinking: { type: 'enabled' },
+          reasoning_effort: effort,
+        }),
       });
     } catch (err) {
       const e = err as Error & { code?: string; cause?: { code?: string } };
       const code = e?.cause?.code || e?.code;
-      const reason = code === 'ENOTFOUND' ? 'DNS lookup failed' : code === 'ECONNREFUSED' ? 'Connection refused' : /timeout/i.test(String(e?.message)) ? 'Request timed out' : e?.message || 'Network error';
+      const reason =
+        code === 'ENOTFOUND'
+          ? 'DNS lookup failed'
+          : code === 'ECONNREFUSED'
+            ? 'Connection refused'
+            : /timeout/i.test(String(e?.message))
+              ? 'Request timed out'
+              : e?.message || 'Network error';
       return { ok: false, kind: 'network', message: `Network error: ${reason}` };
     }
     const text = res.body.toString('utf8');
-    let parsed: { model?: string; choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>; error?: { message?: string; type?: string } } | null = null;
-    try { parsed = JSON.parse(text); } catch { /* ignore */ }
+    let parsed: {
+      model?: string;
+      choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+      error?: { message?: string; type?: string };
+    } | null = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      /* ignore */
+    }
     if (res.status === 200 && parsed) {
       const msg = parsed.choices?.[0]?.message;
       if (!msg?.content?.trim()) return { ok: false, kind: 'model', message: 'No usable response from DeepSeek.' };
-      return { ok: true, status: 200, model: parsed.model || model, effort, reasoning: Boolean(msg.reasoning_content), responseModel: parsed.model || null };
+      return {
+        ok: true,
+        status: 200,
+        model: parsed.model || model,
+        effort,
+        reasoning: Boolean(msg.reasoning_content),
+        responseModel: parsed.model || null,
+      };
     }
-    const safeMsg = sanitizeDetail(parsed?.error?.message || parsed?.error?.type || text.slice(0, 200) || `HTTP ${res.status}`, [key]);
-    if (res.status === 401 || res.status === 403) return { ok: false, kind: 'auth', status: res.status, message: `Key invalid or unauthorized: ${safeMsg}` };
-    if ([400, 404, 422].includes(res.status)) return { ok: false, kind: 'model', status: res.status, message: `Model unavailable or request rejected: ${safeMsg}` };
+    const safeMsg = sanitizeDetail(
+      parsed?.error?.message || parsed?.error?.type || text.slice(0, 200) || `HTTP ${res.status}`,
+      [key],
+    );
+    if (res.status === 401 || res.status === 403)
+      return { ok: false, kind: 'auth', status: res.status, message: `Key invalid or unauthorized: ${safeMsg}` };
+    if ([400, 404, 422].includes(res.status))
+      return {
+        ok: false,
+        kind: 'model',
+        status: res.status,
+        message: `Model unavailable or request rejected: ${safeMsg}`,
+      };
     return { ok: false, kind: 'http', status: res.status, message: `API error (HTTP ${res.status}): ${safeMsg}` };
   },
 };
 
 export const noneProvider: ProviderProfile = {
-  id: 'none', title: 'None (manage CLIs only)', envKey: null, defaultModel: null, defaultEffort: null, requiresCredential: false,
+  id: 'none',
+  title: 'None (manage CLIs only)',
+  envKey: null,
+  defaultModel: null,
+  defaultEffort: null,
+  requiresCredential: false,
   detectUnsafeOverride: () => null,
   validateCredential: async () => ({ ok: true, skipped: true }),
 };
 
 export const PROVIDERS: ProviderProfile[] = [deepseekProvider, noneProvider];
-export const providerById = (id?: string | null): ProviderProfile | null => PROVIDERS.find((p) => p.id === (id || DEFAULT_PROVIDER)) || null;
-export const listProviderIds = (): string[] => PROVIDERS.map((p) => p.id);
+export const providerById = (id?: string | null): ProviderProfile | null =>
+  PROVIDERS.find(p => p.id === (id || DEFAULT_PROVIDER)) || null;
+export const listProviderIds = (): string[] => PROVIDERS.map(p => p.id);

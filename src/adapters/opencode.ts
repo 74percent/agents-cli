@@ -3,9 +3,7 @@ import type { ToolAdapter } from '../core/contracts.js';
 import { parseJsonLines, pathEntry, readJsonLoose, sourceEnvOr } from '../core/system.js';
 import { leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
 
-const MANAGEMENT_SUBCOMMANDS = new Set([
-  'upgrade', 'update', 'uninstall', 'service', 'auth', 'debug', 'completion',
-]);
+const MANAGEMENT_SUBCOMMANDS = new Set(['upgrade', 'update', 'uninstall', 'service', 'auth', 'debug', 'completion']);
 
 interface OpenCodeEvent {
   type?: string;
@@ -22,9 +20,9 @@ export const opencodeAdapter: ToolAdapter = {
   binName: 'opencode',
   versionArgs: ['--version'],
 
-  resolveBin: (layout) => npmBinPath(layout, 'opencode', 'opencode'),
-  installDir: (layout) => layout.appDir('opencode'),
-  inspect: (layout) => inspectNpmTool(opencodeAdapter, layout),
+  resolveBin: layout => npmBinPath(layout, 'opencode', 'opencode'),
+  installDir: layout => layout.appDir('opencode'),
+  inspect: layout => inspectNpmTool(opencodeAdapter, layout),
 
   describePaths(layout, cwd) {
     const cfgDir = layout.opencodeConfigDir();
@@ -38,7 +36,11 @@ export const opencodeAdapter: ToolAdapter = {
     const xdgStateSrc = sourceEnvOr(layout.env, 'XDG_STATE_HOME');
     const list = [];
     if (layout.env.OPENCODE_CONFIG) {
-      list.push(pathEntry('User settings', 'Settings override', layout.env.OPENCODE_CONFIG, { source: 'environment variable OPENCODE_CONFIG' }));
+      list.push(
+        pathEntry('User settings', 'Settings override', layout.env.OPENCODE_CONFIG, {
+          source: 'environment variable OPENCODE_CONFIG',
+        }),
+      );
     }
     const db = layout.env.OPENCODE_DB || 'opencode.db';
     list.push(
@@ -58,16 +60,25 @@ export const opencodeAdapter: ToolAdapter = {
       pathEntry('Skills and extensions', 'Plugins', path.join(cfgDir, 'plugins'), { source: xdgCfgSrc }),
       pathEntry('Skills and extensions', 'Agents', path.join(cfgDir, 'agents'), { source: xdgCfgSrc }),
       pathEntry('Skills and extensions', 'Commands', path.join(cfgDir, 'commands'), { source: xdgCfgSrc }),
-      pathEntry('Project settings', 'Project settings (JSON)', path.join(cwdPath, 'opencode.json'), { source: 'project directory' }),
-      pathEntry('Project settings', 'Project settings (JSONC)', path.join(cwdPath, 'opencode.jsonc'), { source: 'project directory' }),
-      pathEntry('Project settings', 'Project directory', path.join(cwdPath, '.opencode'), { source: 'project directory' }),
-      pathEntry('MCP', 'MCP settings', path.join(cfgDir, 'opencode.json'), { source: xdgCfgSrc, note: 'MCP settings are in the main config' }),
+      pathEntry('Project settings', 'Project settings (JSON)', path.join(cwdPath, 'opencode.json'), {
+        source: 'project directory',
+      }),
+      pathEntry('Project settings', 'Project settings (JSONC)', path.join(cwdPath, 'opencode.jsonc'), {
+        source: 'project directory',
+      }),
+      pathEntry('Project settings', 'Project directory', path.join(cwdPath, '.opencode'), {
+        source: 'project directory',
+      }),
+      pathEntry('MCP', 'MCP settings', path.join(cfgDir, 'opencode.json'), {
+        source: xdgCfgSrc,
+        note: 'MCP settings are in the main config',
+      }),
     );
     return list;
   },
 
   notes: () => [],
-  isManagementCommand: (args) => {
+  isManagementCommand: args => {
     const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },

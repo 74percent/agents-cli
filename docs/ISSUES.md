@@ -2,9 +2,13 @@
 
 ## The shell finds a different installation
 
-Run `agx doctor` or `agx info <tool>` to compare the managed launcher against other
-entries on `PATH`. Open a new terminal after `agx init` so updated profile / User `PATH`
-settings take effect. Unrelated installations are left intact.
+Open a new terminal after `agx init`. Compare `agx info codex` with
+`command -v codex` in a POSIX shell or `Get-Command codex -All` in PowerShell.
+Use `agx doctor` to see other entries. Check your shell’s PATH order before
+moving an installation. agx leaves unrelated files in place.
+
+If PowerShell blocks a script, use `agx.cmd` explicitly. Before PATH setup,
+run `& "$HOME\.agx\bin\agx.cmd" list` in PowerShell.
 
 agx ignores the former `AGX_HOME` setting. It leaves old directories untouched.
 Redeploy under the current user profile and run `~/.agx/bin/agx init` (on Windows,
@@ -15,9 +19,13 @@ are incomplete or duplicated, inspect the indicated file before retrying.
 
 ## A version is missing or outdated
 
-Read-only inspection uses npm manifests and the last recorded native version. Run
-`agx update <tool>` (or `--dry-run` first) to check for a newer compatible release.
-Close active sessions before retrying a deferred update.
+Read-only inspection uses npm manifests and the last recorded native version.
+Use `agx update <tool> --dry-run` to preview a managed update. Close active
+sessions before retrying a deferred update.
+
+agy updates itself. A full `agx update` keeps its current executable across
+PATH changes and looks for a replacement if it disappears. Run `agx install agy`
+to check the new version. On musl Linux the vendor installer is unsupported.
 
 If an update reports an incomplete rollback, keep the backup at the path in the
 error message. Check the active installation with `agx info <tool>` before retrying.
@@ -28,9 +36,14 @@ installer before running `agx install claude` again.
 
 ## Automatic updates are unavailable
 
-- **Linux**: check `systemctl --user status agx-update.timer` or `crontab -l`.
-- **macOS**: check `launchctl print gui/$(id -u)/com.agx.update` or `crontab -l`.
-- **Windows**: check `Get-ScheduledTask -TaskName AgxUpdate` in PowerShell.
+The schedule in `agx doctor` reflects the last registration attempt. Check the
+current scheduler directly.
+
+| System | Command |
+| --- | --- |
+| Linux | `systemctl --user status agx-update.timer` or `crontab -l` |
+| macOS | `launchctl print gui/$(id -u)/com.agx.update` or `crontab -l` |
+| Windows | `Get-ScheduledTask -TaskName AgxUpdate` in PowerShell |
 
 Logs live in `~/.agx/logs/update.log` (rotated at 5 MB × 3).
 
@@ -56,7 +69,7 @@ while D-Bus is offline. The key stays in the keyring. `systemd-creds` stores
 ciphertext in `deepseek.cred` in the same directory.
 
 Use `agx auth set` in an interactive terminal. Never put a key in command arguments.
-To manage tools without setting up a key, run `agx init --no-key`.
+To manage tools without provider defaults, run `agx init --provider none`.
 
 ## A tool uses a different model or account
 
@@ -66,9 +79,9 @@ the model but omitted the effort. `Last check passed` refers to an earlier test
 when the current run skipped the credential check. If the key is unavailable,
 agx displays `Unverified` even if a previous check passed.
 
-Pi prefers `auth.json` before a managed key. Claude respects existing Anthropic credentials.
-If a config overrides `baseURL`/`ANTHROPIC_BASE_URL` to a non-official DeepSeek endpoint, the
-launcher refuses to inject the managed key. `agy` always uses its own vendor login.
+Check Pi’s `auth.json` and any existing Anthropic credentials in the environment.
+If agx detects an incompatible endpoint override, the launcher skips the managed
+key and defaults. agy always uses its own vendor login.
 
 ## An update stops with an ownership or lock error
 

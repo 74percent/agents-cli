@@ -61,7 +61,6 @@ export interface ConflictEntry {
   path: string;
   realPath: string;
   isSymlink: boolean;
-  managed?: boolean;
 }
 
 export interface ToolStatus {
@@ -172,12 +171,30 @@ export interface AppState {
   reasoningEffort: string;
   updateIntervalHours: number;
   tools: Record<string, ToolStateRecord>;
-  updateTask: { type: string; unit?: string | null; service?: string | null; action?: string; detail?: string; updatedAt?: string } | null;
-  keyValidation: { at: string; ok: boolean; provider?: string; model?: string | null; effort?: string | null; reasoning?: boolean; responseModel?: string | null } | null;
+  updateTask: {
+    type: string;
+    unit?: string | null;
+    service?: string | null;
+    action?: string;
+    detail?: string;
+    updatedAt?: string;
+  } | null;
+  keyValidation: {
+    at: string;
+    ok: boolean;
+    provider?: string;
+    model?: string | null;
+    effort?: string | null;
+    reasoning?: boolean;
+    responseModel?: string | null;
+  } | null;
   createdAt?: string;
 }
 
-export type AnyConfigArgFn = (args: string[], predicate: (key: string, value: string) => boolean) => { key: string; value: string } | null;
+export type AnyConfigArgFn = (
+  args: string[],
+  predicate: (key: string, value: string) => boolean,
+) => { key: string; value: string } | null;
 
 export interface ProviderProfile {
   id: string;
@@ -196,7 +213,10 @@ export interface ProviderProfile {
     cwd?: string;
     anyConfigArg?: AnyConfigArgFn;
   }) => string | null;
-  validateCredential: (key: string, opts?: { model?: string; effort?: string }) => Promise<{
+  validateCredential: (
+    key: string,
+    opts?: { model?: string; effort?: string },
+  ) => Promise<{
     ok: boolean;
     skipped?: boolean;
     kind?: 'network' | 'auth' | 'model' | 'http';
@@ -234,14 +254,25 @@ export interface ToolAdapter {
   findLegacyNpmBin?: (layout: AppLayout) => string | null;
   fallbackProgram?: (layout: AppLayout) => string | null;
   installDir: (layout: AppLayout) => string | null;
-  inspect: (layout: AppLayout, opts?: { inspectOnly?: boolean; boundTarget?: string; fallbackVersion?: string | null; timeout?: number }) => ToolStatus;
+  inspect: (
+    layout: AppLayout,
+    opts?: { inspectOnly?: boolean; boundTarget?: string; fallbackVersion?: string | null; timeout?: number },
+  ) => ToolStatus;
   describePaths: (layout: AppLayout, cwd?: string) => PathEntry[];
   notes: (layout: AppLayout) => string[];
   isManagementCommand: (args: string[]) => boolean;
   redirectUpdateCommand?: (args: string[]) => string[] | null;
   hasExistingVendorCredentials?: (env: NodeJS.ProcessEnv) => boolean;
   applyAntiAutoUpdateEnv: (env: NodeJS.ProcessEnv) => void;
-  prepareProviderLaunch: ((input: { args: string[]; env: NodeJS.ProcessEnv; layout: AppLayout; provider: ProviderProfile; key: string }) => { args: string[]; env: NodeJS.ProcessEnv }) | null;
+  prepareProviderLaunch:
+    | ((input: {
+        args: string[];
+        env: NodeJS.ProcessEnv;
+        layout: AppLayout;
+        provider: ProviderProfile;
+        key: string;
+      }) => { args: string[]; env: NodeJS.ProcessEnv })
+    | null;
   createVerifyPlan: ((layout: AppLayout) => { args: string[]; cleanup: () => void }) | null;
   parseVerifyOutput: ((stdout: string) => VerifyParsedOutput) | null;
 }

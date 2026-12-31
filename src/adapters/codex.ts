@@ -5,8 +5,16 @@ import { findDbFiles, parseJsonLines, pathEntry, sourceEnvOr, tomlValue } from '
 import { anyConfigArg, leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
-  'login', 'logout', 'update', 'app', 'completion',
-  'mcp', 'plugin', 'debug', 'doctor', 'sandbox',
+  'login',
+  'logout',
+  'update',
+  'app',
+  'completion',
+  'mcp',
+  'plugin',
+  'debug',
+  'doctor',
+  'sandbox',
 ]);
 
 interface CodexEvent {
@@ -25,9 +33,9 @@ export const codexAdapter: ToolAdapter = {
   binName: 'codex',
   versionArgs: ['--version'],
 
-  resolveBin: (layout) => npmBinPath(layout, 'codex', 'codex'),
-  installDir: (layout) => layout.appDir('codex'),
-  inspect: (layout) => inspectNpmTool(codexAdapter, layout),
+  resolveBin: layout => npmBinPath(layout, 'codex', 'codex'),
+  installDir: layout => layout.appDir('codex'),
+  inspect: layout => inspectNpmTool(codexAdapter, layout),
 
   describePaths(layout, cwd) {
     const dir = layout.codexHome();
@@ -39,22 +47,33 @@ export const codexAdapter: ToolAdapter = {
       pathEntry('User settings', 'Config directory', dir, { source: src }),
       pathEntry('Data and sessions', 'Sessions', path.join(dir, 'sessions'), { source: src }),
       pathEntry('Data and sessions', 'Input history', path.join(dir, 'history.jsonl'), { source: src }),
-      pathEntry('Data and sessions', 'Credentials', path.join(dir, 'auth.json'), { source: src, note: 'path only, contents not read' }),
+      pathEntry('Data and sessions', 'Credentials', path.join(dir, 'auth.json'), {
+        source: src,
+        note: 'path only, contents not read',
+      }),
       pathEntry('Logs and cache', 'Logs', path.join(dir, 'log'), { source: src }),
       pathEntry('Skills and extensions', 'Skills', path.join(dir, 'skills'), { source: src }),
       pathEntry('Skills and extensions', 'Plugins', path.join(dir, 'plugins'), { source: src }),
       pathEntry('Skills and extensions', 'Prompt templates', path.join(dir, 'prompts'), { source: src }),
-      pathEntry('MCP', 'MCP settings', path.join(dir, 'config.toml'), { source: src, note: 'MCP settings are in config.toml' }),
+      pathEntry('MCP', 'MCP settings', path.join(dir, 'config.toml'), {
+        source: src,
+        note: 'MCP settings are in config.toml',
+      }),
       pathEntry('Project settings', 'Project directory', path.join(cwdPath, '.codex'), { source: 'project directory' }),
     ];
     for (const db of findDbFiles(dir, { maxDepth: 3 })) {
-      list.push(pathEntry('Data and sessions', 'SQLite (discovered)', db, { source: src, note: 'path only, contents not read' }));
+      list.push(
+        pathEntry('Data and sessions', 'SQLite (discovered)', db, {
+          source: src,
+          note: 'path only, contents not read',
+        }),
+      );
     }
     return list;
   },
 
   notes: () => [],
-  isManagementCommand: (args) => {
+  isManagementCommand: args => {
     const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },
@@ -62,10 +81,10 @@ export const codexAdapter: ToolAdapter = {
 
   prepareProviderLaunch({ args, env, layout, provider, key }) {
     if (provider.envKey && !env[provider.envKey]) env[provider.envKey] = key;
-    const explicitModel = hasFlag(args, ['-m', '--model']) || Boolean(anyConfigArg(args, (k) => k === 'model'));
-    const explicitEffort = Boolean(anyConfigArg(args, (k) => k === 'model_reasoning_effort'));
-    const explicitProvider = Boolean(anyConfigArg(args, (k) => k === 'model_provider'));
-    const explicitCatalog = Boolean(anyConfigArg(args, (k) => k === 'model_catalog_json'));
+    const explicitModel = hasFlag(args, ['-m', '--model']) || Boolean(anyConfigArg(args, k => k === 'model'));
+    const explicitEffort = Boolean(anyConfigArg(args, k => k === 'model_reasoning_effort'));
+    const explicitProvider = Boolean(anyConfigArg(args, k => k === 'model_provider'));
+    const explicitCatalog = Boolean(anyConfigArg(args, k => k === 'model_catalog_json'));
     const cfg: string[] = [];
     const add = (k: string, v: unknown) => cfg.push('-c', `${k}=${tomlValue(v)}`);
     if (!explicitProvider) add('model_provider', provider.id);
@@ -84,8 +103,13 @@ export const codexAdapter: ToolAdapter = {
 
   createVerifyPlan: () => ({
     args: [
-      'exec', '--skip-git-repo-check', '--sandbox', 'read-only',
-      '--web-search', 'disabled', '--json',
+      'exec',
+      '--skip-git-repo-check',
+      '--sandbox',
+      'read-only',
+      '--web-search',
+      'disabled',
+      '--json',
       'Reply with the single word OK.',
     ],
     cleanup: () => {},

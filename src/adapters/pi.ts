@@ -5,21 +5,21 @@ import type { ToolAdapter } from '../core/contracts.js';
 import { parseJsonLines, pathEntry, safeRm, sourceEnvOr } from '../core/system.js';
 import { leadingCommand, hasFlag, inspectNpmTool, npmBinPath } from './index.js';
 
-const MANAGEMENT_SUBCOMMANDS = new Set([
-  'install', 'remove', 'uninstall', 'update', 'list', 'config', 'auth', 'mcp',
-]);
+const MANAGEMENT_SUBCOMMANDS = new Set(['install', 'remove', 'uninstall', 'update', 'list', 'config', 'auth', 'mcp']);
 
 interface PiEvent {
   type?: string;
-  message?: {
-    role?: string;
-    stopReason?: string;
-    errorMessage?: string;
-    model?: string;
-    provider?: string;
-    thinkingLevel?: string;
-    content?: Array<{ type?: string; text?: string }>;
-  } | string;
+  message?:
+    | {
+        role?: string;
+        stopReason?: string;
+        errorMessage?: string;
+        model?: string;
+        provider?: string;
+        thinkingLevel?: string;
+        content?: Array<{ type?: string; text?: string }>;
+      }
+    | string;
   error?: string;
 }
 
@@ -31,9 +31,9 @@ export const piAdapter: ToolAdapter = {
   binName: 'pi',
   versionArgs: ['--version'],
 
-  resolveBin: (layout) => npmBinPath(layout, 'pi', 'pi'),
-  installDir: (layout) => layout.appDir('pi'),
-  inspect: (layout) => inspectNpmTool(piAdapter, layout),
+  resolveBin: layout => npmBinPath(layout, 'pi', 'pi'),
+  installDir: layout => layout.appDir('pi'),
+  inspect: layout => inspectNpmTool(piAdapter, layout),
 
   describePaths(layout, cwd) {
     const dir = layout.piAgentDir();
@@ -46,15 +46,24 @@ export const piAdapter: ToolAdapter = {
       pathEntry('User settings', 'MCP settings', path.join(dir, 'mcp.json'), { source: src }),
       pathEntry('User settings', 'Keybindings', path.join(dir, 'keybindings.json'), { source: src }),
       pathEntry('Data and sessions', 'Data directory', dir, { source: src }),
-      pathEntry('Data and sessions', 'Sessions', sessionDir, { source: sourceEnvOr(layout.env, 'PI_CODING_AGENT_SESSION_DIR', src) }),
-      pathEntry('Data and sessions', 'Credentials', path.join(dir, 'auth.json'), { source: src, note: 'path only, contents not read' }),
+      pathEntry('Data and sessions', 'Sessions', sessionDir, {
+        source: sourceEnvOr(layout.env, 'PI_CODING_AGENT_SESSION_DIR', src),
+      }),
+      pathEntry('Data and sessions', 'Credentials', path.join(dir, 'auth.json'), {
+        source: src,
+        note: 'path only, contents not read',
+      }),
       pathEntry('Data and sessions', 'Model cache', path.join(dir, 'models-store.json'), { source: src }),
       pathEntry('Skills and extensions', 'Extensions', path.join(dir, 'extensions'), { source: src }),
       pathEntry('Skills and extensions', 'Skills', path.join(dir, 'skills'), { source: src }),
       pathEntry('Skills and extensions', 'Prompt templates', path.join(dir, 'prompts'), { source: src }),
       pathEntry('Skills and extensions', 'Themes', path.join(dir, 'themes'), { source: src }),
-      pathEntry('Project settings', 'Project settings', path.join(cwdPath, '.pi', 'settings.json'), { source: 'project directory' }),
-      pathEntry('Project settings', 'Project MCP', path.join(cwdPath, '.pi', 'mcp.json'), { source: 'project directory' }),
+      pathEntry('Project settings', 'Project settings', path.join(cwdPath, '.pi', 'settings.json'), {
+        source: 'project directory',
+      }),
+      pathEntry('Project settings', 'Project MCP', path.join(cwdPath, '.pi', 'mcp.json'), {
+        source: 'project directory',
+      }),
       pathEntry('Project settings', 'Project directory', path.join(cwdPath, '.pi'), { source: 'project directory' }),
       pathEntry('Logs and cache', 'Logs', null, { source: 'unknown', unknown: true }),
     ];
@@ -67,7 +76,7 @@ export const piAdapter: ToolAdapter = {
     return [];
   },
 
-  isManagementCommand: (args) => {
+  isManagementCommand: args => {
     const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },
@@ -95,10 +104,18 @@ export const piAdapter: ToolAdapter = {
     const tempAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agx-pi-verify-'));
     return {
       args: [
-        '--agent-dir', tempAgentDir,
-        '--print', '--no-tools', '--no-session', '--no-extensions',
-        '--no-mcp', '--no-skills', '--no-prompt-templates',
-        '--no-context-files', '--mode', 'json',
+        '--agent-dir',
+        tempAgentDir,
+        '--print',
+        '--no-tools',
+        '--no-session',
+        '--no-extensions',
+        '--no-mcp',
+        '--no-skills',
+        '--no-prompt-templates',
+        '--no-context-files',
+        '--mode',
+        'json',
         'Reply with the single word OK.',
       ],
       cleanup: () => safeRm(tempAgentDir),
@@ -108,13 +125,21 @@ export const piAdapter: ToolAdapter = {
   parseVerifyOutput(stdout) {
     const events = parseJsonLines<PiEvent>(stdout);
     for (const ev of events) {
-      if (ev.type === 'message_end' && ev.message && typeof ev.message === 'object' && ev.message.role === 'assistant') {
+      if (
+        ev.type === 'message_end' &&
+        ev.message &&
+        typeof ev.message === 'object' &&
+        ev.message.role === 'assistant'
+      ) {
         const msg = ev.message;
         if (msg.stopReason === 'error' || msg.errorMessage) {
           return { ok: false, detail: String(msg.errorMessage || 'Pi returned an error').slice(0, 300) };
         }
         const content = Array.isArray(msg.content) ? msg.content : [];
-        const text = content.map((c) => (c?.type === 'text' ? c.text || '' : '')).join('').trim();
+        const text = content
+          .map(c => (c?.type === 'text' ? c.text || '' : ''))
+          .join('')
+          .trim();
         if (text) {
           return {
             ok: true,
@@ -126,7 +151,7 @@ export const piAdapter: ToolAdapter = {
         }
       }
     }
-    const err = events.find((e) => e.type === 'error');
+    const err = events.find(e => e.type === 'error');
     const detail = err
       ? (typeof err.message === 'string' ? err.message : err.error) || 'Pi returned an error'
       : 'No assistant response';

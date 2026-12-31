@@ -14,10 +14,16 @@ export function recordNetworkFailure(
   dryRun = false,
 ): ToolActionResult {
   const detail = sanitizeDetail((err as Error).message);
-  const action = current.installed && currentHealthy
-    ? 'Failed (network, kept current installation)'
-    : 'Pending (network unavailable)';
-  recordToolState(state, toolName, { version: current.version || null, source: current.source, lastResult: action, lastError: detail });
+  const action =
+    current.installed && currentHealthy
+      ? 'Failed (network, kept current installation)'
+      : 'Pending (network unavailable)';
+  recordToolState(state, toolName, {
+    version: current.version || null,
+    source: current.source,
+    lastResult: action,
+    lastError: detail,
+  });
   if (!dryRun) appendLog(layout, `${toolName} ${action}: ${detail}`);
   return { tool: toolName, ok: false, action, version: current.version || null, detail };
 }
@@ -33,7 +39,7 @@ export function checkInUseDeferred(
   for (const dir of dirs) {
     const inUse = platform.processes.findUsingPath(dir);
     if (!inUse.length) continue;
-    const detail = `Process ${inUse.map((x) => x.pid).join(', ')} is using the installation`;
+    const detail = `Process ${inUse.map(x => x.pid).join(', ')} is using the installation`;
     recordToolState(state, toolName, {
       version: current.version || null,
       source: current.source,
@@ -50,9 +56,7 @@ export function checkInUseDeferred(
 export class RollbackError extends Error {}
 
 /** Stage and back up on the destination filesystem. Only undo our own rename. */
-export function replaceInstallation(
-  staged: string, dest: string, backupPrefix: string, verify: () => void,
-): void {
+export function replaceInstallation(staged: string, dest: string, backupPrefix: string, verify: () => void): void {
   const source = fs.lstatSync(staged);
   let backup: string | undefined;
   let placed = false;
@@ -99,9 +103,18 @@ export function recordInstallFailure(
 ): ToolActionResult {
   const installed = current.installed;
   const detail = sanitizeDetail((err as Error).message);
-  const action = err instanceof RollbackError ? 'Failed (rollback incomplete)'
-    : installed ? 'Failed (kept existing installation)' : 'Failed';
-  recordToolState(state, toolName, { version: current.version || null, source: current.source, lastResult: action, lastError: detail });
+  const action =
+    err instanceof RollbackError
+      ? 'Failed (rollback incomplete)'
+      : installed
+        ? 'Failed (kept existing installation)'
+        : 'Failed';
+  recordToolState(state, toolName, {
+    version: current.version || null,
+    source: current.source,
+    lastResult: action,
+    lastError: detail,
+  });
   appendLog(layout, `${toolName} ${action}: ${detail}`);
   return { tool: toolName, ok: false, action, version: current.version || null, detail };
 }

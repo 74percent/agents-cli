@@ -5,8 +5,17 @@ import { isExecutableFile, isValidVersion, pathEntry, runVersionCheck, sourceEnv
 import { leadingCommand, isManagedBound } from './index.js';
 
 const MANAGEMENT_SUBCOMMANDS = new Set([
-  'auth', 'update', 'mcp', 'plugin', 'setup-token', 'doctor',
-  'install', 'migrate-installer', 'config', 'logout', 'login',
+  'auth',
+  'update',
+  'mcp',
+  'plugin',
+  'setup-token',
+  'doctor',
+  'install',
+  'migrate-installer',
+  'config',
+  'logout',
+  'login',
 ]);
 
 export function findVendorClaude(layout: AppLayout): string | null {
@@ -41,8 +50,8 @@ export const claudeAdapter: ToolAdapter = {
 
   findVendorEntry: findVendorClaude,
   findLegacyNpmBin: findLegacyClaudeNpmBin,
-  resolveBin: (layout) => findVendorClaude(layout) || findLegacyClaudeNpmBin(layout),
-  installDir: (layout) => layout.claudeVersionsDir(),
+  resolveBin: layout => findVendorClaude(layout) || findLegacyClaudeNpmBin(layout),
+  installDir: layout => layout.claudeVersionsDir(),
 
   inspect(layout, opts = {}) {
     const vendor = findVendorClaude(layout);
@@ -97,7 +106,10 @@ export const claudeAdapter: ToolAdapter = {
     return [
       pathEntry('User settings', 'Settings', path.join(dir, 'settings.json'), { source: src }),
       pathEntry('User settings', 'Local settings', path.join(dir, 'settings.local.json'), { source: src }),
-      pathEntry('User settings', 'Global state', path.join(layout.home, '.claude.json'), { source: 'default', note: 'Includes global state and MCP settings' }),
+      pathEntry('User settings', 'Global state', path.join(layout.home, '.claude.json'), {
+        source: 'default',
+        note: 'Includes global state and MCP settings',
+      }),
       pathEntry('User settings', 'Config directory', dir, { source: src }),
       pathEntry('Program and launchers', 'Vendor entry', layout.claudeVendorEntry(), { source: 'vendor default' }),
       pathEntry('Program and launchers', 'Vendor versions', layout.claudeVersionsDir(), { source: 'vendor default' }),
@@ -111,25 +123,30 @@ export const claudeAdapter: ToolAdapter = {
       pathEntry('Skills and extensions', 'Plugins', path.join(dir, 'plugins'), { source: src }),
       pathEntry('Skills and extensions', 'Agents', path.join(dir, 'agents'), { source: src }),
       pathEntry('Skills and extensions', 'Commands', path.join(dir, 'commands'), { source: src }),
-      pathEntry('MCP', 'Global MCP', path.join(layout.home, '.claude.json'), { source: 'default', note: 'MCP in global config or project .mcp.json' }),
+      pathEntry('MCP', 'Global MCP', path.join(layout.home, '.claude.json'), {
+        source: 'default',
+        note: 'MCP in global config or project .mcp.json',
+      }),
       pathEntry('MCP', 'Project MCP', path.join(cwdPath, '.mcp.json'), { source: 'project directory' }),
-      pathEntry('Project settings', 'Project directory', path.join(cwdPath, '.claude'), { source: 'project directory' }),
+      pathEntry('Project settings', 'Project directory', path.join(cwdPath, '.claude'), {
+        source: 'project directory',
+      }),
       pathEntry('Logs and cache', 'Logs', null, { source: 'unknown', unknown: true }),
     ];
   },
 
   notes: () => ['Native builds use the vendor release manifest and SHA-256 verification.'],
-  isManagementCommand: (args) => {
+  isManagementCommand: args => {
     const cmd = leadingCommand(args);
     return Boolean(cmd && MANAGEMENT_SUBCOMMANDS.has(cmd));
   },
 
-  redirectUpdateCommand: (args) => {
+  redirectUpdateCommand: args => {
     const cmd = leadingCommand(args);
-    return (cmd === 'update' || cmd === 'upgrade') ? ['update', 'claude'] : null;
+    return cmd === 'update' || cmd === 'upgrade' ? ['update', 'claude'] : null;
   },
 
-  hasExistingVendorCredentials: (env) => Boolean(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
+  hasExistingVendorCredentials: env => Boolean(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
 
   applyAntiAutoUpdateEnv(env) {
     if (!env.DISABLE_AUTOUPDATER) env.DISABLE_AUTOUPDATER = '1';
@@ -159,9 +176,16 @@ export const claudeAdapter: ToolAdapter = {
 
   createVerifyPlan: () => ({
     args: [
-      '-p', '--bare', '--strict-mcp-config', '--no-chrome',
-      '--output-format', 'json', '--no-session-persistence',
-      'Reply with the single word OK.', '--tools', '',
+      '-p',
+      '--bare',
+      '--strict-mcp-config',
+      '--no-chrome',
+      '--output-format',
+      'json',
+      '--no-session-persistence',
+      'Reply with the single word OK.',
+      '--tools',
+      '',
     ],
     cleanup: () => {},
   }),

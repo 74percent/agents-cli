@@ -2,14 +2,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { AppLayout, CredentialStatus, PlatformDriver } from '../core/contracts.js';
-import { checkLayoutDirectory, cleanSecretEnv, ensureFileContent, findExecutable, NoSecureStoreError, nowIso, sanitizeDetail, shortOutput, writeFileAtomic } from '../core/system.js';
+import {
+  checkLayoutDirectory,
+  cleanSecretEnv,
+  ensureFileContent,
+  findExecutable,
+  NoSecureStoreError,
+  nowIso,
+  sanitizeDetail,
+  shortOutput,
+  writeFileAtomic,
+} from '../core/system.js';
 import { appendLog } from '../core/state.js';
 import { createPosixProfile, createPosixShims, registerCronFallback } from './posix.js';
 
 type ServiceStatus = CredentialStatus & { blocked?: boolean };
 
-const unavailableService = (detail: string, blocked = false): ServiceStatus =>
-  ({ available: false, backend: null, detail, blocked });
+const unavailableService = (detail: string, blocked = false): ServiceStatus => ({
+  available: false,
+  backend: null,
+  detail,
+  blocked,
+});
 
 /** Inspect the collection itself. A missing probe item also returns exit 1 on a locked keyring. */
 function detectSecretService(layout: AppLayout): ServiceStatus {
@@ -23,29 +37,71 @@ function detectSecretService(layout: AppLayout): ServiceStatus {
   const base = '/org/freedesktop/secrets';
   const query = (args: string[]) => {
     const r = spawnSync(tool, args, {
-      env: cleanSecretEnv(layout.env), timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanSecretEnv(layout.env),
+      timeout: 5000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     return !r.error && r.status === 0 ? r.stdout.trim() : '';
   };
-  const alias = query(bus
-    ? ['--user', 'call', service, base, 'org.freedesktop.Secret.Service', 'ReadAlias', 's', 'default']
-    : ['call', '--session', '--dest', service, '--object-path', base, '--method', 'org.freedesktop.Secret.Service.ReadAlias', 'default']);
+  const alias = query(
+    bus
+      ? ['--user', 'call', service, base, 'org.freedesktop.Secret.Service', 'ReadAlias', 's', 'default']
+      : [
+          'call',
+          '--session',
+          '--dest',
+          service,
+          '--object-path',
+          base,
+          '--method',
+          'org.freedesktop.Secret.Service.ReadAlias',
+          'default',
+        ],
+  );
   const collection = alias.match(/['"](\/org\/freedesktop\/secrets\/collection\/[\w/]+)['"]/)?.[1];
-  if (!collection) return unavailableService('No default Secret Service keyring is accessible. Check the user D-Bus session and default keyring.');
-  if (collection === base + '/collection/session') return unavailableService('The default Secret Service keyring is temporary. Select a persistent keyring.');
-  const status = query(bus
-    ? ['--user', 'get-property', service, collection, 'org.freedesktop.Secret.Collection', 'Locked']
-    : ['call', '--session', '--dest', service, '--object-path', collection, '--method', 'org.freedesktop.DBus.Properties.Get', 'org.freedesktop.Secret.Collection', 'Locked']);
-  if (status === 'b true' || status === '(<true>,)') return unavailableService('Secret Service keyring is locked. Unlock it before retrying.', true);
-  if (status !== 'b false' && status !== '(<false>,)') return unavailableService('Cannot determine whether the Secret Service keyring is unlocked.', true);
+  if (!collection)
+    return unavailableService(
+      'No default Secret Service keyring is accessible. Check the user D-Bus session and default keyring.',
+    );
+  if (collection === base + '/collection/session')
+    return unavailableService('The default Secret Service keyring is temporary. Select a persistent keyring.');
+  const status = query(
+    bus
+      ? ['--user', 'get-property', service, collection, 'org.freedesktop.Secret.Collection', 'Locked']
+      : [
+          'call',
+          '--session',
+          '--dest',
+          service,
+          '--object-path',
+          collection,
+          '--method',
+          'org.freedesktop.DBus.Properties.Get',
+          'org.freedesktop.Secret.Collection',
+          'Locked',
+        ],
+  );
+  if (status === 'b true' || status === '(<true>,)')
+    return unavailableService('Secret Service keyring is locked. Unlock it before retrying.', true);
+  if (status !== 'b false' && status !== '(<false>,)')
+    return unavailableService('Cannot determine whether the Secret Service keyring is unlocked.', true);
   return { available: true, backend: 'secret-tool', detail: 'Using Secret Service (secret-tool)' };
 }
 
 const SERVICE = 'agx';
-const runTool = (cmd: string, args: string[], opts: { input?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {}) =>
+const runTool = (
+  cmd: string,
+  args: string[],
+  opts: { input?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {},
+) =>
   spawnSync(cmd, args, {
-    input: opts.input, encoding: 'utf8', timeout: opts.timeout ?? 15_000,
-    maxBuffer: 10 * 1024 * 1024, env: cleanSecretEnv(opts.env ?? process.env), stdio: ['pipe', 'pipe', 'pipe'],
+    input: opts.input,
+    encoding: 'utf8',
+    timeout: opts.timeout ?? 15_000,
+    maxBuffer: 10 * 1024 * 1024,
+    env: cleanSecretEnv(opts.env ?? process.env),
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
 
 export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
@@ -58,9 +114,15 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
     if (cachedSystemd !== undefined) return cachedSystemd;
     const bin = find('systemd-creds');
     if (!bin) return (cachedSystemd = false);
-    const enc = runTool(bin, ['encrypt', '--user', '--with-key=auto', '--name=agx-probe', '-', '-'], { input: 'probe', timeout: 10_000 });
+    const enc = runTool(bin, ['encrypt', '--user', '--with-key=auto', '--name=agx-probe', '-', '-'], {
+      input: 'probe',
+      timeout: 10_000,
+    });
     if (enc.error || enc.status !== 0 || !enc.stdout) return (cachedSystemd = false);
-    const dec = runTool(bin, ['decrypt', '--user', '--name=agx-probe', '-', '-'], { input: enc.stdout, timeout: 10_000 });
+    const dec = runTool(bin, ['decrypt', '--user', '--name=agx-probe', '-', '-'], {
+      input: enc.stdout,
+      timeout: 10_000,
+    });
     return (cachedSystemd = !dec.error && dec.status === 0 && (dec.stdout || '').trim() === 'probe');
   };
 
@@ -82,12 +144,22 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
   function selectStore(id: string): CredentialStatus {
     const file = layout.credentialFile(id);
     const systemd = { available: true, backend: 'systemd-creds', detail: `Using systemd-creds (${file})` };
-    if (hasFile(file)) return systemdOk() ? systemd
-      : { available: false, backend: null, detail: 'Stored credentials require working systemd-creds --user support.' };
+    if (hasFile(file))
+      return systemdOk()
+        ? systemd
+        : {
+            available: false,
+            backend: null,
+            detail: 'Stored credentials require working systemd-creds --user support.',
+          };
     const service = keyring(id);
     if (service.available || service.blocked) return service;
     if (systemdOk()) return systemd;
-    return { available: false, backend: null, detail: `${service.detail} systemd-creds --user is unavailable. Refusing plaintext storage.` };
+    return {
+      available: false,
+      backend: null,
+      detail: `${service.detail} systemd-creds --user is unavailable. Refusing plaintext storage.`,
+    };
   }
 
   return {
@@ -97,8 +169,11 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
       status: () => selectStore('deepseek'),
       displayLocation(providerId = 'deepseek') {
         const s = selectStore(providerId);
-        return s.backend === 'secret-tool' ? `Secret Service(service=${SERVICE}, key=${providerId}-api-key)`
-          : s.backend === 'systemd-creds' ? layout.credentialFile(providerId) : 'Unavailable';
+        return s.backend === 'secret-tool'
+          ? `Secret Service(service=${SERVICE}, key=${providerId}-api-key)`
+          : s.backend === 'systemd-creds'
+            ? layout.credentialFile(providerId)
+            : 'Unavailable';
       },
       read(providerId = 'deepseek') {
         const file = layout.credentialFile(providerId);
@@ -132,7 +207,10 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
             fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
             fs.writeFileSync(marker, '', { flag: 'wx', mode: 0o600 });
           }
-          const r = secretTool(['store', `--label=agx ${providerId} API Key`, 'service', SERVICE, 'key', `${providerId}-api-key`], key);
+          const r = secretTool(
+            ['store', `--label=agx ${providerId} API Key`, 'service', SERVICE, 'key', `${providerId}-api-key`],
+            key,
+          );
           if (r.error || r.status !== 0) {
             if (!existing) fs.unlinkSync(marker);
             throw new Error('Secret Service save failed');
@@ -141,8 +219,16 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         }
         if (store.backend === 'systemd-creds') {
           fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
-          try { fs.chmodSync(layout.credsDir, 0o700); } catch { /* ignore */ }
-          const enc = runTool(find('systemd-creds')!, ['encrypt', '--user', '--with-key=auto', `--name=agx-${providerId}`, '-', '-'], { input: key });
+          try {
+            fs.chmodSync(layout.credsDir, 0o700);
+          } catch {
+            /* ignore */
+          }
+          const enc = runTool(
+            find('systemd-creds')!,
+            ['encrypt', '--user', '--with-key=auto', `--name=agx-${providerId}`, '-', '-'],
+            { input: key },
+          );
           if (enc.error || enc.status !== 0 || !enc.stdout) throw new Error('systemd-creds encryption failed');
           // Credential changes already hold the manager's update lock.
           writeFileAtomic(layout.credentialFile(providerId), enc.stdout, 0o600);
@@ -172,19 +258,38 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
     processes: {
       findUsingPath(dir) {
         const target = path.resolve(dir);
-        const inside = (p: string | null) => Boolean(p && (path.resolve(p) === target || path.resolve(p).startsWith(target + path.sep)));
+        const inside = (p: string | null) =>
+          Boolean(p && (path.resolve(p) === target || path.resolve(p).startsWith(target + path.sep)));
         let pids: string[] = [];
-        try { pids = fs.readdirSync('/proc').filter((x) => /^\d+$/.test(x)); } catch { return []; }
+        try {
+          pids = fs.readdirSync('/proc').filter(x => /^\d+$/.test(x));
+        } catch {
+          return [];
+        }
         const hits: Array<{ pid: number; exe: string }> = [];
         for (const pid of pids) {
           if (Number(pid) === process.pid) continue;
           let exe: string | null = null;
           let cwd: string | null = null;
           let args: string[] = [];
-          try { exe = fs.readlinkSync(`/proc/${pid}/exe`); } catch { /* ignore */ }
-          try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch { /* ignore */ }
-          try { args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch { /* ignore */ }
-          const argHit = args.some((a) => !a.startsWith('-') && inside(path.isAbsolute(a) ? a : cwd ? path.join(cwd, a) : null));
+          try {
+            exe = fs.readlinkSync(`/proc/${pid}/exe`);
+          } catch {
+            /* ignore */
+          }
+          try {
+            cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
+          } catch {
+            /* ignore */
+          }
+          try {
+            args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+          } catch {
+            /* ignore */
+          }
+          const argHit = args.some(
+            a => !a.startsWith('-') && inside(path.isAbsolute(a) ? a : cwd ? path.join(cwd, a) : null),
+          );
           if (inside(exe) || inside(cwd) || argHit) hits.push({ pid: Number(pid), exe: exe || args[0] || 'unknown' });
         }
         return hits;
@@ -196,8 +301,29 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
       register(intervalHours = 24) {
         const unitDir = layout.systemdUserDir();
         const runUpdate = path.join(layout.libDir, 'run-update.sh');
-        const svc = `[Unit]\nDescription=agx managed auto-update\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nExecStart="${runUpdate}"\nNice=10\n`;
-        const tmr = `[Unit]\nDescription=Check and update managed CLIs every ${intervalHours} hours\n\n[Timer]\nOnStartupSec=2min\nOnUnitActiveSec=${intervalHours}h\nAccuracySec=1min\nRandomizedDelaySec=5min\nUnit=agx-update.service\n\n[Install]\nWantedBy=timers.target\n`;
+        const svc = `[Unit]
+Description=agx managed auto-update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart="${runUpdate}"
+Nice=10
+`;
+        const tmr = `[Unit]
+Description=Check and update managed CLIs every ${intervalHours} hours
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=${intervalHours}h
+AccuracySec=1min
+RandomizedDelaySec=5min
+Unit=agx-update.service
+
+[Install]
+WantedBy=timers.target
+`;
         let changed = false;
         let ready = false;
         try {
@@ -210,19 +336,25 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         }
         const systemctl = ready ? findExecutable('systemctl', layout.env.PATH, 'linux') : null;
         if (!systemctl) return registerCronFallback(layout);
-        const run = (args: string[]) => spawnSync(systemctl, args, { env: cleanSecretEnv(layout.env), encoding: 'utf8', timeout: 30_000 });
+        const run = (args: string[]) =>
+          spawnSync(systemctl, args, { env: cleanSecretEnv(layout.env), encoding: 'utf8', timeout: 30_000 });
         let detail = '';
         let ok = true;
         const step = (args: string[], label: string) => {
           const r = run(args);
-          if (r.error || r.status !== 0) { ok = false; detail = shortOutput(r.stderr || r.stdout) || label; }
+          if (r.error || r.status !== 0) {
+            ok = false;
+            detail = shortOutput(r.stderr || r.stdout) || label;
+          }
         };
         step(['--user', 'daemon-reload'], 'daemon-reload failed');
         if (ok) {
           const enabled = run(['--user', 'is-enabled', 'agx-update.timer']);
           const active = run(['--user', 'is-active', 'agx-update.timer']);
-          if (enabled.status !== 0 || enabled.stdout.trim() !== 'enabled') step(['--user', 'enable', '--now', 'agx-update.timer'], 'enable failed');
-          else if (active.status !== 0 || active.stdout.trim() !== 'active') step(['--user', 'start', 'agx-update.timer'], 'start failed');
+          if (enabled.status !== 0 || enabled.stdout.trim() !== 'enabled')
+            step(['--user', 'enable', '--now', 'agx-update.timer'], 'enable failed');
+          else if (active.status !== 0 || active.stdout.trim() !== 'active')
+            step(['--user', 'start', 'agx-update.timer'], 'start failed');
           else if (changed) step(['--user', 'restart', 'agx-update.timer'], 'restart failed');
         }
         if (!ok) {
@@ -232,7 +364,15 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         }
         const action = changed ? 'Registered/updated' : 'Reused';
         appendLog(layout, `systemd user timer ${action}: agx-update.timer`);
-        return { ok: true, type: 'systemd', unit: 'agx-update.timer', service: 'agx-update.service', action, detail: `Check after login and every ${intervalHours} hours`, updatedAt: nowIso() };
+        return {
+          ok: true,
+          type: 'systemd',
+          unit: 'agx-update.timer',
+          service: 'agx-update.service',
+          action,
+          detail: `Check after login and every ${intervalHours} hours`,
+          updatedAt: nowIso(),
+        };
       },
     },
   };

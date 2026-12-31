@@ -4,7 +4,13 @@ import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import { withLock } from '../dist/core/lock.js';
 import { loadState } from '../dist/core/state.js';
-import { atomicTempTarget, checkLayoutDirectory, createStage, satisfiesNodeRange, sweepStages } from '../dist/core/system.js';
+import {
+  atomicTempTarget,
+  checkLayoutDirectory,
+  createStage,
+  satisfiesNodeRange,
+  sweepStages,
+} from '../dist/core/system.js';
 import { checkLaunchers, createContext, ensureLaunchers } from '../dist/services.js';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
@@ -26,15 +32,28 @@ function checkExistingLibrary(allowTemps = false) {
   const generatedOnly = entries.every(e => {
     const entry = path.join(layout.libDir, e.name);
     if (e.name === 'assets' && e.isDirectory()) return !fs.readdirSync(entry).length;
-    return ['run-update.cmd', 'run-update.sh'].includes(e.name) && e.isFile() &&
-      fs.readFileSync(entry, 'utf8').includes('managed by agx');
+    return (
+      ['run-update.cmd', 'run-update.sh'].includes(e.name) &&
+      e.isFile() &&
+      fs.readFileSync(entry, 'utf8').includes('managed by agx')
+    );
   });
   if (generatedOnly) return temps;
   const manifest = path.join(layout.libDir, 'package.json');
-  const known = new Set([...fs.readdirSync(path.join(source, 'dist')), 'run-update.cmd', 'run-update.sh',
-    'package.json', 'package-lock.json', 'assets', 'node_modules']);
-  if (entries.some(e => e.isSymbolicLink() || !known.has(e.name)) || !fs.existsSync(manifest) ||
-      JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== 'agx') {
+  const known = new Set([
+    ...fs.readdirSync(path.join(source, 'dist')),
+    'run-update.cmd',
+    'run-update.sh',
+    'package.json',
+    'package-lock.json',
+    'assets',
+    'node_modules',
+  ]);
+  if (
+    entries.some(e => e.isSymbolicLink() || !known.has(e.name)) ||
+    !fs.existsSync(manifest) ||
+    JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== 'agx'
+  ) {
     throw new Error(`Cannot confirm ownership of ${layout.libDir}. Inspect the directory before deploying again.`);
   }
   return temps;
@@ -56,10 +75,21 @@ async function deploy() {
     for (const file of ['package.json', 'package-lock.json']) {
       fs.copyFileSync(path.join(source, file), path.join(next, file));
     }
-    const result = spawn.sync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
-      ['ci', '--prefix', next, '--cache', path.join(stage, 'cache'), '--omit=dev',
-        '--ignore-scripts', '--no-audit', '--no-fund'],
-      { cwd: next, stdio: 'inherit' });
+    const result = spawn.sync(
+      process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      [
+        'ci',
+        '--prefix',
+        next,
+        '--cache',
+        path.join(stage, 'cache'),
+        '--omit=dev',
+        '--ignore-scripts',
+        '--no-audit',
+        '--no-fund',
+      ],
+      { cwd: next, stdio: 'inherit' },
+    );
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`npm ci failed with exit code ${result.status}`);
     fs.cpSync(path.join(source, 'dist'), next, { recursive: true });

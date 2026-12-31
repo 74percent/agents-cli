@@ -22,7 +22,6 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - run: npm test
+      - run: npm run check
       - name: Check deployment in an isolated home
         run: node tests/deploy.mjs

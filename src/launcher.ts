@@ -13,17 +13,25 @@ export async function runLaunchedTool(toolName: string, userArgs: string[] = pro
   const layout = createLayout();
   const platform = createPlatform(layout);
   const adapter = adapterByName(toolName);
-  if (!adapter) { warn(`Unknown tool: ${toolName}`); return 2; }
+  if (!adapter) {
+    warn(`Unknown tool: ${toolName}`);
+    return 2;
+  }
 
   const env: NodeJS.ProcessEnv = { ...process.env };
   const binPath = adapter.resolveBin(layout);
-  if (!binPath || !fs.existsSync(binPath)) { warn(`${adapter.title} is missing. Run agx install ${adapter.name}`); return 127; }
-  if (adapter.kind === 'native' || !adapter.prepareProviderLaunch) return spawnInteractive(binPath, userArgs, env, { onWarn: warn });
+  if (!binPath || !fs.existsSync(binPath)) {
+    warn(`${adapter.title} is missing. Run agx install ${adapter.name}`);
+    return 127;
+  }
+  if (adapter.kind === 'native' || !adapter.prepareProviderLaunch)
+    return spawnInteractive(binPath, userArgs, env, { onWarn: warn });
 
   const infoOnly = isInfoOnlyArgs(userArgs);
   const redirected = !infoOnly ? adapter.redirectUpdateCommand?.(userArgs) : null;
   if (redirected) return spawnInteractive(layout.managedBin('agx'), redirected, env, { onWarn: warn });
-  if (infoOnly || adapter.isManagementCommand(userArgs)) return spawnInteractive(binPath, userArgs, env, { onWarn: warn });
+  if (infoOnly || adapter.isManagementCommand(userArgs))
+    return spawnInteractive(binPath, userArgs, env, { onWarn: warn });
 
   adapter.applyAntiAutoUpdateEnv(env);
   let stateProvider: string | null = null;
@@ -31,13 +39,24 @@ export async function runLaunchedTool(toolName: string, userArgs: string[] = pro
   let stateEffort: string | null = null;
   try {
     const s = loadState(layout);
-    stateProvider = s.provider; stateModel = s.defaultModel; stateEffort = s.reasoningEffort;
-  } catch { /* fall back to existing vendor config */ }
+    stateProvider = s.provider;
+    stateModel = s.defaultModel;
+    stateEffort = s.reasoningEffort;
+  } catch {
+    /* fall back to existing vendor config */
+  }
 
   const provider = providerById(stateProvider);
   if (!provider || !provider.requiresCredential) return spawnInteractive(binPath, userArgs, env, { onWarn: warn });
 
-  const unsafe = provider.detectUnsafeOverride({ toolName: adapter.name, args: userArgs, env, layout, cwd: process.cwd(), anyConfigArg });
+  const unsafe = provider.detectUnsafeOverride({
+    toolName: adapter.name,
+    args: userArgs,
+    env,
+    layout,
+    cwd: process.cwd(),
+    anyConfigArg,
+  });
   let key: string | null = null;
   if (unsafe) {
     warn(`Disabled ${provider.title} credentials and defaults: ${unsafe}`);
@@ -58,8 +77,14 @@ export async function runLaunchedTool(toolName: string, userArgs: string[] = pro
   }
 
   const prepared = adapter.prepareProviderLaunch({
-    args: userArgs, env, layout,
-    provider: { ...provider, defaultModel: stateModel || provider.defaultModel, defaultEffort: stateEffort || provider.defaultEffort },
+    args: userArgs,
+    env,
+    layout,
+    provider: {
+      ...provider,
+      defaultModel: stateModel || provider.defaultModel,
+      defaultEffort: stateEffort || provider.defaultEffort,
+    },
     key,
   });
   return spawnInteractive(binPath, prepared.args, prepared.env, { onWarn: warn });
@@ -67,6 +92,14 @@ export async function runLaunchedTool(toolName: string, userArgs: string[] = pro
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   const toolName = process.argv[2];
-  if (!toolName) { warn('Usage: launcher.js <tool> [args...]'); process.exit(2); }
-  runLaunchedTool(toolName).then((c) => process.exit(c)).catch((e) => { warn((e as Error)?.message || String(e)); process.exit(1); });
+  if (!toolName) {
+    warn('Usage: launcher.js <tool> [args...]');
+    process.exit(2);
+  }
+  runLaunchedTool(toolName)
+    .then(c => process.exit(c))
+    .catch(e => {
+      warn((e as Error)?.message || String(e));
+      process.exit(1);
+    });
 }

@@ -6,11 +6,12 @@ import spawn from 'cross-spawn';
 import { createLayout } from '../dist/core/paths.js';
 import { createInitialState } from '../dist/core/state.js';
 import { createStage } from '../dist/core/system.js';
+import { onWindows } from './support.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agx deploy '));
 const env = { ...process.env, HOME: home, USERPROFILE: home };
 const layout = createLayout({ home, env });
-const win = process.platform === 'win32';
+const win = onWindows;
 const run = (...args) => spawn.sync(process.execPath, args, { env, encoding: 'utf8' });
 const deploy = () => run('scripts/deploy.mjs');
 try {

@@ -101,6 +101,25 @@ export function checkInUseDeferred(
 /** A failed restoration must stay visible even if a different file now exists. */
 export class RollbackError extends Error {}
 
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Windows can briefly reject directory renames while antivirus or the indexer scans a freshly written tree.
+function renameWithRetry(from: string, to: string): void {
+  const delays = [50, 100, 200, 400];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= delays.length || !code || !['EPERM', 'EBUSY', 'EACCES'].includes(code)) throw err;
+      sleepSync(delays[attempt]);
+    }
+  }
+}
+
 /** Stage and back up on the destination filesystem. Only undo our own rename. */
 export function replaceInstallation(staged: string, dest: string, backupPrefix: string, verify: () => void): void {
   const source = fs.lstatSync(staged);
@@ -110,14 +129,14 @@ export function replaceInstallation(staged: string, dest: string, backupPrefix: 
     const dir = fs.mkdtempSync(backupPrefix);
     backup = path.join(dir, 'previous');
     try {
-      fs.renameSync(dest, backup);
+      renameWithRetry(dest, backup);
     } catch (err) {
       fs.rmdirSync(dir);
       throw err;
     }
   }
   try {
-    fs.renameSync(staged, dest);
+    renameWithRetry(staged, dest);
     placed = true;
     verify();
   } catch (err) {
@@ -127,9 +146,9 @@ export function replaceInstallation(staged: string, dest: string, backupPrefix: 
         if (!placed || live.dev !== source.dev || live.ino !== source.ino) {
           throw new Error(`Unexpected installation left intact at ${dest}`);
         }
-        fs.renameSync(dest, staged);
+        renameWithRetry(dest, staged);
       }
-      if (backup) fs.renameSync(backup, dest);
+      if (backup) renameWithRetry(backup, dest);
     } catch (rollback) {
       const location = backup ? ` Previous installation retained at ${backup}.` : '';
       throw new RollbackError(`Rollback failed.${location} ${(rollback as Error).message}. ${(err as Error).message}`);

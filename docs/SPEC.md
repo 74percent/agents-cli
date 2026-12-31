@@ -142,9 +142,11 @@ agy uses Google's installer until an official maintained npm package exists.
   tools alphabetically. Report when another executable takes precedence on
   PATH.
 - `init` sets up the manager, enabled tools, PATH and daily updates.
-  `install <tool>` installs, repairs or re-enables just that tool. After a
-  successful install it repairs the marked PATH block if an official
-  installer changed shell profiles, keeping `~/.agx/bin` first.
+  `init --no-schedule` leaves any existing schedule in place.
+  `install <tool>` installs, repairs or re-enables just that tool and ensures
+  `~/.agx/bin` is configured on PATH. After a successful install it repairs
+  the marked PATH block if an official installer changed shell profiles,
+  keeping `~/.agx/bin` first.
 - Reuse a healthy, current installation. Verify replacements before switching.
   A failed download must leave the working program available.
 - `update` checks managed tools only. Neither manual nor scheduled updates
@@ -219,7 +221,10 @@ Retained or Failed using the outcome rules above.
   uninstall the package with `apt-get remove -y` (through non-interactive
   sudo when not root). Never delete apt-owned files directly.
 - On Windows, identify user-scoped winget packages under the winget package
-  root and uninstall them with `winget uninstall --id <id> --exact`. Never
+  root and uninstall them non-interactively with
+  `winget uninstall --id <id> --exact`. If winget rejects a portable package
+  as modified (for example after the tool updated itself), retry the
+  uninstall once with `--force` after the managed launcher verifies. Never
   delete winget-owned files directly.
 
 ## Acceptance

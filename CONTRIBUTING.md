@@ -23,8 +23,9 @@ git diff --check
 `npm run check` checks formatting and types, builds the CLI, and runs the tests.
 The deployment check uses a temporary home and runs the deployed manager offline.
 Linux also runs the full CLI integration tests with local HTTP fixtures and
-offline npm; other platforms run the platform-neutral smoke tests. The suite
-runs offline with synthetic data. Before a release, run the real-machine plan in
+offline npm; Windows and macOS run the same suite with POSIX-only shell and
+symlink cases skipped, plus the platform-neutral smoke tests. The suite runs
+offline with synthetic data. Before a release, run the real-machine plan in
 [docs/TESTING.md](docs/TESTING.md).
 
 ### Try a local build
@@ -60,6 +61,7 @@ dependencies. Review the build output before deploying.
   Put vendor rules in `src/adapters/`, installation steps in `src/installers/`,
   and operating system integrations in `src/platform/`.
 - Check the current system’s capabilities. Avoid assumptions about how it was started.
+- Route host platform checks and skip presets through `tests/support.mjs`. Tests that simulate a POSIX platform or drive shell-script fixtures must skip on Windows; Windows-only tests use `skipUnlessWindows`. Fixtures must not require symlink privileges on Windows.
 - Keep `list` and `info` read-only. Verify ownership before replacing files.
   Preserve vendor settings, sessions, and unrelated installations.
 

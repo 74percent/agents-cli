@@ -185,11 +185,31 @@ for the apt case and removed afterwards.
 
 ### Windows
 
-- [ ] B npm copies
-- [ ] C3 winget
-- [ ] D Official installer layouts
-- [ ] E Mixed sources
-- [ ] F Command regression
+Run on Windows 11 x64, Node 26.15.1, npm 11.21.3, winget 1.29.280:
+existing environment had the agy vendor install, winget Claude Code 2.1.356,
+standalone Codex 0.180.0 and official Pi 1.12.0.
+
+- [x] B npm copies (B1 global codex 0.179.0 upgraded with npm; B2 current
+      0.180.0 skipped; B3 `C:\Users\EDY\agx-test-prefix` copy upgraded;
+      global copies never uninstalled)
+- [x] C3 winget (real `Anthropic.ClaudeCode` 2.1.356 removed through
+      `winget uninstall` after the managed launcher verified; required app
+      execution alias detection and a `--force` retry for the self-updated
+      portable package)
+- [x] D Official installer layouts (agy vendor copy reused and bound; Claude
+      native layout verified with a local layout fixture because claude.ai
+      was unreachable; Pi `releases-v1` layout verified on a clone under
+      `PI_CODING_AGENT_DIR` because the running session held the real install;
+      standalone OpenCode layout verified with a binary matching the managed
+      package digest; unknown Claude layout retained)
+- [x] E Mixed sources (old global codex + winget Claude Code + official Pi
+      layout: dry run previewed every action and changed nothing; `init`
+      migrated all three; a refreshed PATH selected `~/.agx/bin` for all five;
+      repeated `init` was idempotent with only state timestamps changing)
+- [x] F Command regression (F1-F8; `doctor` in a refreshed PATH reported
+      `Runtime OK, PATH OK` for all five; `run-update.cmd` logged
+      `Runtime: OK, PATH: OK`; `remove opencode` then `install opencode`
+      passed on repeated attempts)
 
 ## Pass criteria
 
@@ -204,7 +224,8 @@ for the apt case and removed afterwards.
 - Verified official layouts are cleaned up or retained with a reason when
   unrecognized.
 - Configuration and user data checksums are unchanged.
-- `~/.agx/tmp` contains no leftover staging, lock or rollback entries.
+- `~/.agx/tmp` contains no leftover staging, lock or installation rollback
+  entries (bounded PATH/profile backups in `tmp/rollback` are kept by design).
 - No test-only fixtures, temporary package-manager rules, temporary npm
   prefixes, `.deb` packages or backups of a previous `~/.agx` remain on the
   machine; keep only the logs needed for the results record.
@@ -253,3 +274,18 @@ For each platform:
 | Leftover files, PATH or schedule | `~/.agx/tmp` contains only the empty `rollback` directory: no staging, lock or installation rollback entries. One agx PATH block per profile. The systemd user timer `agx-update.timer` was reused and active. Probe temporary directories were removed |
 | Data checksum result | Claude, Codex, Pi and OpenCode configuration and session files were unchanged across every case. The only data-directory change was `~/.local/share/opencode/log/opencode.log`, appended by the `@opencode/cli` npm postinstall script itself during installation, not by an agx probe |
 | Issue and reproduction steps | 1. Managed `codex --version` and `codex --help` printed `WARNING: proceeding, even though we could not create PATH aliases: ... CODEX_HOME resolves to "/tmp/agx-probe-..."` to stderr, because info-only launcher runs used an isolated HOME under the system temporary directory without a `.codex` directory. Fixed by placing probe homes under `~/.agx/tmp` and letting the Codex adapter create `.codex` in the probe home; the launcher regression test covers it. 2. WSL note: the Windows-side Pi entry at `/mnt/c/<user>/.pi/agent/bin/pi` is on PATH through WSL interop and is reported as `Retained unverified entry`; it is left intact, and `~/.agx/bin` still takes precedence |
+
+### Windows run
+
+| Field | Value |
+| --- | --- |
+| Case ID | B1, B2, B3, C3, D, E, F1-F8 |
+| Platform and architecture | Windows 11 x64; Node.js 26.15.1; npm 11.21.3; winget 1.29.280 |
+| Initial installation source | agy vendor installer / winget `Anthropic.ClaudeCode` 2.1.356 / standalone Codex 0.180.0 / official Pi `releases-v1` 1.12.0 / mixed |
+| Commands executed | `agx init [--dry-run]`, `agx install <tool> [--dry-run]`, `agx update [tool] [--dry-run]`, `agx remove <tool> [--dry-run]`, `agx list [--paths]`, `agx info <tool> [--json]`, `agx doctor [--json]`, `~/.agx/lib/run-update.cmd`, invalid-usage forms |
+| Exit codes | `0` for valid commands and dry runs; `2` for invalid options, missing or unknown tools and extra positionals; `1` while a migration failure or PATH conflict remains |
+| Output summary | All five launchers verified and selected through `~/.agx/bin` in a refreshed terminal PATH. Global npm copies were upgraded or skipped and never uninstalled. The winget package was removed with `winget uninstall`. Verified Claude, Pi and OpenCode layouts were removed; unknown and in-use layouts were reported as Retained. Repeated `init` reused everything without duplicate PATH, launcher or task entries; the scheduled task `AgxUpdate` was reused |
+| Matches expected result | yes |
+| Leftover files, PATH or schedule | `~/.agx/tmp` contains only the PATH rollback backup `win32-user-path.bak-*` kept by design; no staging, lock or installation rollback entries remain. One `~/.agx/bin` entry in the user PATH. Task Scheduler task `AgxUpdate` registered once at logon and every 24 hours. Test fixtures (global npm copy, `agx-test-prefix`, `~/.pi-verify`) removed. The real `~/.pi/agent/install` is retained because the test session runs from it; `~/.agx/bin` still takes precedence |
+| Data checksum result | Claude, Codex, Pi and Gemini settings, sessions and credentials were unchanged across every case (9110-file baseline), except the active Pi session log growing and Codex runtime temp files rotating. `~/.local/share/opencode` and `~/.local/state/opencode` runtime data created by the tool remain |
+| Issue and reproduction steps | 1. `winget.exe` is a WindowsApps app execution alias whose `statSync` fails with `EACCES`, so `findExecutable` reported winget unavailable. Fixed by adding a path scan with `lstatSync` fallback in `src/installers/winget.ts`. 2. `winget uninstall` rejected `--accept-package-agreements` (install-only flag). Removed it. 3. Winget portable packages modified by self-update (`claude.exe` 2.1.356 -> 2.1.358) fail uninstall with `Unable to remove Portable package as it has been modified`; retry once with `--force` after the managed launcher verified. 4. On Windows, renaming a freshly verified staged tree into `~/.agx/apps/<tool>` transiently failed with `EPERM` (antivirus/indexer scan); added bounded retry on `EPERM`/`EBUSY`/`EACCES` in `replaceInstallation`. 5. No official Claude installer network access and Pi install in use, so those two layouts were validated with fixtures/clones as noted above. 6. Local unit tests originally failed on Windows accounts without symlink privilege because `tests/migration.test.mjs` created a `node.exe` symlink and two POSIX-only cases lacked Windows skips. Fixed through `tests/support.mjs` (copy fallback and shared platform skip presets): `npm run check` now passes with 100 tests, 79 passed, 0 failed, 21 platform skips; `node tests/deploy.mjs` passes |

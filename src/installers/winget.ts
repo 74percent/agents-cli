@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { AppLayout } from '../core/contracts.js';
-import { cleanSecretEnv, findExecutable, shortOutput } from '../core/system.js';
+import { cleanSecretEnv, isExecutableFile, pathEntries, shortOutput } from '../core/system.js';
 
 export interface WingetOwned {
   id: string;
@@ -48,23 +48,29 @@ export function wingetLinks(layout: AppLayout): string {
   return path.join(wingetRoot(layout), 'Links');
 }
 
+function findWinget(layout: AppLayout): string | null {
+  for (const dir of pathEntries(layout.env.PATH, 'win32')) {
+    for (const name of ['winget.exe', 'winget.cmd', 'winget']) {
+      const candidate = path.join(dir, name);
+      if (isExecutableFile(candidate, 'win32')) return candidate;
+      // Windows app execution aliases are reparse points whose statSync can fail with EACCES.
+      const entry = fs.lstatSync(candidate, { throwIfNoEntry: false });
+      if (entry?.isSymbolicLink() || entry?.isFile()) return candidate;
+    }
+  }
+  return null;
+}
+
 export function uninstallWinget(layout: AppLayout, owner: WingetOwned): void {
-  const winget =
-    findExecutable('winget.exe', layout.env.PATH, 'win32') || findExecutable('winget', layout.env.PATH, 'win32');
+  const winget = findWinget(layout);
   if (!winget) throw new Error('winget is unavailable');
-  const r = spawnSync(
-    winget,
-    [
-      'uninstall',
-      '--id',
-      owner.id,
-      '--exact',
-      '--disable-interactivity',
-      '--accept-source-agreements',
-      '--accept-package-agreements',
-    ],
-    { env: cleanSecretEnv(layout.env), encoding: 'utf8', timeout: 300_000 },
-  );
+  const args = ['uninstall', '--id', owner.id, '--exact', '--disable-interactivity', '--accept-source-agreements'];
+  const run = (extra: string[] = []) =>
+    spawnSync(winget, [...args, ...extra], { env: cleanSecretEnv(layout.env), encoding: 'utf8', timeout: 300_000 });
+  let r = run();
+  const output = `${r.stderr || ''} ${r.stdout || ''}`;
+  // Portable packages that self-updated are reported as modified; --force removes the verified copy.
+  if (r.status !== 0 && /modified|--force/i.test(output)) r = run(['--force']);
   if (r.error || r.status !== 0)
     throw new Error(
       shortOutput(`${r.stderr || ''} ${r.stdout || ''}`) ||

@@ -8,6 +8,8 @@ import test from 'node:test';
 import spawn from 'cross-spawn';
 import { adapterByName } from '../dist/adapters/index.js';
 import { acquireLock, LockBusyError } from '../dist/core/lock.js';
+import { replaceInstallation } from '../dist/installers/common.js';
+import { onWindows, skipOnWindows, skipUnlessLinuxWithBash } from './support.mjs';
 import { loadState, saveState } from '../dist/core/state.js';
 import { prependWindowsPath } from '../dist/platform/win32.js';
 import { pathEntries, pathKey } from '../dist/core/system.js';
@@ -65,6 +67,30 @@ test('directory-only fallback never evicts a stale directory', async t => {
   }
 });
 
+test('transient Windows rename failures during replacement are retried', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agx replace '));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const staged = path.join(dir, 'next');
+  const dest = path.join(dir, 'dest');
+  fs.mkdirSync(staged);
+  fs.writeFileSync(path.join(staged, 'v'), '2');
+  fs.mkdirSync(dest);
+  fs.writeFileSync(path.join(dest, 'v'), '1');
+  const rename = fs.renameSync;
+  let injected = false;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (!injected && from === staged && to === dest) {
+      injected = true;
+      const err = new Error('EPERM: operation not permitted');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return rename(from, to);
+  });
+  replaceInstallation(staged, dest, path.join(dir, 'bak-'), () => {});
+  assert.equal(fs.readFileSync(path.join(dest, 'v'), 'utf8'), '2');
+});
+
 test('Windows scheduled launcher is relocatable and handles Unicode paths', t => {
   const { home } = fixture(t).layout;
   for (const label of ['ASCII', '\u4e2d\u6587\u76ee\u5f55', 'R\u00e9sum\u00e9']) {
@@ -78,7 +104,7 @@ test('Windows scheduled launcher is relocatable and handles Unicode paths', t =>
     assert.doesNotMatch(content, /AGX_HOME/);
     assert.ok(content.includes('%~dp0..\\bin'));
     assert.match(content, /SET "AGX_SCHEDULED=1"/);
-    if (process.platform !== 'win32') continue;
+    if (!onWindows) continue;
     write(path.join(layout.libDir, 'cli.js'), 'console.log(JSON.stringify(process.argv.slice(2)))');
     const r = spawnSync(process.env.ComSpec, ['/d', '/c', '"' + script + '"'], {
       cwd: home,
@@ -269,27 +295,23 @@ test('native removal refuses changed files even when the path is unchanged', t =
   assert.deepEqual(loadState(layout), state);
 });
 
-test(
-  'the vendor installer records agy ownership across reuse',
-  { skip: process.platform !== 'linux' || !fs.existsSync('/bin/bash') },
-  async t => {
-    const ctx = fixture(t, 'linux', { PATH: '/usr/bin:/bin' });
-    const { layout } = ctx;
-    const scriptPath = path.join(layout.home, 'install.sh');
-    write(
-      scriptPath,
-      `mkdir -p "$HOME/.local/bin"
+test('the vendor installer records agy ownership across reuse', skipUnlessLinuxWithBash, async t => {
+  const ctx = fixture(t, 'linux', { PATH: '/usr/bin:/bin' });
+  const { layout } = ctx;
+  const scriptPath = path.join(layout.home, 'install.sh');
+  write(
+    scriptPath,
+    `mkdir -p "$HOME/.local/bin"
 printf '#!/bin/sh\\necho 1.2.3\\n' > "$HOME/.local/bin/agy"
 chmod +x "$HOME/.local/bin/agy"
 `,
-    );
-    const install = () => runInstallers(ctx, loadState(layout), [adapterByName('agy')], { scriptPath });
-    assert.equal((await install())[0].action, 'Installed');
-    assert.equal((await install())[0].action, 'Reused');
-    assert.equal(removeTool(ctx, 'agy').action, 'Uninstalled');
-    assert.equal(fs.existsSync(layout.vendorAgyCandidates()[0]), false);
-  },
-);
+  );
+  const install = () => runInstallers(ctx, loadState(layout), [adapterByName('agy')], { scriptPath });
+  assert.equal((await install())[0].action, 'Installed');
+  assert.equal((await install())[0].action, 'Reused');
+  assert.equal(removeTool(ctx, 'agy').action, 'Uninstalled');
+  assert.equal(fs.existsSync(layout.vendorAgyCandidates()[0]), false);
+});
 
 test('managed agy removal drops the verified executable and launchers, leaving other copies alone', t => {
   const ctx = fixture(t);
@@ -351,7 +373,7 @@ test('new profiles and stale PATH blocks preserve user content and are idempoten
   }
 });
 
-test('sourcing a profile twice preserves literal PATH entries', { skip: process.platform === 'win32' }, t => {
+test('sourcing a profile twice preserves literal PATH entries', skipOnWindows, t => {
   const ctx = fixture(t, 'linux', { SHELL: '/bin/sh' });
   const before = process.env.PATH;
   t.after(() => {
@@ -369,42 +391,35 @@ test('sourcing a profile twice preserves literal PATH entries', { skip: process.
   assert.equal(check.stdout, binDir + ':' + original);
 });
 
-test(
-  'profile setup moves the launcher ahead of vendor exports and inherited duplicates',
-  { skip: process.platform === 'win32' },
-  t => {
-    const ctx = fixture(t, 'linux', { SHELL: '/bin/sh' });
-    const { layout, platform } = ctx;
-    const { home, binDir, env } = layout;
-    const vendor = layout.claudeVendorEntry();
-    const local = path.dirname(vendor);
-    write(vendor, '#!/bin/sh\necho vendor\n');
-    platform.shims.writeToolLauncher(adapterByName('claude'));
-    const initial = `${local}:${binDir}::${home}/*:${binDir}/:/bin:`;
-    env.PATH = initial;
-    const profile = path.join(home, '.profile');
-    const login = path.join(home, '.bash_profile');
-    const extra = 'export PATH="$HOME/.local/bin:$PATH"';
-    write(login, extra + '\n');
-    platform.profile.ensurePath();
-    fs.appendFileSync(profile, extra + '\n');
-    env.PATH = initial;
-    assert.equal(platform.profile.ensurePath(), true);
-    assert.equal(platform.profile.ensurePath(), false);
-    assert.equal(env.PATH, `${binDir}:${local}::${home}/*:/bin:`);
-    for (const file of [profile, login]) {
-      const check = spawnSync('/bin/sh', ['-c', '. "$1"; . "$1"; command -v claude; printf %s "$PATH"', 'sh', file], {
-        env: { HOME: home, PATH: initial },
-        encoding: 'utf8',
-      });
-      assert.equal(check.status, 0, check.stderr);
-      assert.equal(
-        check.stdout,
-        `${layout.managedBin('claude')}\n${binDir}:${local}:${local}:${local}::${home}/*:/bin:`,
-      );
-    }
-  },
-);
+test('profile setup moves the launcher ahead of vendor exports and inherited duplicates', skipOnWindows, t => {
+  const ctx = fixture(t, 'linux', { SHELL: '/bin/sh' });
+  const { layout, platform } = ctx;
+  const { home, binDir, env } = layout;
+  const vendor = layout.claudeVendorEntry();
+  const local = path.dirname(vendor);
+  write(vendor, '#!/bin/sh\necho vendor\n');
+  platform.shims.writeToolLauncher(adapterByName('claude'));
+  const initial = `${local}:${binDir}::${home}/*:${binDir}/:/bin:`;
+  env.PATH = initial;
+  const profile = path.join(home, '.profile');
+  const login = path.join(home, '.bash_profile');
+  const extra = 'export PATH="$HOME/.local/bin:$PATH"';
+  write(login, extra + '\n');
+  platform.profile.ensurePath();
+  fs.appendFileSync(profile, extra + '\n');
+  env.PATH = initial;
+  assert.equal(platform.profile.ensurePath(), true);
+  assert.equal(platform.profile.ensurePath(), false);
+  assert.equal(env.PATH, `${binDir}:${local}::${home}/*:/bin:`);
+  for (const file of [profile, login]) {
+    const check = spawnSync('/bin/sh', ['-c', '. "$1"; . "$1"; command -v claude; printf %s "$PATH"', 'sh', file], {
+      env: { HOME: home, PATH: initial },
+      encoding: 'utf8',
+    });
+    assert.equal(check.status, 0, check.stderr);
+    assert.equal(check.stdout, `${layout.managedBin('claude')}\n${binDir}:${local}:${local}:${local}::${home}/*:/bin:`);
+  }
+});
 
 test('command lookup flags a vendor program only when it wins over the launcher', t => {
   const ctx = fixture(t);
@@ -443,24 +458,20 @@ test('command lookup flags a vendor program only when it wins over the launcher'
   assert.doesNotMatch(renderDoctor(details), /PATH conflicts|bypasses/);
 });
 
-test(
-  'PATH inspection distinguishes a competing command from a symlink to the launcher',
-  { skip: process.platform === 'win32' },
-  t => {
-    const ctx = fixture(t);
-    const { layout, platform } = ctx;
-    const first = path.join(layout.home, 'external', 'codex');
-    const launcher = layout.managedBin('codex');
-    platform.shims.writeToolLauncher(adapterByName('codex'));
-    write(first, '#!/bin/sh\nexit 1');
-    layout.env.PATH = [path.dirname(first), layout.binDir].join(':');
-    assert.equal(buildInfo(ctx, 'codex').shadowedBy, first);
-    fs.unlinkSync(first);
-    fs.symlinkSync(launcher, first);
-    assert.equal(buildInfo(ctx, 'codex').shadowedBy, null);
-    assert.deepEqual(buildInfo(ctx, 'codex').conflicts, []);
-  },
-);
+test('PATH inspection distinguishes a competing command from a symlink to the launcher', skipOnWindows, t => {
+  const ctx = fixture(t);
+  const { layout, platform } = ctx;
+  const first = path.join(layout.home, 'external', 'codex');
+  const launcher = layout.managedBin('codex');
+  platform.shims.writeToolLauncher(adapterByName('codex'));
+  write(first, '#!/bin/sh\nexit 1');
+  layout.env.PATH = [path.dirname(first), layout.binDir].join(':');
+  assert.equal(buildInfo(ctx, 'codex').shadowedBy, first);
+  fs.unlinkSync(first);
+  fs.symlinkSync(launcher, first);
+  assert.equal(buildInfo(ctx, 'codex').shadowedBy, null);
+  assert.deepEqual(buildInfo(ctx, 'codex').conflicts, []);
+});
 
 test('deferred npm reinstall keeps Claude opted out until it completes', async t => {
   const { ctx, state } = npmFixture(t, 'claude');
@@ -471,7 +482,7 @@ test('deferred npm reinstall keeps Claude opted out until it completes', async t
   assert.equal(state.tools.claude.management, 'disabled');
 });
 
-test('ensurePath reports dangling profile symlinks clearly', { skip: process.platform === 'win32' }, t => {
+test('ensurePath reports dangling profile symlinks clearly', skipOnWindows, t => {
   const ctx = fixture(t, 'linux', { SHELL: '/bin/bash' });
   const { layout } = ctx;
   const rc = path.join(layout.home, '.bashrc');
@@ -540,22 +551,18 @@ test('preview and execution reject launcher conflicts before the first download'
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test(
-  'missing recorded vendor targets can be unbound without touching other files',
-  { skip: process.platform === 'win32' },
-  t => {
-    const ctx = fixture(t);
-    const { layout } = ctx;
-    const target = layout.vendorAgyCandidates()[0];
-    const state = loadState(layout);
-    state.tools.agy = { management: 'managed', boundTarget: target };
-    saveState(layout, state);
-    fs.symlinkSync(target, layout.managedBin('agy'));
-    assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
-  },
-);
+test('missing recorded vendor targets can be unbound without touching other files', skipOnWindows, t => {
+  const ctx = fixture(t);
+  const { layout } = ctx;
+  const target = layout.vendorAgyCandidates()[0];
+  const state = loadState(layout);
+  state.tools.agy = { management: 'managed', boundTarget: target };
+  saveState(layout, state);
+  fs.symlinkSync(target, layout.managedBin('agy'));
+  assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
+});
 
-test('native symlinks pointing elsewhere are preserved', { skip: process.platform === 'win32' }, async t => {
+test('native symlinks pointing elsewhere are preserved', skipOnWindows, async t => {
   const ctx = fixture(t, 'linux');
   const { layout } = ctx;
   const state = loadState(layout);
@@ -573,45 +580,41 @@ test('native symlinks pointing elsewhere are preserved', { skip: process.platfor
   assert.equal(loadState(layout).tools.agy, undefined);
 });
 
-test(
-  'a missing native target can be rebound or removed without blocking other updates',
-  { skip: process.platform === 'win32' },
-  async t => {
-    const ctx = fixture(t, 'linux');
-    const { layout } = ctx;
-    const state = loadState(layout);
-    const vendor = path.join(layout.home, 'agy');
-    const entry = layout.managedBin('agy');
-    const install = () => runInstallers(ctx, state, [adapterByName('agy')], {});
-    write(vendor, '#!/bin/sh\necho 1.0.0\n');
-    assert.equal((await install())[0].ok, true);
-    assert.equal(loadState(layout).tools.agy.boundTarget, vendor);
-    fs.unlinkSync(vendor);
-    state.tools.codex = { management: 'managed' };
-    saveState(layout, state);
-    t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
-    for (const names of [[], ['codex']]) {
-      const result = await updateTools(ctx, names, {});
-      assert.deepEqual(
-        result.results.map(r => r.tool),
-        ['codex'],
-      );
-      assert.equal(fs.readlinkSync(entry), vendor);
-    }
-    const next = layout.vendorAgyCandidates()[0];
-    write(next, '#!/bin/sh\necho 1.0.1\n');
-    await updateTools(ctx, [], {});
-    assert.equal(fs.readlinkSync(entry), next);
-    assert.equal(loadState(layout).tools.agy.boundTarget, next);
-    assert.equal(loadState(layout).tools.agy.version, null);
-    assert.equal(buildInfo(ctx, 'agy', { state: loadState(layout) }).version, null);
-    fs.unlinkSync(next);
-    assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
-    assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);
-  },
-);
+test('a missing native target can be rebound or removed without blocking other updates', skipOnWindows, async t => {
+  const ctx = fixture(t, 'linux');
+  const { layout } = ctx;
+  const state = loadState(layout);
+  const vendor = path.join(layout.home, 'agy');
+  const entry = layout.managedBin('agy');
+  const install = () => runInstallers(ctx, state, [adapterByName('agy')], {});
+  write(vendor, '#!/bin/sh\necho 1.0.0\n');
+  assert.equal((await install())[0].ok, true);
+  assert.equal(loadState(layout).tools.agy.boundTarget, vendor);
+  fs.unlinkSync(vendor);
+  state.tools.codex = { management: 'managed' };
+  saveState(layout, state);
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 404 }));
+  for (const names of [[], ['codex']]) {
+    const result = await updateTools(ctx, names, {});
+    assert.deepEqual(
+      result.results.map(r => r.tool),
+      ['codex'],
+    );
+    assert.equal(fs.readlinkSync(entry), vendor);
+  }
+  const next = layout.vendorAgyCandidates()[0];
+  write(next, '#!/bin/sh\necho 1.0.1\n');
+  await updateTools(ctx, [], {});
+  assert.equal(fs.readlinkSync(entry), next);
+  assert.equal(loadState(layout).tools.agy.boundTarget, next);
+  assert.equal(loadState(layout).tools.agy.version, null);
+  assert.equal(buildInfo(ctx, 'agy', { state: loadState(layout) }).version, null);
+  fs.unlinkSync(next);
+  assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
+  assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);
+});
 
-test('native discovery ignores aliases of the managed launcher', { skip: process.platform === 'win32' }, async t => {
+test('native discovery ignores aliases of the managed launcher', skipOnWindows, async t => {
   const ctx = fixture(t, 'linux');
   const { layout } = ctx;
   const vendor = path.join(layout.home, 'agy');
@@ -628,15 +631,14 @@ test('native discovery ignores aliases of the managed launcher', { skip: process
   assert.equal(buildInfo(ctx, 'agy', { state }).program, vendor);
 });
 
-test('native bindings survive PATH changes and a failed refresh can still be removed', async t => {
+test('native bindings survive PATH changes and a failed refresh can still be removed', skipOnWindows, async t => {
   const ctx = fixture(t, 'linux');
   const { layout } = ctx;
-  const name = process.platform === 'win32' ? 'agy.cmd' : 'agy';
+  const name = 'agy';
   const old = path.join(layout.home, name);
   const next = path.join(layout.home, 'other', name);
   const entries = layout.managedBinVariants('agy');
-  const read = () =>
-    entries.map(file => (process.platform === 'win32' ? fs.readFileSync(file, 'utf8') : fs.readlinkSync(file)));
+  const read = () => entries.map(file => fs.readlinkSync(file));
   const check = t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0' }));
   write(old, 'old');
   const install = () => runInstallers(ctx, loadState(layout), [adapterByName('agy')], {});

@@ -26,10 +26,10 @@ import { ADAPTERS, adapterByName } from '../dist/adapters/index.js';
 import { createPlatform } from '../dist/platform/index.js';
 import { matchesWindowsProcessPath } from '../dist/platform/win32.js';
 import { cleanupStaging, createContext, deployAll, ensureUpdateTask, removeTool } from '../dist/services.js';
+import { skipOnWindows, skipUnlessLinux, skipUnlessWindows } from './support.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const cli = path.join(root, 'dist', 'cli.js');
-const linux = process.platform === 'linux';
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agents test '));
@@ -120,7 +120,7 @@ test('list and info use the requested vendor directories without writing files',
 
 test(
   'Windows npm upgrades work twice in paths with spaces and leave no cache in the prefix',
-  { skip: process.platform !== 'win32' },
+  skipUnlessWindows,
   async t => {
     const { home, env, write } = fixture(t);
     const ctx = createContext({ home, env });
@@ -194,7 +194,7 @@ test('removal respects the fixed installation root', t => {
   assert.equal(fs.readFileSync(path.join(custom, 'bin', 'codex.cmd'), 'utf8'), 'keep');
 });
 
-test('Windows process checks exclude the PowerShell query itself', { skip: process.platform !== 'win32' }, t => {
+test('Windows process checks exclude the PowerShell query itself', skipUnlessWindows, t => {
   const { home, env } = fixture(t);
   const ctx = createContext({ home, env: { ...env, PATH: process.env.PATH } });
   assert.deepEqual(ctx.platform.processes.findUsingPath(ctx.layout.appDir('codex')), []);
@@ -743,18 +743,41 @@ test('httpRequest strips Authorization header across cross-origin redirects', as
   }
 });
 
-test(
-  'win32 findUsingPath does not false-match sibling prefix directories',
-  { skip: process.platform !== 'win32' },
-  async t => {
-    const { home, env } = fixture(t);
-    const layout = createLayout({ home, env: { ...env, PATH: process.env.PATH }, platform: 'win32' });
-    const platform = createPlatform(layout);
-    const dirA = path.join(home, 'apps', 'pi');
-    const dirB = path.join(home, 'apps', 'pi-extra');
-    fs.mkdirSync(dirA, { recursive: true });
-    fs.mkdirSync(dirB, { recursive: true });
-    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', path.join(dirB, 'worker.js')], {
+test('win32 findUsingPath does not false-match sibling prefix directories', skipUnlessWindows, async t => {
+  const { home, env } = fixture(t);
+  const layout = createLayout({ home, env: { ...env, PATH: process.env.PATH }, platform: 'win32' });
+  const platform = createPlatform(layout);
+  const dirA = path.join(home, 'apps', 'pi');
+  const dirB = path.join(home, 'apps', 'pi-extra');
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', path.join(dirB, 'worker.js')], {
+    stdio: 'ignore',
+  });
+  t.after(() => {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      /* already exited */
+    }
+  });
+  await new Promise(r => setTimeout(r, 150));
+  assert.deepEqual(platform.processes.findUsingPath(dirA), []);
+  const hitsB = platform.processes.findUsingPath(dirB);
+  assert.ok(
+    hitsB.some(h => h.pid === child.pid),
+    'expected worker in dirB to be detected',
+  );
+});
+
+test('win32 findUsingPath detects Chinese, accented, and apostrophe paths', skipUnlessWindows, async t => {
+  const { home, env } = fixture(t);
+  const layout = createLayout({ home, env: { ...env, PATH: process.env.PATH }, platform: 'win32' });
+  const platform = createPlatform(layout);
+  for (const label of ['中文目录', 'Résumé', "O'Brien"]) {
+    const targetDir = path.join(home, 'apps', label);
+    fs.mkdirSync(targetDir, { recursive: true });
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', path.join(targetDir, 'worker.js')], {
       stdio: 'ignore',
     });
     t.after(() => {
@@ -765,67 +788,32 @@ test(
       }
     });
     await new Promise(r => setTimeout(r, 150));
-    assert.deepEqual(platform.processes.findUsingPath(dirA), []);
-    const hitsB = platform.processes.findUsingPath(dirB);
+    const hits = platform.processes.findUsingPath(targetDir);
     assert.ok(
-      hitsB.some(h => h.pid === child.pid),
-      'expected worker in dirB to be detected',
+      hits.some(h => h.pid === child.pid),
+      `expected worker in ${label} to be detected`,
     );
-  },
-);
-
-test(
-  'win32 findUsingPath detects Chinese, accented, and apostrophe paths',
-  { skip: process.platform !== 'win32' },
-  async t => {
-    const { home, env } = fixture(t);
-    const layout = createLayout({ home, env: { ...env, PATH: process.env.PATH }, platform: 'win32' });
-    const platform = createPlatform(layout);
-    for (const label of ['中文目录', 'Résumé', "O'Brien"]) {
-      const targetDir = path.join(home, 'apps', label);
-      fs.mkdirSync(targetDir, { recursive: true });
-      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', path.join(targetDir, 'worker.js')], {
-        stdio: 'ignore',
-      });
-      t.after(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          /* already exited */
-        }
-      });
-      await new Promise(r => setTimeout(r, 150));
-      const hits = platform.processes.findUsingPath(targetDir);
-      assert.ok(
-        hits.some(h => h.pid === child.pid),
-        `expected worker in ${label} to be detected`,
-      );
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* already exited */
-      }
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      /* already exited */
     }
-  },
-);
+  }
+});
 
-test(
-  'darwin launchd plist escapes XML and falls back safely when launchctl is missing',
-  { skip: process.platform === 'win32' },
-  t => {
-    const { home, env } = fixture(t);
-    const layout = createLayout({ home, env: { ...env, PATH: path.join(home, 'empty') }, platform: 'darwin' });
-    const darwin = createPlatform(layout);
-    const res = darwin.scheduler.register(12);
-    assert.equal(res.ok, false);
-    const plist = path.join(layout.launchAgentsDir(), 'com.agx.update.plist');
-    assert.ok(fs.existsSync(plist));
-    const body = fs.readFileSync(plist, 'utf8');
-    assert.match(body, /<integer>43200<\/integer>/);
-    assert.match(body, /com\.agx\.update/);
-    assert.doesNotMatch(body, /StandardOutPath|StandardErrorPath|launchd\.out\.log|launchd\.err\.log/);
-  },
-);
+test('darwin launchd plist escapes XML and falls back safely when launchctl is missing', skipOnWindows, t => {
+  const { home, env } = fixture(t);
+  const layout = createLayout({ home, env: { ...env, PATH: path.join(home, 'empty') }, platform: 'darwin' });
+  const darwin = createPlatform(layout);
+  const res = darwin.scheduler.register(12);
+  assert.equal(res.ok, false);
+  const plist = path.join(layout.launchAgentsDir(), 'com.agx.update.plist');
+  assert.ok(fs.existsSync(plist));
+  const body = fs.readFileSync(plist, 'utf8');
+  assert.match(body, /<integer>43200<\/integer>/);
+  assert.match(body, /com\.agx\.update/);
+  assert.doesNotMatch(body, /StandardOutPath|StandardErrorPath|launchd\.out\.log|launchd\.err\.log/);
+});
 
 test('POSIX scheduled update keeps the agx bin first and marks scheduled runs', t => {
   const { home, env } = fixture(t);
@@ -857,7 +845,7 @@ test('scheduled updates skip a busy lock and record the deferral', async t => {
   }
 });
 
-test('failed install does not modify shell profiles', { skip: process.platform === 'win32' }, t => {
+test('failed install does not modify shell profiles', skipOnWindows, t => {
   const { home, env } = fixture(t);
   const res = spawnSync(process.execPath, [cli, 'install', 'codex'], {
     cwd: home,
@@ -871,32 +859,28 @@ test('failed install does not modify shell profiles', { skip: process.platform =
   }
 });
 
-test(
-  'successful install repairs the PATH block after a vendor profile line',
-  { skip: process.platform === 'win32' },
-  t => {
-    const { home, env } = fixture(t);
-    const zshEnv = { ...env, SHELL: '/bin/zsh' };
-    const layout = createLayout({ home, env: zshEnv });
-    const ctx = createContext({ layout });
-    ctx.platform.profile.ensurePath();
-    const profile = path.join(home, '.zshrc');
-    fs.appendFileSync(profile, '\n# Added by vendor\nexport PATH="$HOME/.local/bin:$PATH"\n');
-    const vendor = path.join(home, '.local', 'bin', 'agy');
-    fs.mkdirSync(path.dirname(vendor), { recursive: true });
-    fs.writeFileSync(vendor, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
-    const res = spawnSync(process.execPath, [cli, 'install', 'agy'], {
-      cwd: home,
-      encoding: 'utf8',
-      timeout: 20_000,
-      env: zshEnv,
-    });
-    assert.equal(res.status, 0, res.stderr + res.stdout);
-    const content = fs.readFileSync(profile, 'utf8');
-    assert.ok(content.indexOf('# Added by vendor') < content.indexOf('# >>> agx PATH >>>'));
-    assert.ok(content.endsWith('# <<< agx PATH <<<\n'));
-  },
-);
+test('successful install repairs the PATH block after a vendor profile line', skipOnWindows, t => {
+  const { home, env } = fixture(t);
+  const zshEnv = { ...env, SHELL: '/bin/zsh' };
+  const layout = createLayout({ home, env: zshEnv });
+  const ctx = createContext({ layout });
+  ctx.platform.profile.ensurePath();
+  const profile = path.join(home, '.zshrc');
+  fs.appendFileSync(profile, '\n# Added by vendor\nexport PATH="$HOME/.local/bin:$PATH"\n');
+  const vendor = path.join(home, '.local', 'bin', 'agy');
+  fs.mkdirSync(path.dirname(vendor), { recursive: true });
+  fs.writeFileSync(vendor, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+  const res = spawnSync(process.execPath, [cli, 'install', 'agy'], {
+    cwd: home,
+    encoding: 'utf8',
+    timeout: 20_000,
+    env: zshEnv,
+  });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const content = fs.readFileSync(profile, 'utf8');
+  assert.ok(content.indexOf('# Added by vendor') < content.indexOf('# >>> agx PATH >>>'));
+  assert.ok(content.endsWith('# <<< agx PATH <<<\n'));
+});
 
 test('deployAll dry-run probes concurrently without creating managed directories', t => {
   const { home, env } = fixture(t);
@@ -954,7 +938,7 @@ test('all platforms use the same fixed root regardless of the environment', t =>
   }
 });
 
-test('inspection and updates never launch or bind unmanaged binaries', { skip: !linux }, t => {
+test('inspection and updates never launch or bind unmanaged binaries', skipUnlessLinux, t => {
   const { home, run, json, write } = fixture(t);
   for (const tool of ['claude', 'agy']) {
     write(path.join(home, '.local', 'bin', tool), '#!/bin/sh\necho unexpected > "$HOME/ran"\n');
@@ -967,7 +951,7 @@ test('inspection and updates never launch or bind unmanaged binaries', { skip: !
   assert.equal(fs.existsSync(path.join(home, '.agx')), false);
 });
 
-test('a failed crontab read never overwrites existing jobs', { skip: !linux }, t => {
+test('a failed crontab read never overwrites existing jobs', skipUnlessLinux, t => {
   const { home, env, write } = fixture(t);
   write(path.join(home, 'crontab'), '#!/bin/sh\nif [ "$1" = "-l" ]; then exit 1; fi\necho bad > "$HOME/written"\n');
   const ctx = createContext({ home, env });

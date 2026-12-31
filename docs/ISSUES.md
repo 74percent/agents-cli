@@ -23,7 +23,9 @@ copies. A working managed launcher must report the expected version first.
 - apt packages on Ubuntu/Debian are identified with `dpkg-query -S` and
   removed with `apt-get remove -y` (using non-interactive sudo when not root).
 - winget packages on Windows are removed with `winget uninstall --id <id>
-  --exact`.
+  --exact`. If winget reports a portable package as modified (for example after
+  the tool self-updated), agx retries once with `--force` after the managed
+  launcher verifies.
 - Recognized Pi, standalone OpenCode and Claude native layouts are removed
   only after their files are verified.
 - Unknown layouts and unverified copies stay in place and are reported.

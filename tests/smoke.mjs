@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { createInitialState } from '../dist/core/state.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,13 +6,13 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createInitialState } from '../dist/core/state.js';
+import { onLinux } from './support.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
 const cli = path.join(projectRoot, 'dist', 'cli.js');
 const node = process.execPath;
-
-const linux = process.platform === 'linux';
 
 let passed = 0;
 let failed = 0;
@@ -31,7 +30,7 @@ async function test(name, fn) {
 }
 
 async function linuxTest(name, fn) {
-  if (!linux) {
+  if (!onLinux) {
     console.log(`SKIP ${name} (Linux only)`);
     return;
   }

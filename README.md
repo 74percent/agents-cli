@@ -119,13 +119,14 @@ Updates never migrate external installations.
 | `agx info <tool> [--json]` | Locate the launcher, executable, settings, sessions, and logs |
 | `agx doctor [--json]` | Run managed launchers locally and check PATH, schedule and locks |
 | `agx init [--no-schedule]` | Set up agx, enabled tools, PATH and updates |
-| `agx install <tool>` | Install, repair, or re-enable one tool |
+| `agx install <tool>` | Install, repair, or re-enable one tool and ensure PATH |
 | `agx update [tool]` | Check one managed tool or all managed tools |
 | `agx remove <tool>` | Uninstall one managed tool and keep user data |
 
 Add `--dry-run` to `init`, `install`, `update`, or `remove` to preview changes.
 Previews may query release services. They skip installation and scheduling.
 `agx init --no-schedule` leaves any existing schedule in place.
+`agx install <tool>` also ensures `~/.agx/bin` is configured on PATH.
 
 Use `agx --help` for syntax and `agx --version` for the manager version.
 Exit codes are `0` for success, `1` for operational errors, and `2` for invalid

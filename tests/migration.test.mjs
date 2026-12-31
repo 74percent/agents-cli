@@ -10,6 +10,7 @@ import { adapterByName } from '../dist/adapters/index.js';
 
 import { createContext, migrateInstallations, runInstallers } from '../dist/services.js';
 import { loadState } from '../dist/core/state.js';
+import { onWindows, provideHostExecutable, skipUnlessPosix } from './support.mjs';
 
 function write(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -21,8 +22,8 @@ function fixture(t, tool = 'codex', platform = process.platform) {
   const prefix = path.join(home, 'old npm');
   const bin = path.join(home, 'bin');
   fs.mkdirSync(bin, { recursive: true });
-  if (process.platform === 'win32') {
-    fs.symlinkSync(process.execPath, path.join(bin, 'node.exe'));
+  if (onWindows) {
+    provideHostExecutable(process.execPath, path.join(bin, 'node.exe'));
   } else {
     fs.symlinkSync(process.execPath, path.join(bin, 'node'));
     for (const name of ['npm', 'npx']) {
@@ -37,9 +38,7 @@ function fixture(t, tool = 'codex', platform = process.platform) {
   }
   const env = {
     ...process.env,
-    PATH: [bin, ...(process.platform === 'win32' ? [process.env.PATH || ''] : ['/usr/bin', '/bin'])].join(
-      path.delimiter,
-    ),
+    PATH: [bin, ...(onWindows ? [process.env.PATH || ''] : ['/usr/bin', '/bin'])].join(path.delimiter),
     PI_CODING_AGENT_DIR: path.join(home, '.pi', 'agent'),
     HOME: home,
     USERPROFILE: home,
@@ -90,7 +89,7 @@ function installGlobal(env, prefix, pkg, commands) {
   write(path.join(src, 'index.js'), '#!/usr/bin/env node\nconsole.log("1.0.0")');
   const npm = (...args) => {
     const child = spawn.sync(
-      process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      onWindows ? 'npm.cmd' : 'npm',
       [...args, '--offline', '--ignore-scripts', '--no-fund', '--no-audit'],
       { env, cwd: src, encoding: 'utf8' },
     );
@@ -98,22 +97,19 @@ function installGlobal(env, prefix, pkg, commands) {
   };
   npm('pack');
   npm('install', '--global', '--prefix', prefix, './' + pkg.replace(/^@/, '').replace('/', '-') + '-1.0.0.tgz');
-  return path.join(prefix, process.platform === 'win32' ? '' : 'lib', 'node_modules', pkg);
+  return path.join(prefix, onWindows ? '' : 'lib', 'node_modules', pkg);
 }
 
-test(
-  'existing npm copies are upgraded with npm when outdated and skipped when current',
-  { skip: process.platform === 'win32' },
-  t => {
-    const f = fixture(t, 'codex', 'linux');
-    const { home, layout, env, migrate, pkg, prefix, bin } = f;
-    const old = installGlobal(env, prefix, pkg, ['codex']);
-    const log = path.join(home, 'npm.log');
-    const failFlag = path.join(home, 'npm-fail');
-    fs.unlinkSync(path.join(bin, 'npm'));
-    write(
-      path.join(bin, 'npm'),
-      `#!/bin/sh
+test('existing npm copies are upgraded with npm when outdated and skipped when current', skipUnlessPosix, t => {
+  const f = fixture(t, 'codex', 'linux');
+  const { home, layout, env, migrate, pkg, prefix, bin } = f;
+  const old = installGlobal(env, prefix, pkg, ['codex']);
+  const log = path.join(home, 'npm.log');
+  const failFlag = path.join(home, 'npm-fail');
+  fs.unlinkSync(path.join(bin, 'npm'));
+  write(
+    path.join(bin, 'npm'),
+    `#!/bin/sh
 if [ "$1" = "prefix" ]; then printf '%s\\n' "$npm_config_prefix"; exit 0; fi
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 if [ -f ${JSON.stringify(failFlag)} ]; then echo "npm upgrade failed" >&2; exit 1; fi
@@ -126,38 +122,37 @@ version="\${last##*@}"
 node -e "const fs=require('fs');const p=process.argv[1]+'/lib/node_modules/@openai/codex/package.json';const d=JSON.parse(fs.readFileSync(p));d.version=process.argv[2];fs.writeFileSync(p,JSON.stringify(d));" "$prefix" "$version"
 exit 0
 `,
-    );
-    const dry = migrate({ dryRun: true });
-    assert.match(dry.detail, /Would upgrade global @openai\/codex at/);
-    assert.equal(fs.existsSync(log), false);
-    write(failFlag, 'yes');
-    const failed = migrate();
-    assert.equal(failed.migrationPending, true);
-    assert.match(failed.detail, /Migration failed for global @openai\/codex/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(old, 'package.json'), 'utf8')).version, '1.0.0');
-    fs.unlinkSync(failFlag);
-    const result = migrate();
-    assert.match(result.detail, /Upgraded global @openai\/codex/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(old, 'package.json'), 'utf8')).version, '2.0.0');
-    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').length;
-    const skipped = migrate();
-    assert.equal(skipped.migrationPending, undefined);
-    assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, calls);
-    assert.ok(fs.existsSync(old));
+  );
+  const dry = migrate({ dryRun: true });
+  assert.match(dry.detail, /Would upgrade global @openai\/codex at/);
+  assert.equal(fs.existsSync(log), false);
+  write(failFlag, 'yes');
+  const failed = migrate();
+  assert.equal(failed.migrationPending, true);
+  assert.match(failed.detail, /Migration failed for global @openai\/codex/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(old, 'package.json'), 'utf8')).version, '1.0.0');
+  fs.unlinkSync(failFlag);
+  const result = migrate();
+  assert.match(result.detail, /Upgraded global @openai\/codex/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(old, 'package.json'), 'utf8')).version, '2.0.0');
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').length;
+  const skipped = migrate();
+  assert.equal(skipped.migrationPending, undefined);
+  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, calls);
+  assert.ok(fs.existsSync(old));
 
-    const external = fs.mkdtempSync(path.join(os.tmpdir(), 'agx external npm '));
-    t.after(() => fs.rmSync(external, { recursive: true, force: true }));
-    const extDir = path.join(external, 'lib', 'node_modules', ...pkg.split('/'));
-    write(path.join(extDir, 'package.json'), { name: pkg, version: '1.0.0', bin: { codex: 'index.js' } });
-    write(path.join(extDir, 'index.js'), 'old');
-    fs.mkdirSync(path.join(external, 'bin'), { recursive: true });
-    fs.symlinkSync(path.join(extDir, 'index.js'), path.join(external, 'bin', 'codex'));
-    layout.env.PATH = [path.join(external, 'bin'), layout.env.PATH].join(path.delimiter);
-    const externalUpgrade = migrate();
-    assert.match(externalUpgrade.detail, /Upgraded global @openai\/codex at/);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8')).version, '2.0.0');
-  },
-);
+  const external = fs.mkdtempSync(path.join(os.tmpdir(), 'agx external npm '));
+  t.after(() => fs.rmSync(external, { recursive: true, force: true }));
+  const extDir = path.join(external, 'lib', 'node_modules', ...pkg.split('/'));
+  write(path.join(extDir, 'package.json'), { name: pkg, version: '1.0.0', bin: { codex: 'index.js' } });
+  write(path.join(extDir, 'index.js'), 'old');
+  fs.mkdirSync(path.join(external, 'bin'), { recursive: true });
+  fs.symlinkSync(path.join(extDir, 'index.js'), path.join(external, 'bin', 'codex'));
+  layout.env.PATH = [path.join(external, 'bin'), layout.env.PATH].join(path.delimiter);
+  const externalUpgrade = migrate();
+  assert.match(externalUpgrade.detail, /Upgraded global @openai\/codex at/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8')).version, '2.0.0');
+});
 
 test('Pi migration validates releases and never removes adjacent user data', t => {
   const { layout, migrate, pkg, ctx, home } = fixture(t, 'pi');
@@ -178,7 +173,7 @@ test('Pi migration validates releases and never removes adjacent user data', t =
   write(path.join(release, 'node_modules', pkg, 'cli.js'), 'fixture');
   write(path.join(release, 'metadata.json'), { version: '1.0.0' });
   write(path.join(release, 'package.json'), { dependencies: { [pkg]: '1.0.0' } });
-  const win = process.platform === 'win32';
+  const win = onWindows;
   const files = win ? ['pi', 'pi.cmd', 'pi.ps1', 'pi-launcher.js'] : ['pi'];
   for (const file of files)
     write(path.join(base, 'bin', file), 'pi-launcher.js PI_MANAGED_INSTALL_ROOT current-version');
@@ -245,7 +240,7 @@ test('Pi migration validates releases and never removes adjacent user data', t =
 
 test('standalone OpenCode is only removed after comparing the installed binary', t => {
   const { layout, home, migrate, pkg, ctx } = fixture(t, 'opencode');
-  const win = process.platform === 'win32';
+  const win = onWindows;
   const old = path.join(home, '.opencode', 'bin', win ? 'opencode.exe' : 'opencode');
   const alias = path.join(path.dirname(old), win ? 'opencode2.cmd' : 'opencode2');
   write(alias, win ? '@echo off\r\n"%~dp0opencode.exe" %*' : '#!/bin/sh\nexec "$(dirname "$0")/opencode" "$@"');
@@ -308,16 +303,13 @@ case "$1" in
 esac
 `,
   );
-  f.layout.env.PATH = [
-    f.layout.binDir,
-    brewBinDir,
-    f.bin,
-    ...(process.platform === 'win32' ? [] : ['/usr/bin', '/bin']),
-  ].join(path.delimiter);
+  f.layout.env.PATH = [f.layout.binDir, brewBinDir, f.bin, ...(onWindows ? [] : ['/usr/bin', '/bin'])].join(
+    path.delimiter,
+  );
   return { ...f, brew, brewPrefix, log, failFlag, real, brewBin: path.join(brewBinDir, tool) };
 }
 
-test('Homebrew casks and formulae are uninstalled only through brew after verification', t => {
+test('Homebrew casks and formulae are uninstalled only through brew after verification', skipUnlessPosix, t => {
   for (const [kind, packageName] of [
     ['cask', 'codex'],
     ['formula', 'opencode'],
@@ -344,7 +336,7 @@ test('Homebrew casks and formulae are uninstalled only through brew after verifi
   }
 });
 
-test('agy migrates off a Homebrew cask to the vendor installer before cleanup', async t => {
+test('agy migrates off a Homebrew cask to the vendor installer before cleanup', skipUnlessPosix, async t => {
   const f = brewFixture(t, 'agy', 'cask', 'antigravity-cli');
   const { ctx, layout, home, log, real, brewBin } = f;
   const installer = path.join(home, 'install-agy.sh');
@@ -387,7 +379,7 @@ test('Pi trees outside home are retained without a retry', t => {
 
 test(
   'Claude native installer layout is removed after verification and unknown layouts stay intact',
-  { skip: process.platform === 'win32' },
+  skipUnlessPosix,
   t => {
     const { layout, migrate } = fixture(t, 'claude', 'darwin');
     const versions = layout.claudeVersionsDir();
@@ -414,104 +406,105 @@ test(
   },
 );
 
-test(
-  'apt packages are identified with dpkg and removed with apt after verification',
-  { skip: process.platform === 'win32' },
-  t => {
-    const f = fixture(t, 'codex', 'linux');
-    const { home, layout, migrate, bin } = f;
-    const pkgBinDir = path.join(home, 'usr', 'bin');
-    const pkgBin = path.join(pkgBinDir, 'codex');
-    write(pkgBin, '#!/bin/sh\necho 1.0.0\n');
-    const log = path.join(home, 'apt.log');
-    const failFlag = path.join(home, 'apt-fail');
-    write(
-      path.join(bin, 'dpkg-query'),
-      `#!/bin/sh
+test('apt packages are identified with dpkg and removed with apt after verification', skipUnlessPosix, t => {
+  const f = fixture(t, 'codex', 'linux');
+  const { home, layout, migrate, bin } = f;
+  const pkgBinDir = path.join(home, 'usr', 'bin');
+  const pkgBin = path.join(pkgBinDir, 'codex');
+  write(pkgBin, '#!/bin/sh\necho 1.0.0\n');
+  const log = path.join(home, 'apt.log');
+  const failFlag = path.join(home, 'apt-fail');
+  write(
+    path.join(bin, 'dpkg-query'),
+    `#!/bin/sh
 if [ "$1" = "-S" ] && [ "$2" = ${JSON.stringify(fs.realpathSync(pkgBin))} ]; then
   printf 'codex-fixture: %s\n' "$2"
   exit 0
 fi
 exit 1
 `,
-    );
-    write(
-      path.join(bin, 'sudo'),
-      `#!/bin/sh
+  );
+  write(
+    path.join(bin, 'sudo'),
+    `#!/bin/sh
 [ "$1" = "-n" ] || exit 1
 shift
 exec "$@"
 `,
-    );
-    write(
-      path.join(bin, 'apt-get'),
-      `#!/bin/sh
+  );
+  write(
+    path.join(bin, 'apt-get'),
+    `#!/bin/sh
 printf '%s\n' "$*" >> ${JSON.stringify(log)}
 if [ -f ${JSON.stringify(failFlag)} ]; then echo "apt failed" >&2; exit 1; fi
 rm -f ${JSON.stringify(pkgBin)}
 exit 0
 `,
-    );
-    layout.env.PATH = [pkgBinDir, bin, '/usr/bin', '/bin'].join(path.delimiter);
-    const okRuntime = { tool: 'codex', version: '2.0.0', runtime: 'OK', path: 'OK' };
-    assert.match(migrate({ dryRun: true }, { runtime: okRuntime }).detail, /Would uninstall apt package codex-fixture/);
-    assert.equal(fs.existsSync(log), false);
-    write(failFlag, 'yes');
-    const failed = migrate({}, { runtime: okRuntime });
-    assert.equal(failed.migrationPending, true);
-    assert.match(failed.detail, /Migration failed for apt package codex-fixture/);
-    assert.ok(fs.existsSync(pkgBin));
-    fs.unlinkSync(failFlag);
-    const result = migrate({}, { runtime: okRuntime });
-    assert.match(result.detail, /Removed apt package codex-fixture/);
-    assert.equal(fs.existsSync(pkgBin), false);
-    assert.match(fs.readFileSync(log, 'utf8'), /remove -y codex-fixture/);
-  },
-);
+  );
+  layout.env.PATH = [pkgBinDir, bin, '/usr/bin', '/bin'].join(path.delimiter);
+  const okRuntime = { tool: 'codex', version: '2.0.0', runtime: 'OK', path: 'OK' };
+  assert.match(migrate({ dryRun: true }, { runtime: okRuntime }).detail, /Would uninstall apt package codex-fixture/);
+  assert.equal(fs.existsSync(log), false);
+  write(failFlag, 'yes');
+  const failed = migrate({}, { runtime: okRuntime });
+  assert.equal(failed.migrationPending, true);
+  assert.match(failed.detail, /Migration failed for apt package codex-fixture/);
+  assert.ok(fs.existsSync(pkgBin));
+  fs.unlinkSync(failFlag);
+  const result = migrate({}, { runtime: okRuntime });
+  assert.match(result.detail, /Removed apt package codex-fixture/);
+  assert.equal(fs.existsSync(pkgBin), false);
+  assert.match(fs.readFileSync(log, 'utf8'), /remove -y codex-fixture/);
+});
 
-test(
-  'winget packages are identified from the winget package root and removed with winget',
-  { skip: process.platform === 'win32' },
-  t => {
-    const f = fixture(t, 'codex', 'win32');
-    const { home, layout, migrate, bin } = f;
-    const local = path.join(home, 'local');
-    layout.env.LOCALAPPDATA = local;
-    const pkgDir = path.join(local, 'Microsoft', 'WinGet', 'Packages', 'OpenAI.Codex_fixture');
-    const pkgBin = path.join(pkgDir, 'codex.exe');
-    write(pkgBin, '#!/bin/sh\necho 1.0.0\n');
-    const links = path.join(local, 'Microsoft', 'WinGet', 'Links');
-    fs.mkdirSync(links, { recursive: true });
-    const link = path.join(links, 'codex.exe');
-    fs.symlinkSync(pkgBin, link);
-    const log = path.join(home, 'winget.log');
-    const failFlag = path.join(home, 'winget-fail');
-    write(
-      path.join(bin, 'winget.exe'),
-      `#!/bin/sh
+test('winget packages are identified from the winget package root and removed with winget', skipUnlessPosix, t => {
+  const f = fixture(t, 'codex', 'win32');
+  const { home, layout, migrate, bin } = f;
+  const local = path.join(home, 'local');
+  layout.env.LOCALAPPDATA = local;
+  const pkgDir = path.join(local, 'Microsoft', 'WinGet', 'Packages', 'OpenAI.Codex_fixture');
+  const pkgBin = path.join(pkgDir, 'codex.exe');
+  write(pkgBin, '#!/bin/sh\necho 1.0.0\n');
+  const links = path.join(local, 'Microsoft', 'WinGet', 'Links');
+  fs.mkdirSync(links, { recursive: true });
+  const link = path.join(links, 'codex.exe');
+  fs.symlinkSync(pkgBin, link);
+  const log = path.join(home, 'winget.log');
+  const failFlag = path.join(home, 'winget-fail');
+  write(
+    path.join(bin, 'winget.exe'),
+    `#!/bin/sh
 printf '%s\n' "$*" >> ${JSON.stringify(log)}
 if [ -f ${JSON.stringify(failFlag)} ]; then echo "winget failed" >&2; exit 1; fi
 /bin/rm -rf ${JSON.stringify(pkgDir)} ${JSON.stringify(link)}
 exit 0
 `,
-    );
-    layout.env.PATH = [links, bin, '/usr/bin', '/bin'].join(';');
-    const okRuntime = { tool: 'codex', version: '2.0.0', runtime: 'OK', path: 'OK' };
-    assert.match(
-      migrate({ dryRun: true }, { runtime: okRuntime }).detail,
-      /Would uninstall winget package OpenAI.Codex/,
-    );
-    assert.equal(fs.existsSync(log), false);
-    write(failFlag, 'yes');
-    const failed = migrate({}, { runtime: okRuntime });
-    assert.equal(failed.migrationPending, true);
-    assert.match(failed.detail, /Migration failed for winget package OpenAI.Codex/);
-    assert.ok(fs.existsSync(pkgBin));
-    fs.unlinkSync(failFlag);
-    const result = migrate({}, { runtime: okRuntime });
-    assert.match(result.detail, /Removed winget package OpenAI.Codex/);
-    assert.equal(fs.existsSync(pkgBin), false);
-    assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined);
-    assert.match(fs.readFileSync(log, 'utf8'), /uninstall --id OpenAI\.Codex --exact/);
-  },
-);
+  );
+  layout.env.PATH = [links, bin, '/usr/bin', '/bin'].join(';');
+  const okRuntime = { tool: 'codex', version: '2.0.0', runtime: 'OK', path: 'OK' };
+  // Windows app execution aliases can fail statSync with EACCES; lstat still finds them.
+  const wingetPath = path.join(bin, 'winget.exe');
+  const statSync = fs.statSync;
+  const statMock = t.mock.method(fs, 'statSync', (file, ...rest) => {
+    if (file === wingetPath) {
+      const err = new Error('EACCES: permission denied');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return statSync(file, ...rest);
+  });
+  assert.match(migrate({ dryRun: true }, { runtime: okRuntime }).detail, /Would uninstall winget package OpenAI.Codex/);
+  statMock.mock.restore();
+  assert.equal(fs.existsSync(log), false);
+  write(failFlag, 'yes');
+  const failed = migrate({}, { runtime: okRuntime });
+  assert.equal(failed.migrationPending, true);
+  assert.match(failed.detail, /Migration failed for winget package OpenAI.Codex/);
+  assert.ok(fs.existsSync(pkgBin));
+  fs.unlinkSync(failFlag);
+  const result = migrate({}, { runtime: okRuntime });
+  assert.match(result.detail, /Removed winget package OpenAI.Codex/);
+  assert.equal(fs.existsSync(pkgBin), false);
+  assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined);
+  assert.match(fs.readFileSync(log, 'utf8'), /uninstall --id OpenAI\.Codex --exact/);
+});

@@ -277,7 +277,10 @@ export interface ToolAdapter {
   parseVerifyOutput: ((stdout: string) => VerifyParsedOutput) | null;
 }
 
+export type Progress = (message: string, received?: number, total?: number) => void;
+
 export interface InstallOptions {
+  progress?: Progress;
   dryRun?: boolean;
   scheduled?: boolean;
   noSchedule?: boolean;

@@ -8,6 +8,7 @@ import type {
   InstallOptions,
   PathEntry,
   PlatformDriver,
+  Progress,
   SchedulerResult,
   ToolActionResult,
   ToolAdapter,
@@ -46,7 +47,7 @@ import {
 } from './core/system.js';
 import { withLock } from './core/lock.js';
 import { createPlatform } from './platform/index.js';
-import { ADAPTERS, adapterByName, findConflictEntries } from './adapters/index.js';
+import { ADAPTERS, adapterByName, inspectCommandPath } from './adapters/index.js';
 import { providerById } from './providers.js';
 import { installOrUpdateNpm, uninstallManagedNpmPackage } from './installers/npm.js';
 import { installOrUpdateOfficialClaude } from './installers/claude.js';
@@ -269,15 +270,20 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
   ensureRootDirs(ctx.layout);
   cleanupStaging(ctx.layout);
   const results: ToolActionResult[] = [];
+  const { progress } = opts;
+  const report: Progress | undefined =
+    progress && ((message, ...bytes) => progress(`[${results.length + 1}/${adapters.length}] ${message}`, ...bytes));
   for (const adapter of adapters) {
+    report?.(`Checking ${adapter.title}`);
     // Publish a verified native version only after the launcher and state are both in place.
     const pending = adapter.kind === 'native' ? structuredClone(state) : state;
-    const result = await runInstaller(adapter, ctx, pending, opts);
+    const result = await runInstaller(adapter, ctx, pending, { ...opts, progress: report });
     if (adapter.kind === 'native' && result.ok) bindNative(ctx, pending, adapter, result);
     else saveState(ctx.layout, pending);
     state.tools[adapter.name] = pending.tools[adapter.name];
     results.push(result);
   }
+  progress?.('Configuring launchers');
   ensureLaunchers(
     ctx,
     state,
@@ -289,7 +295,13 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
 export async function deployAll(ctx: AppContext, state: AppState, opts: InstallOptions = {}) {
   const enabled = ADAPTERS.filter(a => !isToolDisabled(state.tools[a.name]));
   const results = await runInstallers(ctx, state, enabled, opts);
-  if (!opts.dryRun) ctx.platform.profile.ensurePath();
+  let pathChanged = false;
+  if (!opts.dryRun) {
+    opts.progress?.('Configuring PATH');
+    const previous = ctx.layout.env.PATH;
+    pathChanged = ctx.platform.profile.ensurePath() || previous !== ctx.layout.env.PATH;
+    if (!opts.noSchedule) opts.progress?.('Scheduling automatic updates');
+  }
   const task: SchedulerResult =
     opts.noSchedule || opts.dryRun
       ? {
@@ -300,7 +312,7 @@ export async function deployAll(ctx: AppContext, state: AppState, opts: InstallO
         }
       : ensureUpdateTask(ctx, state, { intervalHours: state.updateIntervalHours || UPDATE_INTERVAL_HOURS });
   if (opts.noSchedule && !opts.dryRun) saveState(ctx.layout, state);
-  return { results, task, state };
+  return { results, task, state, pathChanged };
 }
 
 export async function updateTools(ctx: AppContext, toolNames: string[] = [], opts: InstallOptions = {}) {
@@ -341,7 +353,8 @@ export async function updateTools(ctx: AppContext, toolNames: string[] = [], opt
       }
     }
   }
-  return { results: [...skipped, ...results], state };
+  const ordered = [...skipped, ...results].sort((a, b) => targets.indexOf(a.tool) - targets.indexOf(b.tool));
+  return { results: ordered, state };
 }
 
 export function removeTool(ctx: AppContext, toolName: string, { dryRun = false } = {}) {
@@ -477,10 +490,12 @@ export async function verifyOneTool(
   }
 }
 
-export async function verifyAllTools(ctx: AppContext, state: AppState): Promise<VerifyResult[]> {
+export async function verifyAllTools(ctx: AppContext, state: AppState, progress?: Progress): Promise<VerifyResult[]> {
   const results: VerifyResult[] = [];
-  for (const adapter of ADAPTERS) {
-    if (adapter.kind === 'native' || isToolDisabled(state.tools[adapter.name])) continue;
+  const targets = ADAPTERS.filter(a => a.kind !== 'native' && !isToolDisabled(state.tools[a.name]));
+  const provider = providerById(state.provider)?.title ?? state.provider;
+  for (const adapter of targets) {
+    progress?.(`[${results.length + 1}/${targets.length}] Checking ${provider} connectivity with ${adapter.title}`);
     const r = await verifyOneTool(adapter, ctx);
     results.push(r);
     state.tools[adapter.name] = {
@@ -540,13 +555,14 @@ export function buildInfo(ctx: AppContext, toolName: string, opts: { state?: Par
     program: status.program || adapter.fallbackProgram?.(layout) || null,
     installDir: adapter.installDir(layout),
     paths: adapter.describePaths(layout, opts.cwd || process.cwd()),
-    conflicts: findConflictEntries(adapter, layout, status.program),
+    ...inspectCommandPath(adapter, layout, status.program),
     login: adapter.loginNote || null,
     notes: adapter.notes(layout),
   };
 }
 
 export function renderInfo(info: NonNullable<ReturnType<typeof buildInfo>>): string {
+  const others = info.conflicts.filter(c => c.path !== info.shadowedBy);
   const lines = [
     info.name,
     `  Version        ${info.version || 'unknown'}`,
@@ -558,7 +574,8 @@ export function renderInfo(info: NonNullable<ReturnType<typeof buildInfo>>): str
     ...(info.installDir ? [`  Install dir    ${info.installDir}`] : []),
     ...(info.login ? [`  Login          ${info.login}`] : []),
     ...info.notes.map(n => `  Note           ${n}`),
-    ...(info.conflicts.length ? [`  PATH conflict  ${info.conflicts.map(c => c.path).join(', ')}`] : []),
+    ...(info.shadowedBy ? [`  PATH selects   ${info.shadowedBy} (bypasses the agx launcher)`] : []),
+    ...(others.length ? [`  PATH conflict  ${others.map(c => c.path).join(', ')}`] : []),
   ];
   const labelWidth = Math.max(...info.paths.map(e => e.label.length)) + 2;
   const cats = new Set(info.paths.map(e => e.category));
@@ -575,7 +592,7 @@ export function buildList(ctx: AppContext, opts: { state?: Partial<AppState>; pa
   const state = opts.state || { tools: {} };
   return ADAPTERS.map(adapter => {
     const st = inspectTool(layout, adapter, state.tools?.[adapter.name]);
-    const conflicts = findConflictEntries(adapter, layout, st.program);
+    const { conflicts, shadowedBy } = inspectCommandPath(adapter, layout, st.program);
     const ts = state.tools?.[adapter.name] || {};
     let status = 'Installed';
     if (!st.installed) status = 'Not installed';
@@ -583,7 +600,8 @@ export function buildList(ctx: AppContext, opts: { state?: Partial<AppState>; pa
     else if (!st.bound) status = 'Installed (unbound)';
     if (ts.management === 'removing') status = 'Removal pending';
     else if (isToolDisabled(ts)) status = st.installed ? 'Unbound' : 'Removed';
-    if (conflicts.length) status += ' (PATH conflict)';
+    if (shadowedBy) status += ' (launcher bypassed)';
+    else if (conflicts.length) status += ' (PATH conflict)';
     const lastResult =
       adapter.kind === 'native' && st.installed && !isToolDisabled(ts)
         ? 'Vendor updates'
@@ -600,6 +618,7 @@ export function buildList(ctx: AppContext, opts: { state?: Partial<AppState>; pa
       installed: st.installed,
       healthy: st.healthy,
       lastResult,
+      shadowedBy,
       conflicts: conflicts.map(c => c.path),
       ...(opts.paths
         ? {
@@ -661,7 +680,9 @@ export function buildDoctor(ctx: AppContext, state?: Partial<AppState> | null) {
       fs.existsSync(path.join(layout.lockDir, 'update.lock')),
     stagingCount: fs.existsSync(layout.stagingDir) ? fs.readdirSync(layout.stagingDir).length : 0,
     backupCount: fs.existsSync(layout.backupsDir) ? fs.readdirSync(layout.backupsDir).length : 0,
-    conflicts: tools.filter(t => t.conflicts.length > 0).map(t => ({ tool: t.tool, paths: t.conflicts })),
+    conflicts: tools
+      .filter(t => t.conflicts.length > 0)
+      .map(t => ({ tool: t.tool, paths: t.conflicts, shadowedBy: t.shadowedBy })),
   };
 }
 
@@ -679,6 +700,13 @@ export function renderDoctor(r: ReturnType<typeof buildDoctor>): string {
     `Staging items  ${r.stagingCount}`,
     `Backups        ${r.backupCount}`,
     `Log file       ${r.logFile}`,
-    ...(r.conflicts.length ? ['PATH conflicts:', ...r.conflicts.map(c => `  ${c.tool}: ${c.paths.join(', ')}`)] : []),
+    ...(r.conflicts.length
+      ? [
+          'PATH conflicts:',
+          ...r.conflicts.map(
+            c => `  ${c.tool}: ${c.paths.join(', ')}${c.shadowedBy ? ' (first entry bypasses the agx launcher)' : ''}`,
+          ),
+        ]
+      : []),
   ].join('\n');
 }

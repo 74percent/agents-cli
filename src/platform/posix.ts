@@ -9,8 +9,6 @@ import {
   ensureFileContent,
   findExecutable,
   isOwnedNativeSymlink,
-  pathEntries,
-  pathKey,
   shortOutput,
 } from '../core/system.js';
 
@@ -72,15 +70,33 @@ exec "$NODE" ${quotePosix(path.join(layout.libDir, 'cli.js'))} update --schedule
 function buildPathBlock(binDir: string, kind: 'posix' | 'fish'): string {
   if (kind === 'fish') {
     const q = JSON.stringify(binDir).replace(/\$/g, '\\$');
-    return `${PATH_MARKER_START}\nif not contains -- ${q} $PATH\n    set -gx PATH ${q} $PATH\nend\n${PATH_MARKER_END}\n`;
+    return `${PATH_MARKER_START}
+begin
+    set -l _agx_path ${q}
+    for _agx_dir in $PATH
+        if not contains -- "$_agx_dir" ${q} ${q}/
+            set -a _agx_path "$_agx_dir"
+        end
+    end
+    set -gx PATH $_agx_path
+end
+${PATH_MARKER_END}
+`;
   }
+  // Split on colons without word splitting or expanding wildcards in user paths.
   return `${PATH_MARKER_START}
 _agx_bin=${quotePosix(binDir)}
-case ":\${PATH-}:" in
-  *":$_agx_bin:"*) ;;
-  *) export PATH="$_agx_bin\${PATH:+:$PATH}" ;;
-esac
-unset _agx_bin
+_agx_path=$_agx_bin
+_agx_rest=\${PATH:+$PATH:}
+while [ -n "$_agx_rest" ]; do
+  _agx_dir=\${_agx_rest%%:*}
+  _agx_rest=\${_agx_rest#*:}
+  if [ "\${_agx_dir%/}" != "$_agx_bin" ]; then
+    _agx_path="$_agx_path:$_agx_dir"
+  fi
+done
+export PATH="$_agx_path"
+unset _agx_bin _agx_path _agx_rest _agx_dir
 ${PATH_MARKER_END}
 `;
 }
@@ -141,14 +157,18 @@ function updatePathBlock(content: string, block: string, file: string): string {
   const starts = [...content.matchAll(new RegExp(`^${PATH_MARKER_START}$`, 'gm'))];
   const ends = [...content.matchAll(new RegExp(`^${PATH_MARKER_END}$`, 'gm'))];
   const next = block.trimEnd().replace(/\n/g, eol);
-  if (!starts.length && !ends.length) {
-    const separator = !content ? '' : content.endsWith('\n') ? eol : eol + eol;
-    return content + separator + next + eol;
+  if (starts.length || ends.length) {
+    if (starts.length !== 1 || ends.length !== 1 || starts[0].index >= ends[0].index) {
+      throw new Error(`Ambiguous agx PATH markers in ${file}. Left intact.`);
+    }
+    const before = content.slice(0, starts[0].index);
+    const after = content.slice(ends[0].index + PATH_MARKER_END.length);
+    // A vendor installer may have appended another PATH export after our block.
+    if (!/^[ \t]*[^\s#]/m.test(after)) return before + next + after;
+    content = before + after.replace(/^\r?\n/, '');
   }
-  if (starts.length !== 1 || ends.length !== 1 || starts[0].index >= ends[0].index) {
-    throw new Error(`Ambiguous agx PATH markers in ${file}. Left intact.`);
-  }
-  return content.slice(0, starts[0].index) + next + content.slice(ends[0].index + PATH_MARKER_END.length);
+  const separator = !content ? '' : content.endsWith('\n') ? eol : eol + eol;
+  return content + separator + next + eol;
 }
 
 export function createPosixProfile(layout: AppLayout) {
@@ -173,11 +193,8 @@ export function createPosixProfile(layout: AppLayout) {
         fs.writeFileSync(file, next, { flag: exists ? 'w' : 'wx', mode: 0o600 });
         changed = true;
       }
-      const cur = process.env.PATH || '';
-      const binKey = pathKey(layout.binDir, layout.platform);
-      if (!pathEntries(cur, layout.platform).some(d => pathKey(d, layout.platform) === binKey)) {
-        process.env.PATH = cur ? `${layout.binDir}${path.delimiter}${cur}` : layout.binDir;
-      }
+      const dirs = layout.env.PATH ? layout.env.PATH.split(':') : [];
+      layout.env.PATH = [layout.binDir, ...dirs.filter(dir => dir.replace(/\/$/, '') !== layout.binDir)].join(':');
       return changed;
     },
     backupShellProfiles() {

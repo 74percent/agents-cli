@@ -6,9 +6,11 @@ issues through the [security policy](SECURITY.md).
 
 ## Development
 
-Use Node.js 22.19.0 or newer and npm. From the repository root, run
+Use Node.js 22.19.0 or newer and npm. Clone the project and run the checks.
 
 ```sh
+git clone https://github.com/74percent/agents-cli.git
+cd agents-cli
 npm ci --ignore-scripts
 npm run check
 node tests/deploy.mjs
@@ -16,10 +18,27 @@ git diff --check
 ```
 
 `npm run check` checks formatting and types, builds the CLI, and runs the tests.
-The deployment check uses a temporary home and needs npm registry access.
+The deployment check uses a temporary home and runs the packed CLI offline.
 Linux also runs integration tests with local HTTP fixtures and offline npm.
 The suite needs no provider key. Run live installations and scheduler changes
 only in a disposable account.
+
+### Try a local build
+
+```sh
+npm pack
+npx -y ./74percent-agx-1.0.0.tgz init --provider none --dry-run
+```
+
+Remove `--dry-run` to install the manager and enabled tools. To deploy only the
+manager from a checkout, run `npm run deploy`. To inspect without installing,
+run `node dist/cli.js list` after a build.
+
+`npm pack` builds two standalone entry points and includes their dependency
+licenses in `dist/NOTICE`. The package has no install scripts or external runtime
+dependencies. Review the file list with `npm pack --dry-run` before publishing.
+Verify npm scope ownership and the release version before the first public
+release, then update the Quick start to use the published package.
 
 ## Code conventions
 

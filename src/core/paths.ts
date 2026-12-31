@@ -101,19 +101,15 @@ export function createLayout({
     launchAgentsDir: () => path.join(home, 'Library', 'LaunchAgents'),
     shellProfiles: (): ShellProfile[] => {
       const profiles: ShellProfile[] = [
-        { file: path.join(home, '.profile'), kind: 'posix' },
-        { file: path.join(home, '.bashrc'), kind: 'posix' },
-        { file: path.join(home, '.zshrc'), kind: 'posix' },
-        { file: path.join(home, '.config', 'fish', 'config.fish'), kind: 'fish' },
-      ];
-      if (platform === 'darwin') {
-        profiles.splice(
-          1,
-          0,
-          { file: path.join(home, '.bash_profile'), kind: 'posix' },
-          { file: path.join(home, '.zprofile'), kind: 'posix' },
-        );
-      }
+        '.profile',
+        '.bash_profile',
+        '.bash_login',
+        '.bashrc',
+        '.zprofile',
+        '.zshrc',
+        '.zlogin',
+      ].map(name => ({ file: path.join(home, name), kind: 'posix' }));
+      profiles.push({ file: path.join(home, '.config', 'fish', 'config.fish'), kind: 'fish' });
       return profiles;
     },
   };

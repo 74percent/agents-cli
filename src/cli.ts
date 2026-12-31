@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
 import process from 'node:process';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
+import { checkManager, deployManager, manager } from './deploy.js';
 import type { AppContext, ProviderProfile, ToolActionResult } from './core/contracts.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './core/paths.js';
 import { appendLog, loadState, saveState } from './core/state.js';
 import { LockBusyError, withLock } from './core/lock.js';
+import { createProgress } from './progress.js';
 import { nowIso } from './core/system.js';
-import { adapterByName, findConflictEntries, listAdapterNames } from './adapters/index.js';
+import { adapterByName, inspectCommandPath, listAdapterNames } from './adapters/index.js';
 import { listProviderIds, providerById } from './providers.js';
 import {
   buildDoctor,
@@ -44,6 +45,7 @@ Manage
 
 Tools: ${listAdapterNames().join(', ')}
 Providers: ${listProviderIds().join(', ')}
+Run init to set up agx and enabled tools under your user account.
 Use --dry-run to preview changes. Use --version to print the agx version.
 `;
 
@@ -169,20 +171,14 @@ async function promptKey(ctx: AppContext, provider: ProviderProfile, hasExisting
 // A single npm install can take up to 20 minutes. Scheduled runs still skip a busy lock.
 const INSTALL_WAIT_MS = 25 * 60_000;
 
-async function runLocked(
-  ctx: AppContext,
-  waitMs: number,
-  dryRun: boolean,
-  fn: () => Promise<void>,
-  onBusy?: () => void,
-) {
+async function runLocked<T>(ctx: AppContext, waitMs: number, dryRun: boolean, fn: () => Promise<T>, onBusy?: () => T) {
   if (dryRun) return fn();
   try {
-    await withLock(ctx.layout, { waitMs }, fn);
+    return await withLock(ctx.layout, { waitMs }, fn);
   } catch (err) {
     if (err instanceof LockBusyError) {
       if (onBusy) return onBusy();
-      fail('Another update is running. Try again later.', 1);
+      throw new Error('Another update is running. Try again later.');
     }
     throw err;
   }
@@ -208,10 +204,7 @@ async function runCli(argv = process.argv.slice(2)) {
   }
   const [cmd, ...rest] = argv;
   if (cmd === '--version' || cmd === '-v') {
-    const localPkg = new URL('./package.json', import.meta.url);
-    const pkgUrl = fs.existsSync(localPkg) ? localPkg : new URL('../package.json', import.meta.url);
-    const pkg = JSON.parse(fs.readFileSync(pkgUrl, 'utf8')) as { version: string };
-    process.stdout.write(`agx ${pkg.version}\n`);
+    process.stdout.write(`agx ${manager.version}\n`);
     return;
   }
 
@@ -233,13 +226,15 @@ async function runCli(argv = process.argv.slice(2)) {
     if (positionals.length) fail('Usage: agx init [--no-key] [--no-schedule] [--provider <id>] [--dry-run]', 2);
     const provider = providerById((values.provider as string | undefined) || DEFAULT_PROVIDER);
     if (!provider) fail(`Unknown provider: ${values.provider} (available: ${listProviderIds().join(', ')})`, 2);
+    const dryRun = Boolean(values['dry-run']);
+    if (!dryRun) checkManager(ctx);
+    console.log(`agx ${manager.version}`);
     const summary = provider.requiresCredential
       ? `Default provider: ${provider.id} (${provider.defaultModel}, effort: ${provider.defaultEffort})`
       : 'Provider: none (managing CLI installations only)';
     console.log(summary);
-    console.log(`Update interval: ${UPDATE_INTERVAL_HOURS} hours`);
-    console.log('Setup checks enabled tools and keeps vendor settings and user data.\n');
-    const checkKey = provider.requiresCredential && !values['no-key'] && !values['dry-run'];
+    if (dryRun) console.log('Preview only. No changes will be made.');
+    const checkKey = provider.requiresCredential && !values['no-key'] && !dryRun;
     const storage = checkKey ? ctx.platform.credentials.status() : null;
     let keyRes = { cancelled: false, changed: false, available: false, saveFailed: false };
     if (storage) {
@@ -263,8 +258,14 @@ async function runCli(argv = process.argv.slice(2)) {
         }
       }
     }
-    await runLocked(ctx, INSTALL_WAIT_MS, Boolean(values['dry-run']), async () => {
+    const progress = dryRun ? undefined : createProgress();
+    progress?.update('Acquiring update lock');
+    const { state, deploy, verified } = await runLocked(ctx, INSTALL_WAIT_MS, dryRun, async () => {
       const state = loadState(ctx.layout);
+      if (!dryRun) {
+        progress?.update('Setting up agx');
+        deployManager(ctx, state);
+      }
       configureProvider(
         state,
         provider.id,
@@ -273,28 +274,35 @@ async function runCli(argv = process.argv.slice(2)) {
       );
       state.updateIntervalHours = UPDATE_INTERVAL_HOURS;
       const deploy = await deployAll(ctx, state, {
-        dryRun: Boolean(values['dry-run']),
+        dryRun,
+        progress: progress?.update,
         noSchedule: Boolean(values['no-schedule']),
       });
       let verified = true;
-      if (!values['dry-run'] && provider.requiresCredential && keyRes.changed && keyRes.available) {
-        process.stdout.write(`\nChecking ${provider.title} connectivity...\n`);
-        verified = (await verifyAllTools(ctx, state)).every(r => r.ok);
+      if (!dryRun && provider.requiresCredential && keyRes.changed && keyRes.available) {
+        verified = (await verifyAllTools(ctx, state, progress?.update)).every(r => r.ok);
         saveState(ctx.layout, state);
       }
-      console.log('\nDeployment');
-      for (const r of deploy.results) {
-        const a = adapterByName(r.tool)!;
-        console.log('  ' + formatAction(r));
+      return { state, deploy, verified };
+    }).finally(() => progress?.stop());
+    console.log('\nDeployment');
+    for (const r of deploy.results) {
+      const a = adapterByName(r.tool)!;
+      console.log('  ' + formatAction(r));
+      if (provider.requiresCredential || a.kind === 'native')
         console.log('    Model:', modelStatusForTool(a.name, state, storage ? keyRes.available : undefined));
-        const conflicts = findConflictEntries(a, ctx.layout, r.program);
-        if (conflicts.length) console.log('    Other entries retained:', conflicts.map(c => c.path).join(', '));
-      }
+      const { conflicts } = inspectCommandPath(a, ctx.layout, r.program);
+      if (conflicts.length) console.log('    Other entries retained:', conflicts.map(c => c.path).join(', '));
+    }
+    console.log(`\nAutomatic updates: ${deploy.task.detail}`);
+    if (storage) console.log(`Credential storage: ${storage.detail}`);
+    process.exitCode = deploy.results.every(r => r.ok) && deploy.task.ok && !keyRes.saveFailed && verified ? 0 : 1;
+    if (!dryRun) {
+      if (deploy.pathChanged) console.log('Open a new terminal to use the updated PATH.');
       console.log(
-        `\nAutomatic updates: ${deploy.task.detail}\nCredential storage: ${storage?.detail || 'Not checked'}`,
+        process.exitCode ? 'Setup incomplete. Run agx doctor for details.' : 'Ready. Run agx list to see your tools.',
       );
-      process.exitCode = deploy.results.every(r => r.ok) && deploy.task.ok && !keyRes.saveFailed && verified ? 0 : 1;
-    });
+    }
     return;
   }
 

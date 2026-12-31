@@ -1,6 +1,6 @@
 # agx
 
-Manage Pi, OpenCode, Codex, Claude Code, and agy on Linux, macOS, and Windows.
+Manage agy, Claude Code, Codex, OpenCode, and Pi on Linux, macOS, and Windows.
 Inspect launchers, find a tool’s settings and sessions, and update
 the tools you manage. Each CLI keeps its own configuration and data.
 
@@ -8,58 +8,38 @@ the tools you manage. Each CLI keeps its own configuration and data.
 
 ## Quick start
 
-You need **Node.js 22.19.0 or newer** and **npm**. Run the following commands
-as the user who will run the tools. No API key is required for inspection.
+Use **Node.js 22.19.0 or newer** with npm on Linux, macOS, or Windows.
+Run setup as the user who will use the tools.
+
+**Before the first npm release**, download the agx package from a trusted
+source and run this command in the directory containing the archive.
 
 ```sh
-git clone https://github.com/74percent/agents-cli.git
-cd agents-cli
-npm ci --ignore-scripts
-npm run build
-node dist/cli.js list
-node dist/cli.js info codex
+npx -y ./74percent-agx-1.0.0.tgz init
 ```
 
-`list` and `info` inspect local files without starting vendor programs. A PATH
-conflict means agx found another entry for the same command. Use `info` to see
-the paths side by side.
-
-### Install the manager
+Once the package is published, the same setup works directly from npm.
 
 ```sh
-npm run deploy
+npx -y @74percent/agx@latest init
 ```
 
-This installs agx under `~/.agx` in your user profile. It leaves tool installation
-and PATH setup to `init`. Run the first command below to preview the changes.
-Run the second to install enabled tools, configure PATH, and register daily updates.
+Enter your [DeepSeek API key](#optional-deepseek-setup) at the hidden prompt,
+or add `--provider none` to use the tools with their own authentication.
+Add `--dry-run` to preview setup without deploying agx.
 
-**Linux and macOS**
-
-```sh
-~/.agx/bin/agx init --provider none --dry-run
-~/.agx/bin/agx init --provider none
-```
-
-**Windows PowerShell**
-
-```powershell
-& "$HOME\.agx\bin\agx.cmd" init --provider none --dry-run
-& "$HOME\.agx\bin\agx.cmd" init --provider none
-```
-
-Open a new terminal. Use the familiar tool commands for everyday work.
+Setup installs agx under `~/.agx`, checks enabled tools, configures PATH,
+and schedules daily tool updates. Open a new terminal and run
 
 ```sh
 agx list
 agx info codex
-agx update --dry-run
 agx doctor
 ```
 
-To enable [DeepSeek](#optional-deepseek-setup) during setup, omit `--provider none`.
-To upgrade agx itself, update your checkout, run `npm ci --ignore-scripts`,
-then run `npm run deploy` again.
+Rerun the one-line setup with a newer package to upgrade agx itself.
+Daily commands use the installed copy and work independently of the npm cache.
+See [Contributing](CONTRIBUTING.md#development) to build from source.
 
 ## Commands
 
@@ -75,7 +55,9 @@ then run `npm run deploy` again.
 | `agx auth <status\|set\|remove> [--provider <id>]` | Check, replace, or clear a saved key |
 
 Add `--dry-run` to `init`, `install`, `update`, or `remove` to preview changes.
-Previews may query release services. They skip installation, credential prompts,
+During setup, `agx init` shows the current step and elapsed time. Claude Code
+downloads show a percentage when the size is known. Redirected stderr gets one
+line per step. Previews may query release services. They skip installation, credential prompts,
 and scheduling. `--no-schedule` leaves any existing schedule in place.
 
 Use `agx --help` for syntax and `agx --version` for the manager version.
@@ -86,11 +68,11 @@ usage, and `130` for a cancelled key prompt.
 
 | Tool | Installation and updates | Effect of `agx remove` |
 | --- | --- | --- |
-| `pi` | npm · `@earendil-works/pi-coding-agent` | Run npm uninstall |
-| `opencode` | npm · `@opencode/cli` | Run npm uninstall |
-| `codex` | npm · `@openai/codex` | Run npm uninstall |
-| `claude` | Native Claude Code release verified against the official SHA-256 manifest | Keep the native installation |
 | `agy` | Vendor installer and vendor updates | Keep the native installation |
+| `claude` | Native Claude Code release verified against the official SHA-256 manifest | Keep the native installation |
+| `codex` | npm · `@openai/codex` | Run npm uninstall |
+| `opencode` | npm · `@opencode/cli` | Run npm uninstall |
+| `pi` | npm · `@earendil-works/pi-coding-agent` | Run npm uninstall |
 
 agx keeps one active installation per managed tool. It checks the npm `latest`
 tag and skips prereleases and incompatible builds. It stages replacements and

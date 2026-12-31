@@ -17,6 +17,7 @@ import {
   createStage,
   checkPackageCompatibility,
   cleanSecretEnv,
+  execAsync,
   findExecutable,
   inspectManagedPrefix,
   isPrerelease,
@@ -240,7 +241,8 @@ export async function installOrUpdateNpm(
         2,
       ) + '\n',
     );
-    const r = spawn.sync(
+    opts.progress?.(`Installing ${adapter.title} ${latest} via npm`);
+    const r = await execAsync(
       npm.cmd,
       [
         ...npm.prefixArgs,
@@ -260,17 +262,15 @@ export async function installOrUpdateNpm(
         cwd: staging,
         // Keep npm downloads out of the user's shared cache.
         env: { ...buildInstallEnv(layout.env), npm_config_cache: path.join(work, 'cache') },
-        encoding: 'utf8',
         timeout: 20 * 60 * 1000,
         maxBuffer: 60 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
-    if (r.error) throw new Error(`npm install failed: ${r.error.message}`);
-    if (r.status !== 0)
+    if (!r.ok)
       throw new Error(
-        `npm install failed: ${shortOutput(`${r.stderr || ''} ${r.stdout || ''}`) || `exit code ${r.status}`}`,
+        `npm install failed: ${r.status === null ? r.error : shortOutput(`${r.stderr} ${r.stdout}`) || r.error}`,
       );
+    opts.progress?.(`Verifying ${adapter.title}`);
     const stageVer = (
       JSON.parse(fs.readFileSync(path.join(staging, 'node_modules', ...pkg.split('/'), 'package.json'), 'utf8')) as {
         version?: string;

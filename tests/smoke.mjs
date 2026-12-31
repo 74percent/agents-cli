@@ -109,7 +109,7 @@ await test('help and list/info JSON work with empty home', () => {
     assert.equal(items.length, 5);
     assert.deepEqual(
       items.map(x => x.tool),
-      ['pi', 'opencode', 'codex', 'claude', 'agy'],
+      ['agy', 'claude', 'codex', 'opencode', 'pi'],
     );
     const paths = runCli(['list', '--paths', '--json'], { home });
     assert.equal(paths.status, 0);

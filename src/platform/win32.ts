@@ -11,7 +11,6 @@ import {
   isOwnedWindowsLauncher,
   NoSecureStoreError,
   nowIso,
-  pathEntries,
   pathKey,
   pruneBackupsForPrefix,
   sanitizeDetail,
@@ -143,9 +142,11 @@ export function matchesWindowsProcessPath(
 
 export function prependWindowsPath(current: string, bin: string): string {
   const key = pathKey(bin, 'win32');
-  if (pathEntries(current, 'win32').some(dir => pathKey(dir, 'win32') === key)) return current;
-  const entry = bin.includes(';') ? `"${bin}"` : bin;
-  return current ? `${entry};${current}` : entry;
+  // Keep quoting, empty entries and embedded semicolons in unrelated directories.
+  const entries = current ? current.split(/;(?=(?:[^"]*"[^"]*")*[^"]*$)/) : [];
+  const matches = (dir: string) => Boolean(dir.trim()) && pathKey(dir, 'win32') === key;
+  const entry = entries.length && matches(entries[0]) ? entries[0] : bin.includes(';') ? `"${bin}"` : bin;
+  return [entry, ...entries.filter(dir => !matches(dir))].join(';');
 }
 
 export function createWin32Platform(layout: AppLayout): PlatformDriver {
@@ -323,7 +324,7 @@ export function createWin32Platform(layout: AppLayout): PlatformDriver {
           const set = runPs(ps, `[Environment]::SetEnvironmentVariable('Path', ${psQ(next)}, 'User')`);
           if (set.error || set.status !== 0) throw new Error('Could not update the Windows user PATH.');
         }
-        process.env.PATH = prependWindowsPath(process.env.PATH || '', layout.binDir);
+        layout.env.PATH = prependWindowsPath(layout.env.PATH || '', layout.binDir);
         return next !== cur;
       },
       backupShellProfiles() {

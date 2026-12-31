@@ -543,16 +543,20 @@ export function execAsync(
       if (timer) clearTimeout(timer);
       resolve(r);
     };
+    const onTimeout = () => finish({ ok: false, status: null, stdout, stderr, error: 'timeout' });
     const timer =
       timeout > 0
         ? setTimeout(() => {
             timedOut = true;
+            // Stop inherited pipes and wait for the installer to exit before cleaning its staging directory.
+            child?.stdout?.destroy();
+            child?.stderr?.destroy();
             try {
-              child?.kill('SIGKILL');
+              if (child?.kill('SIGKILL')) return;
             } catch {
               /* ignore */
             }
-            finish({ ok: false, status: null, stdout, stderr, error: 'timeout' });
+            onTimeout();
           }, timeout)
         : null;
     try {
@@ -570,17 +574,18 @@ export function execAsync(
       if (stderr.length < maxBuffer) stderr += c;
     });
     child.on('error', err => {
-      if (!timedOut) finish({ ok: false, status: null, stdout, stderr, error: err.message });
+      if (timedOut) return onTimeout();
+      finish({ ok: false, status: null, stdout, stderr, error: err.message });
     });
     child.on('close', (status, signal) => {
-      if (!timedOut)
-        finish({
-          ok: status === 0,
-          status,
-          stdout,
-          stderr,
-          error: status === 0 ? null : `exit code ${status ?? signal}`,
-        });
+      if (timedOut) return onTimeout();
+      finish({
+        ok: status === 0,
+        status,
+        stdout,
+        stderr,
+        error: status === 0 ? null : `exit code ${status ?? signal}`,
+      });
     });
   });
 }

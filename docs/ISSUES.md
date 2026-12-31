@@ -4,8 +4,11 @@
 
 Open a new terminal after `agx init`. Compare `agx info codex` with
 `command -v codex` in a POSIX shell or `Get-Command codex -All` in PowerShell.
-Use `agx doctor` to see other entries. Check your shell’s PATH order before
-moving an installation. agx leaves unrelated files in place.
+If `agx doctor` reports that an entry bypasses the launcher, run `agx init` again
+and open a new terminal. On Linux and macOS, setup moves its marked block after
+other profile commands and puts `~/.agx/bin` first. On Windows it reorders the
+user PATH only. System PATH entries, aliases, and shell functions may still take
+precedence. Check the command in the affected shell. agx leaves vendor files intact.
 
 If PowerShell blocks a script, use `agx.cmd` explicitly. Before PATH setup,
 run `& "$HOME\.agx\bin\agx.cmd" list` in PowerShell.

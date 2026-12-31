@@ -118,7 +118,11 @@ export async function fetchText(urlString: string, opts: RequestOptions = {}): P
 export async function downloadFile(
   urlString: string,
   dest: string,
-  opts: RequestOptions & { expectedSize?: number | null; mode?: number } = {},
+  opts: RequestOptions & {
+    expectedSize?: number | null;
+    mode?: number;
+    onProgress?: (received: number, total?: number) => void;
+  } = {},
 ): Promise<{ size: number; sha256: string }> {
   const expectedSize =
     typeof opts.expectedSize === 'number' && Number.isFinite(opts.expectedSize) ? opts.expectedSize : null;
@@ -129,6 +133,10 @@ export async function downloadFile(
     const res = await fetchFollowingRedirects(urlString, opts, controller.signal);
     if (res.status !== 200) throw new Error(`Download failed: HTTP ${res.status}`);
     if (!res.body) throw new Error('Download returned an empty body');
+    // Fetch decodes compressed bodies, so their wire length is not the file size.
+    const length =
+      expectedSize ?? (res.headers.has('content-encoding') ? 0 : Number(res.headers.get('content-length')));
+    const size = Number.isSafeInteger(length) && length > 0 ? length : undefined;
     const hash = crypto.createHash('sha256');
     let total = 0;
     const nodeStream = Readable.fromWeb(res.body as unknown as WebReadableStream);
@@ -136,6 +144,7 @@ export async function downloadFile(
       hash.update(chunk);
       total += chunk.length;
       if (total > maxBytes) nodeStream.destroy(new Error('Download too large'));
+      else opts.onProgress?.(total, size);
     });
     await pipeline(nodeStream, fs.createWriteStream(dest, { mode: opts.mode ?? 0o755 }));
     if (expectedSize !== null && total !== expectedSize) {

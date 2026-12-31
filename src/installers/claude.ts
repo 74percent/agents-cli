@@ -332,10 +332,14 @@ export async function installOrUpdateOfficialClaude(
     staging = createStage(layout, '.agx-download', versionsDir);
     const stagedBin = path.join(staging, path.basename(layout.claudeVendorEntry()));
     const binName = pm.binary || (layout.platform === 'win32' ? 'claude.exe' : 'claude');
-    process.stderr.write(`Downloading Claude Code ${latest} (${pk})...\n`);
+    const message = `Downloading Claude Code ${latest} (${pk})`;
+    if (opts.progress) opts.progress(message);
+    else if (!opts.scheduled) process.stderr.write(`${message}...\n`);
     const dl = await downloadFile(`${BASE}/${latest}/${pk}/${binName}`, stagedBin, {
       expectedSize: typeof pm.size === 'number' ? pm.size : null,
+      onProgress: (received, total) => opts.progress?.(message, received, total),
     });
+    opts.progress?.('Verifying Claude Code');
     if (dl.sha256 !== pm.checksum) throw new Error('Binary SHA256 checksum mismatch');
     const deferred = checkBusy();
     if (deferred) return deferred;

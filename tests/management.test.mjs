@@ -23,6 +23,8 @@ import {
   modelStatusForTool,
   removeCredential,
   removeTool,
+  renderDoctor,
+  renderInfo,
   renderList,
   runInstallers,
   saveValidatedCredential,
@@ -195,6 +197,8 @@ test('prepending the Windows bin preserves the original PATH verbatim', () => {
   assert.equal(prependWindowsPath(next, bin.toUpperCase()), next);
   assert.deepEqual(pathEntries(next, 'win32'), [bin, 'C:\\Tools;Beta\\bin', 'C:\\Other Apps\\bin']);
   assert.equal(prependWindowsPath('', bin), bin);
+  const misplaced = current + '"' + bin.toUpperCase() + '\\";' + bin;
+  assert.equal(prependWindowsPath(misplaced, bin), bin + ';' + current.slice(0, -1));
   assert.equal(prependWindowsPath('', 'D:\\User;Name'), '"D:\\User;Name"');
 });
 
@@ -404,6 +408,87 @@ test('sourcing a profile twice preserves literal PATH entries', { skip: process.
   assert.equal(check.status, 0, check.stderr);
   assert.equal(check.stdout, binDir + ':' + original);
 });
+
+test(
+  'profile setup moves the launcher ahead of vendor exports and inherited duplicates',
+  { skip: process.platform === 'win32' },
+  t => {
+    const ctx = fixture(t, 'linux', { SHELL: '/bin/sh' });
+    const { layout, platform } = ctx;
+    const { home, binDir, env } = layout;
+    const vendor = layout.claudeVendorEntry();
+    const local = path.dirname(vendor);
+    write(vendor, '#!/bin/sh\necho vendor\n');
+    platform.shims.writeToolLauncher(adapterByName('claude'));
+    const initial = `${local}:${binDir}::${home}/*:${binDir}/:/bin:`;
+    env.PATH = initial;
+    const profile = path.join(home, '.profile');
+    const login = path.join(home, '.bash_profile');
+    const extra = 'export PATH="$HOME/.local/bin:$PATH"';
+    write(login, extra + '\n');
+    platform.profile.ensurePath();
+    fs.appendFileSync(profile, extra + '\n');
+    env.PATH = initial;
+    assert.equal(platform.profile.ensurePath(), true);
+    assert.equal(platform.profile.ensurePath(), false);
+    assert.equal(env.PATH, `${binDir}:${local}::${home}/*:/bin:`);
+    for (const file of [profile, login]) {
+      const check = spawnSync('/bin/sh', ['-c', '. "$1"; . "$1"; command -v claude; printf %s "$PATH"', 'sh', file], {
+        env: { HOME: home, PATH: initial },
+        encoding: 'utf8',
+      });
+      assert.equal(check.status, 0, check.stderr);
+      assert.equal(
+        check.stdout,
+        `${layout.managedBin('claude')}\n${binDir}:${local}:${local}:${local}::${home}/*:/bin:`,
+      );
+    }
+  },
+);
+
+test('command lookup flags a vendor program only when it wins over the launcher', t => {
+  const ctx = fixture(t);
+  const { layout, platform } = ctx;
+  const state = loadState(layout);
+  const vendor = layout.claudeVendorEntry();
+  write(vendor, 'vendor');
+  platform.shims.writeToolLauncher(adapterByName('claude'));
+  state.tools.claude = { management: 'managed' };
+  layout.env.PATH = [path.dirname(vendor), layout.binDir].join(path.delimiter);
+  const info = buildInfo(ctx, 'claude', { state });
+  assert.equal(info.shadowedBy, vendor);
+  assert.deepEqual(
+    info.conflicts.map(c => c.path),
+    [vendor],
+  );
+  assert.match(renderInfo(info), /PATH selects/);
+  const report = buildDoctor(ctx, state);
+  assert.equal(report.binOnPath, true);
+  assert.match(renderDoctor(report), /claude.*bypasses/);
+  assert.match(buildList(ctx, { state }).find(row => row.tool === 'claude').status, /launcher bypassed/);
+  layout.env.PATH = [layout.binDir, path.dirname(vendor)].join(path.delimiter);
+  assert.equal(buildInfo(ctx, 'claude', { state }).shadowedBy, null);
+  assert.deepEqual(buildDoctor(ctx, state).conflicts, []);
+});
+
+test(
+  'PATH inspection distinguishes a competing command from a symlink to the launcher',
+  { skip: process.platform === 'win32' },
+  t => {
+    const ctx = fixture(t);
+    const { layout, platform } = ctx;
+    const first = path.join(layout.home, 'external', 'codex');
+    const launcher = layout.managedBin('codex');
+    platform.shims.writeToolLauncher(adapterByName('codex'));
+    write(first, '#!/bin/sh\nexit 1');
+    layout.env.PATH = [path.dirname(first), layout.binDir].join(':');
+    assert.equal(buildInfo(ctx, 'codex').shadowedBy, first);
+    fs.unlinkSync(first);
+    fs.symlinkSync(launcher, first);
+    assert.equal(buildInfo(ctx, 'codex').shadowedBy, null);
+    assert.deepEqual(buildInfo(ctx, 'codex').conflicts, []);
+  },
+);
 
 test('auth remove still clears the credential when state.json is corrupt', async t => {
   const ctx = fixture(t);
@@ -711,6 +796,17 @@ function npmFixture(t) {
     write(bin(prefix), version);
   };
   write(path.join(layout.home, 'npm.cmd'), 'mock');
+  const log = path.join(layout.home, 'installs');
+  install(path.join(layout.home, 'release'), version);
+  write(
+    path.join(layout.home, 'node_modules/npm/bin/npm-cli.js'),
+    `
+    const fs = require('node:fs');
+    if (process.argv[2] !== 'install') process.exit(1);
+    fs.appendFileSync(${JSON.stringify(log)}, 'x');
+    fs.cpSync(${JSON.stringify(path.join(layout.home, 'release'))}, process.cwd(), { recursive: true });
+  `,
+  );
   write(
     path.join(dir, 'package.json'),
     JSON.stringify({
@@ -729,18 +825,32 @@ function npmFixture(t) {
     }),
   );
   ctx.platform.processes.findUsingPath = () => [];
-  const mock = t.mock.method(spawn, 'sync', (file, args, opts) => {
-    if (args[0] === 'install') {
-      install(opts.cwd, version);
-      return { status: 0 };
-    }
-    return { status: 0, stdout: fs.readFileSync(file, 'utf8') };
-  });
-  return { ctx, state, dir, entry: bin(dir), mock };
+  t.mock.method(spawn, 'sync', file => ({ status: 0, stdout: fs.readFileSync(file, 'utf8') }));
+  return { ctx, state, dir, entry: bin(dir), log };
 }
 
+test('setup reports enabled tools in order and skips installation when current', async t => {
+  const { ctx, state } = npmFixture(t);
+  ctx.platform.profile.ensurePath = () => {};
+  for (const name of ['pi', 'opencode', 'claude', 'agy']) state.tools[name] = { management: 'disabled' };
+  const steps = [];
+  const setup = () => deployAll(ctx, state, { noSchedule: true, progress: message => steps.push(message) });
+  const { results } = await setup();
+  assert.equal(results[0].ok, true, results[0].detail);
+  assert.deepEqual(steps, [
+    '[1/1] Checking Codex',
+    '[1/1] Installing Codex 1.2.3 via npm',
+    '[1/1] Verifying Codex',
+    'Configuring launchers',
+    'Configuring PATH',
+  ]);
+  steps.length = 0;
+  assert.equal((await setup()).results[0].action, 'Reused');
+  assert.deepEqual(steps, ['[1/1] Checking Codex', 'Configuring launchers', 'Configuring PATH']);
+});
+
 test('repair checks a damaged prefix for busy processes before and after staging', async t => {
-  const { ctx, state, entry, mock } = npmFixture(t);
+  const { ctx, state, entry, log } = npmFixture(t);
   fs.unlinkSync(entry);
   const info = buildInfo(ctx, 'codex', { state });
   assert.equal(info.installed, true);
@@ -752,7 +862,7 @@ test('repair checks a damaged prefix for busy processes before and after staging
     assert.equal(result.action, 'Deferred (in use)');
     assert.equal(calls, busyAt);
     assert.equal(fs.existsSync(entry), false);
-    assert.equal(mock.mock.calls.filter(call => call.arguments[1][0] === 'install').length, busyAt - 1);
+    assert.equal(fs.statSync(log, { throwIfNoEntry: false })?.size ?? 0, busyAt - 1);
   }
   state.tools.codex = { management: 'removing' };
   ctx.platform.processes.findUsingPath = () => [];

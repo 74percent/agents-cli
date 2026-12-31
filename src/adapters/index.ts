@@ -9,11 +9,11 @@ import {
   pathEntries,
   pathKey,
 } from '../core/system.js';
-import { piAdapter } from './pi.js';
-import { opencodeAdapter } from './opencode.js';
-import { codexAdapter } from './codex.js';
-import { claudeAdapter } from './claude.js';
 import { agyAdapter } from './agy.js';
+import { claudeAdapter } from './claude.js';
+import { codexAdapter } from './codex.js';
+import { opencodeAdapter } from './opencode.js';
+import { piAdapter } from './pi.js';
 
 export function hasFlag(args: string[], names: string[]): boolean {
   return args.some(arg => names.some(n => arg === n || arg.startsWith(`${n}=`)));
@@ -84,13 +84,10 @@ export function inspectNpmTool(adapter: ToolAdapter, layout: AppLayout): ToolSta
   };
 }
 
-export function findConflictEntries(
-  adapter: ToolAdapter,
-  layout: AppLayout,
-  targetBin = adapter.resolveBin(layout),
-): ConflictEntry[] {
+export function inspectCommandPath(adapter: ToolAdapter, layout: AppLayout, targetBin = adapter.resolveBin(layout)) {
   const key = (p: string) => pathKey(p, layout.platform);
-  const dirs = [layout.binDir, ...pathEntries(layout.env.PATH, layout.platform)];
+  const binKey = key(layout.binDir);
+  const dirs = pathEntries(layout.env.PATH, layout.platform);
   const exts = layout.platform === 'win32' ? ['.exe', '.cmd', '.bat', '.ps1', ''] : [''];
   const managedVariants = new Set(layout.managedBinVariants(adapter.name).map(key));
   const isConfirmedManaged = (file: string) => {
@@ -102,26 +99,25 @@ export function findConflictEntries(
   };
   const seenDirs = new Set<string>();
   const entries = new Map<string, ConflictEntry>();
-  const ignored = new Set<string>();
-  if (targetBin) {
-    try {
-      ignored.add(key(fs.realpathSync(targetBin)));
-    } catch {
-      /* missing target */
-    }
-  }
-  for (const dir of dirs) {
+  const launchers = new Set<string>();
+  let first: string | undefined;
+  // Inspect the managed directory even when it is missing from PATH, without giving it priority.
+  for (const [index, dir] of [...dirs, layout.binDir].entries()) {
     const resolvedDir = key(dir);
     if (seenDirs.has(resolvedDir)) continue;
     seenDirs.add(resolvedDir);
     for (const ext of exts) {
-      const candidate = path.join(dir, (adapter.binName || adapter.name) + ext);
+      const candidate = path.join(
+        resolvedDir === binKey ? layout.binDir : dir,
+        (adapter.binName || adapter.name) + ext,
+      );
       try {
         const st = fs.lstatSync(candidate, { throwIfNoEntry: false });
         if (!st || (!st.isFile() && !st.isSymbolicLink()) || !isExecutableFile(candidate, layout.platform)) continue;
         const realPath = fs.realpathSync(candidate);
         const realKey = key(realPath);
-        if (isConfirmedManaged(candidate)) ignored.add(realKey);
+        if (index < dirs.length) first ??= realKey;
+        if (isConfirmedManaged(candidate)) launchers.add(realKey);
         else if (!entries.has(realKey))
           entries.set(realKey, { path: candidate, realPath, isSymlink: st.isSymbolicLink() });
       } catch {
@@ -129,10 +125,20 @@ export function findConflictEntries(
       }
     }
   }
-  for (const file of ignored) entries.delete(file);
-  return [...entries.values()];
+  for (const file of launchers) entries.delete(file);
+  const shadowedBy = first && launchers.size ? (entries.get(first)?.path ?? null) : null;
+  // A vendor binary behind its launcher is expected. Ahead of it, it bypasses managed settings.
+  if (targetBin) {
+    try {
+      const target = key(fs.realpathSync(targetBin));
+      if (target !== first || !shadowedBy) entries.delete(target);
+    } catch {
+      /* missing target */
+    }
+  }
+  return { conflicts: [...entries.values()], shadowedBy };
 }
 
-export const ADAPTERS: ToolAdapter[] = [piAdapter, opencodeAdapter, codexAdapter, claudeAdapter, agyAdapter];
+export const ADAPTERS: ToolAdapter[] = [agyAdapter, claudeAdapter, codexAdapter, opencodeAdapter, piAdapter];
 export const adapterByName = (name: string): ToolAdapter | null => ADAPTERS.find(a => a.name === name) || null;
 export const listAdapterNames = (): string[] => ADAPTERS.map(a => a.name);

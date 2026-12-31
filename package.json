@@ -1,8 +1,7 @@
 {
-  "name": "agx",
+  "name": "@74percent/agx",
   "version": "1.0.0",
-  "description": "Manage Pi, OpenCode, Codex, Claude Code and agy from one terminal.",
-  "private": true,
+  "description": "Manage agy, Claude Code, Codex, OpenCode, and Pi from one terminal.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -16,27 +15,39 @@
     "agx": "dist/cli.js"
   },
   "scripts": {
-    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc && node scripts/bundle.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs && node tests/smoke.mjs",
     "deploy": "npm run build && node scripts/deploy.mjs",
     "format": "prettier --write src scripts tests",
-    "check": "prettier --check src scripts tests && npm run typecheck && npm test"
+    "check": "prettier --check src scripts tests && npm run typecheck && npm test",
+    "prepack": "npm run build"
   },
   "prettier": {
     "printWidth": 120,
     "singleQuote": true,
     "arrowParens": "avoid"
   },
-  "dependencies": {
-    "cross-spawn": "7.0.6",
-    "semver": "7.8.6"
-  },
   "devDependencies": {
     "@types/cross-spawn": "6.0.6",
     "@types/node": "^26.6.12",
     "@types/semver": "^7.8.0",
+    "cross-spawn": "7.0.6",
+    "esbuild": "0.28.2",
     "prettier": "3.10.3",
+    "semver": "7.8.6",
     "typescript": "^7.1.2"
-  }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist/cli.js",
+    "dist/launcher.js",
+    "dist/NOTICE",
+    "assets",
+    "docs/ISSUES.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md"
+  ]
 }

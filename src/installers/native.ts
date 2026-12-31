@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import type { AppContext, AppState, InstallOptions, ToolActionResult, ToolAdapter } from '../core/contracts.js';
 import { httpRequest } from '../core/http.js';
 import { appendLog, recordToolState } from '../core/state.js';
 import {
   buildInstallEnv,
   createStage,
+  execAsync,
   findExecutable,
   isMuslLinux,
   safeRm,
@@ -92,6 +92,7 @@ export async function installOrReuseNativeVendor(
   }
   const staging = createStage(layout, adapter.name);
   try {
+    opts.progress?.(`Installing ${adapter.title} via vendor installer`);
     const response = opts.scriptPath
       ? { status: 200, body: fs.readFileSync(opts.scriptPath) }
       : await httpRequest(url, { maxBytes: 2 * 1024 * 1024 });
@@ -106,18 +107,16 @@ export async function installOrReuseNativeVendor(
         findExecutable('pwsh.exe', layout.env.PATH, 'win32') ||
         'powershell.exe'
       : '/bin/bash';
-    const r = spawnSync(cmd, isWin ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script] : [script], {
+    const r = await execAsync(cmd, isWin ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script] : [script], {
       env: buildInstallEnv(layout.env),
-      encoding: 'utf8',
       timeout: 25 * 60 * 1000,
       maxBuffer: 40 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    if (r.error) throw new Error(`Vendor installer failed: ${r.error.message}`);
-    if (r.status !== 0)
+    if (!r.ok)
       throw new Error(
-        `Vendor installer failed: ${shortOutput(`${r.stderr || ''} ${r.stdout || ''}`) || `exit code ${r.status}`}`,
+        `Vendor installer failed: ${r.status === null ? r.error : shortOutput(`${r.stderr} ${r.stdout}`) || r.error}`,
       );
+    opts.progress?.(`Verifying ${adapter.title}`);
     const check = adapter.inspect(layout, { inspectOnly: false });
     if (!check.installed || !check.healthy) throw new Error(`${adapter.name} installed but version check failed`);
     recordToolState(state, adapter.name, {

@@ -98,6 +98,7 @@ test('help and an empty update preview give the next command without writing fil
   const { home, run } = fixture(t);
   const help = run('--help');
   assert.equal(help.status, 0);
+  assert.match(help.stdout, /^Tools: agy, claude, codex, opencode, pi$/m);
   for (const cmd of ['list', 'info', 'doctor', 'init', 'install', 'update', 'remove', 'auth']) {
     assert.ok(help.stdout.includes('agx ' + cmd));
   }
@@ -483,7 +484,7 @@ test('all adapters satisfy the core adapter contract', t => {
   const layout = createLayout({ home, env });
   assert.deepEqual(
     ADAPTERS.map(a => a.name),
-    ['pi', 'opencode', 'codex', 'claude', 'agy'],
+    ['agy', 'claude', 'codex', 'opencode', 'pi'],
   );
   for (const adapter of ADAPTERS) {
     assert.equal(adapterByName(adapter.name), adapter);

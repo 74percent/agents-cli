@@ -42,6 +42,20 @@ licenses in `dist/NOTICE`. The package has no install scripts or external runtim
 dependencies. Review the file list with `npm pack --dry-run` before publishing.
 For the published CLI, follow the [Quick start](README.md#quick-start).
 
+### Releasing
+
+Create a version tag on `main` and push it:
+
+```sh
+git tag -a v1.2.3 -m "agx 1.2.3"
+git push origin v1.2.3
+```
+
+The Release workflow runs `npm run check`, packages the built CLI and assets,
+writes SHA-256 checksums, and creates a GitHub Release. The curl and PowerShell
+installers use the latest stable asset names (`agx.tar.gz`, `agx.zip`); pinned
+installs use `AGX_VERSION` with tag-specific assets (`agx-v1.2.3.tar.gz`, `agx-v1.2.3.zip`).
+
 ### Release history
 
 The [npm 1.0.0 package](https://www.npmjs.com/package/@74percent/agx/v/1.0.0)

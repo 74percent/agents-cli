@@ -27,6 +27,36 @@ to locate a launcher, settings, and sessions. If your shell finds a different
 installation, run `agx doctor`. If a download fails, retry just that tool with
 `agx install <tool>`, for example `agx install claude`.
 
+### Install from a GitHub Release
+
+If you prefer not to use the npm registry, install a published GitHub Release.
+The installer downloads the release archive, verifies its SHA-256 checksum,
+and runs `agx init`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh | sh
+```
+
+Pass setup options after `--`, or pin a release with `AGX_VERSION`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh |
+  sh -s -- --provider none --no-key
+
+AGX_VERSION=v1.1.0 curl -fsSL https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.sh | sh
+```
+
+On Windows PowerShell, use the PowerShell installer:
+
+```powershell
+irm https://raw.githubusercontent.com/74percent/agents-cli/main/scripts/install.ps1 | iex
+```
+
+Both paths require Node.js `>=22.19.0` and npm. Set `AGX_REPO` to install from a
+fork. Releases are published from tags like `v1.2.3` by the Release workflow;
+the latest assets are `agx.tar.gz` / `agx.zip` and versioned assets are
+`agx-v1.2.3.tar.gz` / `agx-v1.2.3.zip`.
+
 ### What the final check means
 
 Setup and installation execute the managed launcher with `--version`. The

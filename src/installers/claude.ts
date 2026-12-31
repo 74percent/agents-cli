@@ -113,26 +113,13 @@ function checkVendorEntry(layout: AppLayout, previous?: ToolStateRecord): void {
 function swapClaudeBinary(
   layout: AppLayout, stagedBin: string, version: string, checksum: string, previous?: ToolStateRecord,
 ): boolean {
-  const versionsDir = layout.claudeVersionsDir();
-  fs.mkdirSync(versionsDir, { recursive: true });
-  const target = path.join(versionsDir, version);
+  const target = path.join(layout.claudeVersionsDir(), version);
   const entry = layout.claudeVendorEntry();
   const binDir = path.dirname(entry);
   fs.mkdirSync(binDir, { recursive: true });
-  fs.mkdirSync(layout.stagingDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(layout.backupsDir, { recursive: true, mode: 0o700 });
-  const sameDev = fs.statSync(binDir).dev === fs.statSync(layout.stagingDir).dev &&
-    fs.statSync(binDir).dev === fs.statSync(layout.backupsDir).dev;
-  const work = sameDev
-    ? path.join(layout.stagingDir, `claude-swap-${version}-${Date.now()}-${process.pid}`)
-    : fs.mkdtempSync(path.join(binDir, '.agx-claude-'));
-  if (sameDev) fs.mkdirSync(work, { recursive: true, mode: 0o700 });
-  const backupPrefix = sameDev
-    ? path.join(layout.backupsDir, `claude-entry-${version}-`)
-    : path.join(binDir, '.agx-previous-');
+  const work = fs.mkdtempSync(path.join(binDir, '.agx-claude-'));
   const next = path.join(work, path.basename(entry));
   let placed = false;
-  let placedIno: { dev: number; ino: number } | null = null;
   try {
     const existing = fs.lstatSync(target, { throwIfNoEntry: false });
     if (existing) {
@@ -140,35 +127,22 @@ function swapClaudeBinary(
         throw new Error(`Unrecognized or modified Claude release. Left intact: ${target}`);
       }
     } else {
-      // Exclusive link prevents clobbering a release created during download; fall back on cross-device mounts.
-      try {
-        fs.linkSync(stagedBin, target);
-      } catch (linkErr) {
-        if ((linkErr as NodeJS.ErrnoException).code !== 'EXDEV') throw linkErr;
-        const copyTmp = `${target}.tmp-${process.pid}-${Date.now()}`;
-        try {
-          fs.copyFileSync(stagedBin, copyTmp, fs.constants.COPYFILE_EXCL);
-          fs.chmodSync(copyTmp, 0o755);
-          fs.linkSync(copyTmp, target);
-        } finally {
-          safeRm(copyTmp);
-        }
-      }
-      const st = fs.lstatSync(target);
-      placedIno = { dev: st.dev, ino: st.ino };
+      // The download and the exclusive link share the destination filesystem.
+      fs.chmodSync(stagedBin, 0o755);
+      fs.linkSync(stagedBin, target);
       placed = true;
     }
-    fs.chmodSync(target, 0o755);
     if (layout.platform === 'win32') fs.copyFileSync(target, next, fs.constants.COPYFILE_EXCL);
     else fs.symlinkSync(target, next);
     verifyBinary(next, version);
     checkVendorEntry(layout, previous);
-    replaceInstallation(next, entry, backupPrefix, () => verifyBinary(entry, version));
+    replaceInstallation(next, entry, path.join(binDir, '.agx-previous-'), () => verifyBinary(entry, version));
     return placed;
   } catch (err) {
-    if (placed && placedIno && !(err instanceof RollbackError)) {
+    if (placed && !(err instanceof RollbackError)) {
+      const source = fs.statSync(stagedBin);
       const live = fs.lstatSync(target, { throwIfNoEntry: false });
-      if (live && live.dev === placedIno.dev && live.ino === placedIno.ino) fs.unlinkSync(target);
+      if (live && live.dev === source.dev && live.ino === source.ino) fs.unlinkSync(target);
     }
     throw err;
   } finally {
@@ -202,52 +176,67 @@ export async function installOrUpdateOfficialClaude(adapter: ToolAdapter, ctx: A
     return recordNetworkFailure(layout, state, 'claude', current, healthy, err, Boolean(opts.dryRun));
   }
 
-  if (healthy && !usingLegacy && current.version && semverCompare(current.version, latest) >= 0) {
-    if (opts.dryRun) return {
-      tool: 'claude', ok: true, action: 'Would reuse', version: current.version,
-      detail: hadLegacy ? 'Would check the previous npm installation for cleanup' : 'Current version retained',
-    };
-    let cleaned = false;
-    if (hadLegacy && !platform.processes.findUsingPath(legacyDir).length) {
-      try { cleaned = uninstallManagedNpmPackage(layout, platform, 'claude', LEGACY_PKG); }
-      catch (err) { appendLog(layout, `claude legacy cleanup failed: ${sanitizeDetail((err as Error).message)}`); }
-    }
-    const pendingCleanup = cleanupManagedReleases(ctx, current.version, backlog);
-    recordToolState(state, 'claude', { installed: true, version: current.version, source: SOURCE, pkg: null, lastResult: 'Reused', lastError: null, pendingCleanup });
-    if (!opts.dryRun && !opts.scheduled) appendLog(layout, `claude reused: ${current.version}${cleaned ? ' (removed previous npm installation)' : ''}`);
-    const detail = hadLegacy && !cleaned ? 'Previous npm installation retained' : 'Current version retained';
-    return { tool: 'claude', ok: true, action: 'Reused', version: current.version, detail: pendingCleanup.length ? detail + ', cleanup pending' : detail };
-  }
-  if (opts.dryRun) {
-    return { tool: 'claude', ok: true, action: current.installed ? 'Would update' : 'Would install', version: latest, detail: usingLegacy ? `Migrate npm → native ${latest}` : `${current.version || 'not installed'} → ${latest}` };
-  }
+  const reuse = healthy && !usingLegacy && current.version && semverCompare(current.version, latest) >= 0
+    ? current.version : null;
   const checkBusy = () => checkInUseDeferred(layout, platform, state, 'claude',
-    [versionsDir, layout.claudeVendorEntry(), legacyDir].filter(dir => fs.existsSync(dir)),
-    current, current.installed || hadLegacy);
-  const busy = checkBusy();
-  if (busy) return busy;
+    [versionsDir, layout.claudeVendorEntry(), legacyDir].filter(dir => fs.existsSync(dir)), current);
+  if (!reuse && !opts.dryRun) {
+    const busy = checkBusy();
+    if (busy) return busy;
+  }
 
   let staging: string | undefined;
   try {
     const pk = platformKey(layout.platform);
-    const prev = previous?.managedVersion;
-    let checksum = previous?.managedSha256;
-    // Older records need independent confirmation before we can replace the entry.
-    if (prev && !checksum && prev === current.version && healthy && !usingLegacy && /^\d+\.\d+\.\d+$/.test(prev)) {
-      try {
-        checksum = (await releaseManifest(prev, pk)).checksum;
-      } catch {
-        // If an old release manifest is no longer served, cross-check against versions/<prev>.
-        checksum = fileSha256(path.join(versionsDir, prev)) ?? undefined;
+    const ownership = { ...previous };
+    const entry = layout.claudeVendorEntry();
+    if (fs.lstatSync(entry, { throwIfNoEntry: false })) {
+      if (healthy && !usingLegacy && (!ownership.managedVersion ||
+          (!ownership.managedSha256 && current.version && current.version !== ownership.managedVersion))) {
+        // A verified external entry may be upgraded, but its original release is never ours to delete.
+        if (opts.dryRun && !current.version) {
+          return { tool: 'claude', ok: true, action: 'Would verify', detail: 'Check the installed version and official checksum before adoption' };
+        }
+        ownership.managedVersion = current.version;
+        ownership.reusedRelease = true;
+        ownership.managedSha256 = null;
       }
+      const version = ownership.managedVersion;
+      if (version && /^\d+\.\d+\.\d+$/.test(version) && !ownership.managedSha256) {
+        try {
+          ownership.managedSha256 = (await releaseManifest(version, pk)).checksum;
+        } catch (err) {
+          throw new Error(`Cannot verify Claude ${version} against its official manifest. Left intact. ${(err as Error).message}`);
+        }
+      }
+      checkVendorEntry(layout, ownership);
     }
-    const ownership = { ...previous, managedSha256: checksum };
-    checkVendorEntry(layout, ownership);
+    if (opts.dryRun) {
+      const action = reuse ? 'Would reuse' : current.installed ? 'Would update' : 'Would install';
+      const detail = reuse ? 'Current version retained' : usingLegacy ? `Migrate npm → native ${latest}` : `${current.version || 'not installed'} → ${latest}`;
+      return { tool: 'claude', ok: true, action, version: reuse ?? latest, detail };
+    }
+
+    const prev = ownership.managedVersion;
+    const checksum = ownership.managedSha256;
+    const cleanupLegacy = () => {
+      if (!hadLegacy || platform.processes.findUsingPath(legacyDir).length) return false;
+      try { return uninstallManagedNpmPackage(layout, platform, 'claude', LEGACY_PKG); }
+      catch (err) { appendLog(layout, `claude legacy cleanup failed: ${sanitizeDetail((err as Error).message)}`); return false; }
+    };
+    if (reuse) {
+      const cleaned = cleanupLegacy();
+      const pendingCleanup = cleanupManagedReleases(ctx, reuse, backlog);
+      recordToolState(state, 'claude', { version: current.version, managedVersion: prev, managedSha256: checksum,
+        reusedRelease: ownership.reusedRelease, source: SOURCE, pkg: null, lastResult: 'Reused', lastError: null, pendingCleanup });
+      if (!opts.scheduled) appendLog(layout, `claude reused: ${current.version}${cleaned ? ' (removed previous npm installation)' : ''}`);
+      const detail = hadLegacy && !cleaned ? 'Previous npm installation retained' : 'Current version retained';
+      return { tool: 'claude', ok: true, action: 'Reused', version: reuse, detail: pendingCleanup.length ? detail + ', cleanup pending' : detail };
+    }
+
     const pm = await releaseManifest(latest, pk);
     fs.mkdirSync(versionsDir, { recursive: true });
-    fs.mkdirSync(layout.stagingDir, { recursive: true, mode: 0o700 });
-    staging = path.join(layout.stagingDir, `claude-${latest}-${Date.now()}-${process.pid}`);
-    fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+    staging = fs.mkdtempSync(path.join(versionsDir, '.agx-download-'));
     const stagedBin = path.join(staging, path.basename(layout.claudeVendorEntry()));
     const binName = pm.binary || (layout.platform === 'win32' ? 'claude.exe' : 'claude');
     process.stderr.write(`Downloading Claude Code ${latest} (${pk})...\n`);
@@ -256,20 +245,18 @@ export async function installOrUpdateOfficialClaude(adapter: ToolAdapter, ctx: A
     const deferred = checkBusy();
     if (deferred) return deferred;
     const placed = swapClaudeBinary(layout, stagedBin, latest, dl.sha256, ownership);
-    const reusedRelease = !placed && (prev !== latest || previous?.reusedRelease === true);
-    if (prev && checksum && !previous?.reusedRelease) backlog.push({ version: prev, sha256: checksum });
+    const reusedRelease = !placed && (prev !== latest || ownership.reusedRelease === true);
+    if (prev && checksum && !ownership.reusedRelease) backlog.push({ version: prev, sha256: checksum });
     const pendingCleanup = cleanupManagedReleases(ctx, latest, backlog);
-    let cleaned = false;
-    if (hadLegacy && !platform.processes.findUsingPath(legacyDir).length) {
-      try { cleaned = uninstallManagedNpmPackage(layout, platform, 'claude', LEGACY_PKG); } catch (e) { appendLog(layout, `claude legacy cleanup failed: ${sanitizeDetail((e as Error).message)}`); }
-    }
+    const cleaned = cleanupLegacy();
     const action = usingLegacy ? 'Reinstalled' : !current.installed ? 'Installed' : current.version === latest ? 'Reinstalled' : 'Updated';
     const change = [usingLegacy && 'Migrated from npm to native release', cleaned && 'removed previous npm installation', hadLegacy && !cleaned && 'previous npm installation retained'].filter(Boolean).join(', ') || `${current.version || 'not installed'} → ${latest}`;
     const detail = pendingCleanup.length ? change + ', cleanup pending' : change;
-    recordToolState(state, 'claude', { installed: true, version: latest, managedVersion: latest, managedSha256: dl.sha256, reusedRelease, pendingCleanup, source: SOURCE, pkg: null, lastResult: action, lastError: null, installedAt: current.installed ? state.tools?.claude?.installedAt : nowIso() });
+    recordToolState(state, 'claude', { version: latest, managedVersion: latest, managedSha256: dl.sha256, reusedRelease, pendingCleanup, source: SOURCE, pkg: null, lastResult: action, lastError: null, installedAt: current.installed ? state.tools?.claude?.installedAt : nowIso() });
     appendLog(layout, `claude ${action}: ${detail}`);
     return { tool: 'claude', ok: true, action, version: latest, detail };
   } catch (err) {
+    if (opts.dryRun) return { tool: 'claude', ok: false, action: 'Blocked', detail: sanitizeDetail((err as Error).message) };
     const actual = adapter.inspect(layout, { inspectOnly: true, fallbackVersion: current.version });
     return recordInstallFailure(layout, state, 'claude', actual, err);
   } finally {

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  backupFile, checkManagedDirectories, cleanSecretEnv, ensureFileContent,
+  backupFile, createStage, checkManagedDirectories, cleanSecretEnv, ensureFileContent,
   checkPackageCompatibility, inspectManagedPrefix, parseVersion, satisfiesNodeRange, semverCompare,
 } from '../dist/core/system.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, createLayout } from '../dist/core/paths.js';
@@ -138,15 +138,18 @@ test('Windows npm upgrades work twice in paths with spaces and leave no cache in
 
 test('Claude preview skips legacy cleanup and process checks', async (t) => {
   const { home, env, write } = fixture(t);
-  const ctx = createContext({ home, env });
+  const ctx = createContext({ home, env, platformName: 'win32' });
   const state = loadState(ctx.layout);
   const { installOrUpdateTool } = await import('../dist/services.js');
-  state.tools.claude = { installed: true, version: '1.2.3' };
+  state.tools.claude = { management: 'managed', version: '1.2.3' };
   write(ctx.layout.claudeVendorEntry(), 'fixture');
   const legacy = path.join(ctx.layout.appDir('claude'), 'node_modules', '@anthropic-ai', 'claude-code', 'package.json');
   write(legacy, '{}');
   const before = JSON.stringify(state);
-  t.mock.method(globalThis, 'fetch', async () => new Response('1.2.3'));
+  const { createHash } = await import('node:crypto');
+  const checksum = createHash('sha256').update('fixture').digest('hex');
+  t.mock.method(globalThis, 'fetch', async input => String(input).endsWith('/latest') ? new Response('1.2.3')
+    : Response.json({ platforms: { ['win32-' + process.arch]: { checksum } } }));
   const probe = t.mock.method(ctx.platform.processes, 'findUsingPath', () => []);
   const result = await installOrUpdateTool('claude', ctx, state, { dryRun: true });
   assert.equal(result.action, 'Would reuse');
@@ -166,7 +169,7 @@ test('removal ignores a legacy root outside the user profile', (t) => {
   write(path.join(custom, 'bin', 'codex.cmd'), 'keep');
   assert.doesNotMatch(removeTool(ctx, 'codex', { dryRun: true }).detail, /would uninstall npm/);
   assert.equal(removeTool(ctx, 'codex').action, 'Unbound');
-  assert.ok(loadState(ctx.layout).tools.codex.disabled);
+  assert.equal(loadState(ctx.layout).tools.codex.management, 'disabled');
   assert.equal(fs.readFileSync(path.join(custom, 'bin', 'codex.cmd'), 'utf8'), 'keep');
 });
 
@@ -324,11 +327,21 @@ test('state migrates v1 schemas in memory without losing opt-outs', (t) => {
   const layout = createLayout({ home, env });
   const v1 = { schemaVersion: 1, tools: { codex: { disabled: true, installed: false } } };
   const migrated = migrateState(v1);
-  assert.equal(migrated.schemaVersion, 2);
+  assert.equal(migrated.schemaVersion, 3);
   assert.equal(migrated.provider, 'deepseek');
-  assert.equal(migrated.tools.codex.disabled, true);
+  assert.deepEqual(migrated.tools.codex, { management: 'disabled' });
   saveState(layout, migrated);
-  assert.equal(loadState(layout).tools.codex.disabled, true);
+  assert.equal(loadState(layout).tools.codex.management, 'disabled');
+  const v2 = migrateState({ schemaVersion: 2, tools: {
+    pi: { managed: true, installed: false, bound: true },
+    agy: { removalPending: true, disabled: true, managed: false },
+    codex: { installed: true, version: '1.2.3' },
+  } });
+  assert.deepEqual(v2.tools, {
+    pi: { management: 'managed' },
+    agy: { management: 'removing' },
+    codex: { management: 'managed', version: '1.2.3' },
+  });
 });
 
 test('atomic directory lock prevents concurrent acquisition and recovers stale locks', async (t) => {
@@ -514,64 +527,44 @@ test('darwin Keychain remove returns false when item is missing (exit 44) and th
   assert.throws(() => createPlatform(layout).credentials.remove('deepseek'), /permission denied/);
 });
 
-test('linux systemd-creds reads legacy agents- name read-only and migrates safely under flock', { skip: !linux }, (t) => {
+test('systemd-creds reads legacy items without rewriting them', { skip: !linux }, t => {
   const { home, env, write } = fixture(t);
-  const logFile = path.join(home, 'creds.log');
-  const hookFile = path.join(home, 'on-encrypt.sh');
-  const fakeCreds = `#!/bin/sh
-echo "$@" >> "${logFile}"
+  const layout = createLayout({ home, env });
+  const file = layout.credentialFile();
+  write(file, 'legacy ciphertext');
+  write(path.join(home, 'systemd-creds'), `#!/bin/sh
+[ "$1" = decrypt ] && [ "$3" = --name=agents-deepseek ] || exit 1
+printf fixture
+`);
+  const { credentials } = createPlatform(layout);
+  assert.deepEqual(credentials.read(), { key: 'fixture', backend: 'systemd-creds' });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'legacy ciphertext');
+  assert.equal(credentials.remove(), true);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('systemd credential replacement is atomic and preserves a previous key on failure', { skip: !linux }, t => {
+  const { home, env, write } = fixture(t);
+  const layout = createLayout({ home, env });
+  const tool = path.join(home, 'systemd-creds');
+  write(tool, `#!/bin/sh
 case "$1" in
-  encrypt)
-    if [ -f "${hookFile}" ]; then sh "${hookFile}"; fi
-    name=""
-    for a in "$@"; do case "$a" in --name=*) name="\${a#--name=}";; esac; done
-    data=$(cat)
-    printf "ENC:%s:%s" "$name" "$data"
-    ;;
+  encrypt) read -r value; printf 'ENC:%s' "$value" ;;
   decrypt)
-    name=""
-    for a in "$@"; do case "$a" in --name=*) name="\${a#--name=}";; esac; done
-    raw=$(cat "$4" 2>/dev/null || cat)
-    prefix="ENC:$name:"
-    case "$raw" in
-      "$prefix"*) printf "%s" "\${raw#$prefix}" ;;
-      *) exit 1 ;;
-    esac
-    ;;
+    if [ "$4" = "-" ]; then read -r value; else read -r value < "$4"; fi
+    printf '%s' "\${value#ENC:}" ;;
 esac
-`;
-  write(path.join(home, 'systemd-creds'), fakeCreds);
-  const hostFlock = ['/usr/bin/flock', '/bin/flock'].find((p) => fs.existsSync(p));
-  if (hostFlock) fs.symlinkSync(hostFlock, path.join(home, 'flock'));
-  const layout = createLayout({ home, env: { ...env, PATH: home }, platform: 'linux' });
-  const credFile = layout.credentialFile('deepseek');
-  fs.mkdirSync(layout.credsDir, { recursive: true });
-  fs.writeFileSync(credFile, 'ENC:agents-deepseek:sk-legacy-12345');
-
-  // Default read() is strictly read-only.
-  const ro = createPlatform(layout).credentials.read('deepseek');
-  assert.deepEqual(ro, { key: 'sk-legacy-12345', backend: 'systemd-creds' });
-  assert.equal(fs.readFileSync(credFile, 'utf8'), 'ENC:agents-deepseek:sk-legacy-12345');
-
-  if (hostFlock) {
-    // Race 1: concurrent remove during migration must not resurrect old credential.
-    write(hookFile, `rm -f "${credFile}"\n`);
-    createPlatform(layout).credentials.read('deepseek', { migrate: true });
-    assert.equal(fs.existsSync(credFile), false);
-
-    // Race 2: concurrent save during migration must not overwrite the new credential.
-    fs.writeFileSync(credFile, 'ENC:agents-deepseek:sk-legacy-12345');
-    write(hookFile, `printf 'ENC:agx-deepseek:sk-new-99999' > "${credFile}"\n`);
-    createPlatform(layout).credentials.read('deepseek', { migrate: true });
-    assert.equal(fs.readFileSync(credFile, 'utf8'), 'ENC:agx-deepseek:sk-new-99999');
-
-    // Normal migration succeeds when file is unchanged.
-    fs.rmSync(hookFile, { force: true });
-    fs.writeFileSync(credFile, 'ENC:agents-deepseek:sk-legacy-12345');
-    const migrated = createPlatform(layout).credentials.read('deepseek', { migrate: true });
-    assert.deepEqual(migrated, { key: 'sk-legacy-12345', backend: 'systemd-creds' });
-    assert.equal(fs.readFileSync(credFile, 'utf8'), 'ENC:agx-deepseek:sk-legacy-12345');
-  }
+`);
+  const { credentials } = createPlatform(layout);
+  assert.equal(credentials.save('first').backend, 'systemd-creds');
+  credentials.save('second');
+  const file = layout.credentialFile();
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(credentials.read().key, 'second');
+  write(tool, '#!/bin/sh\nread -r input\nexit 1\n');
+  assert.throws(() => credentials.save('third'), /encryption failed/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'ENC:second');
+  assert.deepEqual(fs.readdirSync(layout.credsDir), [path.basename(file)]);
 });
 
 test('matchesWindowsProcessPath handles spaces, slashes, siblings, apostrophes, dot-dot, and exact files', () => {
@@ -687,8 +680,8 @@ test('removeTool preserves Claude ownership record when vendor binary is kept', 
   const res = removeTool(ctx, 'claude');
   assert.equal(res.vendorKept, true);
   const after = loadState(layout).tools.claude;
-  assert.equal(after.disabled, true);
-  assert.equal(after.bound, false);
+  assert.equal(after.management, 'disabled');
+  assert.equal(Object.hasOwn(after, 'bound'), false);
   assert.equal(after.managedVersion, '1.0.1');
   assert.equal(after.managedSha256, 'abc123');
 });
@@ -782,27 +775,26 @@ test('deployAll dry-run probes concurrently without creating managed directories
   });
 });
 
-test('cleanupStaging removes orphaned staging and atomic temp artifacts', (t) => {
-  const { home, env, write } = fixture(t);
-  const layout = createLayout({ home, env });
-  write(path.join(layout.stagingDir, 'codex-1.0.0-1700000000000-1234', 'pkg.tgz'), 'junk');
-  write(path.join(layout.stagingDir, 'claude-swap-1.0.1-1700000000000-1234', 'claude'), 'junk');
-  fs.mkdirSync(path.join(layout.backupsDir, 'codex-1.0.0-empty'), { recursive: true });
-  write(path.join(layout.backupsDir, 'codex-1.0.0-retained', 'previous', 'keep'), 'keep');
-  write(path.join(layout.managedRoot, 'state.json.tmp-123-456'), '{}');
-  write(path.join(layout.binDir, 'claude.rollback-123-456'), 'junk');
-  write(path.join(layout.credsDir, 'deepseek.cred.tmp-123-456'), 'junk');
-  write(path.join(layout.credsDir, 'deepseek.cred.expected-123-456'), 'junk');
-  write(path.join(layout.credsDir, 'deepseek.dpapi.tmp-123-456'), 'junk');
-  const removed = cleanupStaging(layout);
-  assert.equal(removed, 8);
-  assert.deepEqual(fs.readdirSync(layout.stagingDir), []);
-  assert.deepEqual(fs.readdirSync(layout.backupsDir), ['codex-1.0.0-retained']);
-  assert.equal(fs.existsSync(path.join(layout.managedRoot, 'state.json.tmp-123-456')), false);
-  assert.equal(fs.existsSync(path.join(layout.binDir, 'claude.rollback-123-456')), false);
-  assert.equal(fs.existsSync(path.join(layout.credsDir, 'deepseek.cred.tmp-123-456')), false);
-  assert.equal(fs.existsSync(path.join(layout.credsDir, 'deepseek.cred.expected-123-456')), false);
-  assert.equal(fs.existsSync(path.join(layout.credsDir, 'deepseek.dpapi.tmp-123-456')), false);
+test('cleanup only removes marked work and exact platform temp files', t => {
+  for (const platform of ['linux', 'win32', 'darwin']) {
+    const { home, env, write } = fixture(t);
+    const layout = createLayout({ home, env, platform });
+    const stage = createStage(layout, 'codex');
+    const keep = [
+      path.join(layout.stagingDir, 'codex-123456', 'note'),
+      path.join(layout.stagingDir, 'deploy-archive', 'keep'),
+      path.join(layout.backupsDir, 'codex-1.0.0-retained', 'previous', 'keep'),
+      path.join(layout.credsDir, 'other.dpapi.tmp-123-456'),
+      path.join(layout.credsDir, 'deepseek.cred.expected-123-456'),
+      path.join(layout.credsDir, platform === 'linux' ? 'deepseek.dpapi.tmp-123-456' : 'deepseek.cred.tmp-123-456'),
+    ];
+    const remove = [layout.stateFile + '.tmp-123-456', layout.managedBin('claude') + '.tmp-123-456'];
+    if (platform !== 'darwin') remove.push(layout.credentialFile() + '.tmp-123-456');
+    for (const file of [...keep, ...remove]) write(file, 'fixture');
+    assert.equal(cleanupStaging(layout), remove.length + 1);
+    for (const file of [stage, ...remove]) assert.equal(fs.existsSync(file), false);
+    for (const file of keep) assert.equal(fs.readFileSync(file, 'utf8'), 'fixture');
+  }
 });
 
 test('all platforms use the same fixed root regardless of the environment', (t) => {

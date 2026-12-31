@@ -4,12 +4,16 @@ import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import { withLock } from '../dist/core/lock.js';
 import { loadState } from '../dist/core/state.js';
-import { checkLayoutDirectory } from '../dist/core/system.js';
+import { checkLayoutDirectory, satisfiesNodeRange } from '../dist/core/system.js';
 import { checkLaunchers, createContext, ensureLaunchers } from '../dist/services.js';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const ctx = createContext();
 const { layout } = ctx;
+const { engines } = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
+if (!satisfiesNodeRange(engines.node, process.versions.node)) throw new Error(`Requires Node.js ${engines.node}`);
+if (!ctx.platform.capabilities.manage) throw new Error(`Unsupported platform ${layout.platform}`);
+if (process.platform !== 'win32') process.umask(0o077);
 
 // Only replace a recognized manager installation, including on the first deployment.
 function checkExistingLibrary() {
@@ -38,15 +42,6 @@ async function deploy() {
   checkExistingLibrary();
   checkLaunchers(ctx, state);
   checkLayoutDirectory(layout, layout.stagingDir);
-  if (fs.existsSync(layout.stagingDir)) {
-    for (const item of fs.readdirSync(layout.stagingDir, { withFileTypes: true })) {
-      if (!item.isDirectory() || item.isSymbolicLink() || !/^deploy-[A-Za-z0-9_-]{6,}$/.test(item.name)) continue;
-      const candidate = path.join(layout.stagingDir, item.name);
-      if (!fs.existsSync(path.join(candidate, 'previous'))) {
-        fs.rmSync(candidate, { recursive: true, force: true });
-      }
-    }
-  }
   const stage = fs.mkdtempSync(path.join(layout.stagingDir, 'deploy-'));
   const next = path.join(stage, 'next');
   const previous = path.join(stage, 'previous');

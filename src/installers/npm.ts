@@ -5,7 +5,7 @@ import type { AppContext, AppLayout, AppState, InstallOptions, PlatformDriver, T
 import { fetchJson } from '../core/http.js';
 import { appendLog, recordToolState } from '../core/state.js';
 import {
-  buildInstallEnv, checkPackageCompatibility, cleanSecretEnv, findExecutable,
+  buildInstallEnv, createStage, checkPackageCompatibility, cleanSecretEnv, findExecutable,
   inspectManagedPrefix, isPrerelease, isValidVersion, nowIso, runVersionCheck,
   safeRm, semverCompare, shortOutput,
 } from '../core/system.js';
@@ -100,18 +100,18 @@ export async function installOrUpdateNpm(adapter: ToolAdapter, ctx: AppContext &
 
   if (isPrerelease(latest)) {
     const action = current.installed && healthy ? 'Reused (skipped prerelease)' : 'Pending (latest is a prerelease)';
-    recordToolState(state, adapter.name, { installed: current.installed, version: current.version || null, source: current.source, lastResult: action });
+    recordToolState(state, adapter.name, { version: current.version || null, source: current.source, lastResult: action });
     return { tool: adapter.name, ok: Boolean(current.installed && healthy), action, version: current.version || null, detail: `latest=${latest} is a prerelease` };
   }
   const compat = checkPackageCompatibility(vmeta, { platform: layout.platform });
   if (compat) {
     const action = current.installed && healthy ? 'Reused (incompatible platform)' : 'Pending (incompatible platform)';
-    recordToolState(state, adapter.name, { installed: current.installed, version: current.version || null, source: current.source, lastResult: action });
+    recordToolState(state, adapter.name, { version: current.version || null, source: current.source, lastResult: action });
     if (!opts.dryRun) appendLog(layout, `${adapter.name} ${action}: ${compat}`);
     return { tool: adapter.name, ok: Boolean(current.installed && healthy), action, version: current.version || null, detail: compat };
   }
   if (current.installed && healthy && current.version && semverCompare(current.version, latest) >= 0) {
-    recordToolState(state, adapter.name, { installed: true, version: current.version, source: current.source, pkg, lastResult: 'Reused', lastError: null });
+    recordToolState(state, adapter.name, { version: current.version, source: current.source, pkg, lastResult: 'Reused', lastError: null });
     if (!opts.dryRun && !opts.scheduled) appendLog(layout, `${adapter.name} reused: ${current.version}`);
     return { tool: adapter.name, ok: true, action: 'Reused', version: current.version, detail: `Current release: ${latest}` };
   }
@@ -123,9 +123,10 @@ export async function installOrUpdateNpm(adapter: ToolAdapter, ctx: AppContext &
   const busy = checkBusy();
   if (busy) return busy;
 
-  const staging = path.join(layout.stagingDir, `${adapter.name}-${latest}-${Date.now()}-${process.pid}`);
-  fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+  const work = createStage(layout, adapter.name);
+  const staging = path.join(work, 'next');
   try {
+    fs.mkdirSync(staging);
     const npm = resolveNpmCommand(layout.env, layout.platform);
     if (!npm) throw new Error('Missing npm command');
     fs.writeFileSync(path.join(staging, 'package.json'), JSON.stringify({ name: `agx-${adapter.name}`, private: true, version: '0.0.0', description: 'Managed by agx' }, null, 2) + '\n');
@@ -135,7 +136,7 @@ export async function installOrUpdateNpm(adapter: ToolAdapter, ctx: AppContext &
       {
         cwd: staging,
         // Keep npm downloads out of the user's shared cache.
-        env: { ...buildInstallEnv(layout.env), npm_config_cache: path.join(staging, '.npm-cache') },
+        env: { ...buildInstallEnv(layout.env), npm_config_cache: path.join(work, 'cache') },
         encoding: 'utf8', timeout: 20 * 60 * 1000, maxBuffer: 60 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
@@ -148,19 +149,17 @@ export async function installOrUpdateNpm(adapter: ToolAdapter, ctx: AppContext &
     if (!stageCheck.ok || !stageCheck.version || semverCompare(stageCheck.version, latest) !== 0) {
       throw new Error(`Staging check failed: ${stageCheck.error || stageCheck.version || 'mismatch'}`);
     }
-    // The staging directory becomes the live prefix. Keep the download cache out of it.
-    fs.rmSync(path.join(staging, '.npm-cache'), { recursive: true, force: true });
     const deferred = checkBusy();
     if (deferred) return deferred;
     const finalVer = swapStaging(layout, adapter, staging, latest, current.version);
     const action = !current.installed ? 'Installed' : current.version === latest ? 'Reinstalled' : 'Updated';
-    recordToolState(state, adapter.name, { installed: true, version: finalVer, source: current.source, pkg, lastResult: action, lastError: null, installedAt: current.installed ? state.tools?.[adapter.name]?.installedAt : nowIso() });
+    recordToolState(state, adapter.name, { version: finalVer, source: current.source, pkg, lastResult: action, lastError: null, installedAt: current.installed ? state.tools?.[adapter.name]?.installedAt : nowIso() });
     appendLog(layout, `${adapter.name} ${action}: ${current.version || 'none'} -> ${finalVer}`);
     return { tool: adapter.name, ok: true, action, version: finalVer, detail: `${current.version || 'not installed'} → ${finalVer}` };
   } catch (err) {
     const actual = adapter.inspect(layout, { inspectOnly: true });
     return recordInstallFailure(layout, state, adapter.name, actual, err);
   } finally {
-    safeRm(staging);
+    safeRm(work);
   }
 }

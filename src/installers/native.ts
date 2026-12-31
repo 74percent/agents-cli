@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import type { AppContext, AppState, InstallOptions, ToolActionResult, ToolAdapter } from '../core/contracts.js';
 import { httpRequest } from '../core/http.js';
 import { appendLog, recordToolState } from '../core/state.js';
-import { buildInstallEnv, findExecutable, isMuslLinux, safeRm, sanitizeDetail, shortOutput } from '../core/system.js';
+import { buildInstallEnv, createStage, findExecutable, isMuslLinux, safeRm, sanitizeDetail, shortOutput } from '../core/system.js';
 
 export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppContext & { state: AppState }, opts: InstallOptions = {}): Promise<ToolActionResult> {
   const { layout, platform, state } = ctx;
@@ -13,13 +13,13 @@ export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppC
   const installed = adapter.inspect(layout, { inspectOnly: Boolean(opts.dryRun), fallbackVersion: state.tools?.[adapter.name]?.version });
   if (installed.installed && !installed.healthy) return { tool: adapter.name, ok: false, action: 'Failed', detail: 'Existing vendor entry failed its version check.' };
   if (installed.installed) {
-    recordToolState(state, adapter.name, { installed: true, version: installed.version || null, source: installed.source, lastResult: 'Vendor managed (detected)' });
+    recordToolState(state, adapter.name, { version: installed.version || null, source: installed.source, lastResult: 'Vendor managed (detected)' });
     if (!opts.dryRun && !opts.scheduled) appendLog(layout, `${adapter.name} reused, vendor managed: ${installed.version || 'unknown'}`);
     return { tool: adapter.name, ok: true, action: 'Reused', version: installed.version || null, detail: 'Native installation, vendor updates' };
   }
   if (!isWin && !opts.scriptPath) {
     if (layout.platform === 'linux' && isMuslLinux()) {
-      return { tool: adapter.name, ok: false, action: 'Unsupported', detail: 'The agy installer requires glibc on Linux. Alpine (musl) is unsupported.' };
+      return { tool: adapter.name, ok: false, action: 'Unsupported', detail: 'The agy installer requires glibc on Linux. musl is unsupported.' };
     }
     const missing = [];
     if (!fs.existsSync('/bin/bash')) missing.push('bash');
@@ -30,8 +30,7 @@ export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppC
   if (!url || !['linux', 'darwin', 'win32'].includes(layout.platform)) {
     return { tool: adapter.name, ok: false, action: 'Unsupported', version: null, detail: `Vendor installer automation is not supported on ${layout.platform}` };
   }
-  const staging = path.join(layout.stagingDir, `${adapter.name}-install-${Date.now()}`);
-  fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+  const staging = createStage(layout, adapter.name);
   try {
     const response = opts.scriptPath
       ? { status: 200, body: fs.readFileSync(opts.scriptPath) }
@@ -50,12 +49,12 @@ export async function installOrReuseNativeVendor(adapter: ToolAdapter, ctx: AppC
     if (r.status !== 0) throw new Error(`Vendor installer failed: ${shortOutput(`${r.stderr || ''} ${r.stdout || ''}`) || `exit code ${r.status}`}`);
     const check = adapter.inspect(layout, { inspectOnly: false });
     if (!check.installed || !check.healthy) throw new Error(`${adapter.name} installed but version check failed`);
-    recordToolState(state, adapter.name, { installed: true, version: check.version || null, source: check.source, lastResult: 'Installed (native)' });
+    recordToolState(state, adapter.name, { version: check.version || null, source: check.source, lastResult: 'Installed (native)' });
     appendLog(layout, `${adapter.name} installed: ${check.version || 'unknown'}`);
     return { tool: adapter.name, ok: true, action: 'Installed', version: check.version || null, detail: 'Native installation, vendor updates' };
   } catch (err) {
     const msg = sanitizeDetail((err as Error).message);
-    recordToolState(state, adapter.name, { installed: Boolean(adapter.resolveBin(layout)), lastResult: `failed: ${msg}` });
+    recordToolState(state, adapter.name, { lastResult: `failed: ${msg}` });
     appendLog(layout, `${adapter.name} installation failed: ${msg}`);
     return { tool: adapter.name, ok: false, action: 'Failed', version: null, detail: msg };
   } finally {

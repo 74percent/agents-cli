@@ -167,7 +167,7 @@ await test('npm removes its own package, keeps data, and respects opt-out on upd
     assert.equal(runCli(['remove', 'codex'], { home }).status, 0);
     assert.equal(runCli(['update', '--scheduled'], { home }).status, 0);
     assert.equal(fs.existsSync(entry), false);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'state.json'))).tools.codex.disabled, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'state.json'))).tools.codex.management, 'disabled');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

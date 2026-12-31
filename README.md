@@ -1,7 +1,7 @@
 # agx
 
 Inspect and manage Pi, OpenCode, Codex, Claude Code, and agy from one terminal on
-**Linux (incl. WSL), macOS, and Windows**. Each tool keeps its own configuration, history,
+**Linux, macOS, and Windows**. Each tool keeps its own configuration, history,
 and data directories.
 
 Requires Node.js 22.19 or newer and npm. Written in strict TypeScript (`src/` → `dist/`).
@@ -23,18 +23,16 @@ provider, or read vendor credentials.
 
 ## Deploy
 
-| Platform | Command | Default entry |
-| --- | --- | --- |
-| Linux / WSL | `npm run deploy:ubuntu` | `~/.agx/bin/agx` |
-| macOS | `npm run deploy:macos` | `~/.agx/bin/agx` |
-| Windows | `npm run deploy:windows` | `%USERPROFILE%\.agx\bin\agx.cmd` |
+Run `npm run deploy` on Linux, macOS, or Windows. agx uses the current operating
+system's tools and services. The entry point is `~/.agx/bin/agx` on Linux and macOS
+or `%USERPROFILE%\.agx\bin\agx.cmd` on Windows.
 
 agx always uses `~/.agx` under the current user profile. Deployment, launchers and
 scheduled updates share this location. Vendor configuration and data stay in their
 original locations. Deployment stages dependencies and checks the existing library
 before replacing it.
 
-On first use, invoke the full entry path in the table with `init` to configure PATH.
+On first use, invoke the full entry path above with `init` to configure PATH.
 Open a new terminal to use the short command. `--dry-run` may contact release services
 but skips vendor execution, credential prompts, installation, and scheduling.
 
@@ -68,18 +66,23 @@ scheduled update retries the repair. Use `agx remove <tool>` to opt out and
 `agx install <tool>` to re-enable it. The JSON output of `list` and `info` reports
 `managed` separately from `installed`. If removal is interrupted, `removalPending`
 remains true. Both `init` and automatic updates skip the tool until you retry
-`agx remove <tool>` or successfully run `agx install <tool>`.
+`agx remove <tool>` or successfully run `agx install <tool>`. agx reads older state files and writes
+schema version 3 on the next change. It checks installation and launcher status
+directly on disk.
+
+agx checks an existing Claude entry against the official release manifest before
+managing it. If verification fails, the entry stays in place. An adopted release
+file remains on disk when agx later switches the launcher to a newer version.
 
 After a Claude upgrade, agx retries cleanup of busy older releases on later updates,
 including checks that reuse the current version. It only removes recorded files
-whose content still matches the expected checksum. A matching version file that
-predates the managed installation is reused and left in place during later upgrades.
+whose content still matches the expected checksum.
 
 Tools: `pi`, `opencode`, `codex`, `claude`, `agy`. Providers: `deepseek`, `none`.
 Exit codes: `0` success, `1` operational failure, `2` invalid usage, `130` cancelled prompt.
 
 On Linux the agy installer requires glibc, Bash, and either curl or wget. On
-Alpine, agx reports that agy is unsupported and continues managing the other tools.
+musl systems, agx reports that agy is unsupported and continues managing the other tools.
 
 ## Platform backends
 

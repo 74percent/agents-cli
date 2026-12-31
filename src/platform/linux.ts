@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { AppLayout, CredentialStatus, PlatformDriver } from '../core/contracts.js';
-import { checkLayoutDirectory, cleanSecretEnv, ensureFileContent, findExecutable, NoSecureStoreError, nowIso, safeRm, sanitizeDetail, shortOutput } from '../core/system.js';
+import { checkLayoutDirectory, cleanSecretEnv, ensureFileContent, findExecutable, NoSecureStoreError, nowIso, sanitizeDetail, shortOutput, writeFileAtomic } from '../core/system.js';
 import { appendLog } from '../core/state.js';
 import { createPosixProfile, createPosixShims, registerCronFallback } from './posix.js';
 
@@ -56,7 +56,7 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
   let cachedSystemd: boolean | undefined;
   const systemdOk = (): boolean => {
     if (cachedSystemd !== undefined) return cachedSystemd;
-    const bin = findExecutable('systemd-creds', layout.env.PATH, 'linux');
+    const bin = find('systemd-creds');
     if (!bin) return (cachedSystemd = false);
     const enc = runTool(bin, ['encrypt', '--user', '--with-key=auto', '--name=agx-probe', '-', '-'], { input: 'probe', timeout: 10_000 });
     if (enc.error || enc.status !== 0 || !enc.stdout) return (cachedSystemd = false);
@@ -90,13 +90,6 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
     return { available: false, backend: null, detail: `${service.detail} systemd-creds --user is unavailable. Refusing plaintext storage.` };
   }
 
-  const credLockFile = (providerId: string): string => {
-    fs.mkdirSync(layout.lockDir, { recursive: true, mode: 0o700 });
-    return path.join(layout.lockDir, `cred-${providerId}.lock`);
-  };
-  // BusyBox lacks flock -w. runTool bounds the blocking wait on all Linux builds.
-  const flockBin = () => findExecutable('flock', layout.env.PATH, 'linux');
-
   return {
     name: 'linux',
     capabilities: { manage: true, credentials: true, schedule: true, nativeBash: true },
@@ -107,71 +100,26 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         return s.backend === 'secret-tool' ? `Secret Service(service=${SERVICE}, key=${providerId}-api-key)`
           : s.backend === 'systemd-creds' ? layout.credentialFile(providerId) : 'Unavailable';
       },
-      read(providerId = 'deepseek', opts = {}) {
+      read(providerId = 'deepseek') {
         const file = layout.credentialFile(providerId);
-        let lastError: string | null = null;
-        if (!hasFile(file)) {
-          const service = keyring(providerId);
-          if (service.available) {
-            const r = secretTool(['lookup', 'service', SERVICE, 'key', `${providerId}-api-key`]);
-            if (!r.error && r.status === 0 && r.stdout.trim()) return { key: r.stdout.trim(), backend: 'secret-tool' };
-            if (r.error || r.status !== 1 || r.stderr.trim()) lastError = 'Secret Service lookup failed';
-          } else if (service.blocked) {
-            lastError = service.detail;
+        if (hasFile(file)) {
+          const bin = find('systemd-creds');
+          if (!bin) throw new NoSecureStoreError('Stored credentials require systemd-creds --user.');
+          // Legacy items remain readable until the next explicit save.
+          for (const prefix of ['agx', 'agents']) {
+            const r = runTool(bin, ['decrypt', '--user', `--name=${prefix}-${providerId}`, file, '-']);
+            const key = r.stdout?.replace(/[\r\n]+$/, '');
+            if (!r.error && r.status === 0 && key) return { key, backend: 'systemd-creds' };
           }
+          throw new Error(`Unable to decrypt the stored ${providerId} key`);
         }
-        if (fs.existsSync(file)) {
-          const bin = findExecutable('systemd-creds', layout.env.PATH, 'linux');
-          if (bin) {
-            let origBytes: Buffer | null = null;
-            if (opts.migrate) {
-              try { origBytes = fs.readFileSync(file); } catch { origBytes = null; }
-            }
-            const tryDecrypt = (name: string) => runTool(bin, ['decrypt', '--user', `--name=${name}`, file, '-']);
-            let r = tryDecrypt(`agx-${providerId}`);
-            let fromLegacy = false;
-            if (r.error || r.status !== 0) {
-              const legacy = tryDecrypt(`agents-${providerId}`);
-              if (!legacy.error && legacy.status === 0) {
-                r = legacy;
-                fromLegacy = true;
-              }
-            }
-            if (!r.error && r.status === 0) {
-              const v = (r.stdout || '').replace(/[\r\n]+$/, '');
-              if (v) {
-                if (fromLegacy && opts.migrate && origBytes) {
-                  // Only migrate under flock after confirming the file bytes are unchanged,
-                  // so a concurrent remove or save can never be overwritten or resurrected.
-                  const flock = flockBin();
-                  if (flock) {
-                    const enc = runTool(bin, ['encrypt', '--user', '--with-key=auto', `--name=agx-${providerId}`, '-', '-'], { input: v });
-                    if (!enc.error && enc.status === 0 && enc.stdout) {
-                      const stamp = `${process.pid}-${Date.now()}`;
-                      const expectedTmp = `${file}.expected-${stamp}`;
-                      const newTmp = `${file}.tmp-${stamp}`;
-                      try {
-                        fs.writeFileSync(expectedTmp, origBytes, { mode: 0o600 });
-                        fs.writeFileSync(newTmp, enc.stdout, { mode: 0o600 });
-                        fs.chmodSync(newTmp, 0o600);
-                        runTool(flock, [credLockFile(providerId), 'sh', '-c', 'if [ -f "$1" ] && cmp -s "$1" "$2"; then mv -f "$3" "$1" && chmod 600 "$1"; fi', '_', file, expectedTmp, newTmp]);
-                      } catch {
-                        /* keep original or newer file intact */
-                      } finally {
-                        safeRm(expectedTmp);
-                        safeRm(newTmp);
-                      }
-                    }
-                  }
-                }
-                return { key: v, backend: 'systemd-creds' };
-              }
-            }
-          }
-          lastError = `Unable to decrypt the stored ${providerId} key`;
-        }
-        if (lastError) throw Object.assign(new Error(lastError), { code: 'CRED_READ_FAILED' });
-        return null;
+        const service = keyring(providerId);
+        if (service.blocked) throw new NoSecureStoreError(service.detail);
+        if (!service.available) return null;
+        const r = secretTool(['lookup', 'service', SERVICE, 'key', `${providerId}-api-key`]);
+        if (!r.error && r.status === 1 && !r.stderr.trim()) return null;
+        if (r.error || r.status !== 0 || !r.stdout.trim()) throw new Error('Secret Service lookup failed');
+        return { key: r.stdout.trim(), backend: 'secret-tool' };
       },
       save(key, providerId = 'deepseek') {
         const store = selectStore(providerId);
@@ -181,7 +129,7 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
           const existing = hasFile(marker);
           if (!existing) {
             fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
-            fs.writeFileSync(marker, '', { mode: 0o600 });
+            fs.writeFileSync(marker, '', { flag: 'wx', mode: 0o600 });
           }
           const r = secretTool(['store', `--label=agx ${providerId} API Key`, 'service', SERVICE, 'key', `${providerId}-api-key`], key);
           if (r.error || r.status !== 0) {
@@ -193,54 +141,31 @@ export function createLinuxPlatform(layout: AppLayout): PlatformDriver {
         if (store.backend === 'systemd-creds') {
           fs.mkdirSync(layout.credsDir, { recursive: true, mode: 0o700 });
           try { fs.chmodSync(layout.credsDir, 0o700); } catch { /* ignore */ }
-          const enc = runTool(findExecutable('systemd-creds', layout.env.PATH, 'linux')!, ['encrypt', '--user', '--with-key=auto', `--name=agx-${providerId}`, '-', '-'], { input: key });
+          const enc = runTool(find('systemd-creds')!, ['encrypt', '--user', '--with-key=auto', `--name=agx-${providerId}`, '-', '-'], { input: key });
           if (enc.error || enc.status !== 0 || !enc.stdout) throw new Error('systemd-creds encryption failed');
-          const target = layout.credentialFile(providerId);
-          const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
-          const flock = flockBin();
-          try {
-            if (flock) {
-              const r = runTool(flock, [credLockFile(providerId), 'sh', '-c', 'umask 077 && cat > "$1" && chmod 600 "$1" && mv -f "$1" "$2" && chmod 600 "$2"', '_', tmp, target], { input: enc.stdout });
-              if (r.error || r.status !== 0) throw new Error(shortOutput(r.stderr) || 'Failed to save credential under lock');
-            } else {
-              fs.writeFileSync(tmp, enc.stdout, { mode: 0o600 });
-              fs.chmodSync(tmp, 0o600);
-              fs.renameSync(tmp, target);
-              fs.chmodSync(target, 0o600);
-            }
-          } finally {
-            safeRm(tmp);
-          }
+          // Credential changes already hold the manager's update lock.
+          writeFileAtomic(layout.credentialFile(providerId), enc.stdout, 0o600);
           return { backend: 'systemd-creds' };
         }
         throw new NoSecureStoreError(this.status().detail);
       },
       remove(providerId = 'deepseek') {
-        let cleared = false;
         const file = layout.credentialFile(providerId);
-        if (!hasFile(file)) {
-          const store = selectStore(providerId);
-          if (!store.available) throw new NoSecureStoreError(store.detail);
-          if (store.backend !== 'secret-tool') return false;
-          const r = secretTool(['clear', 'service', SERVICE, 'key', `${providerId}-api-key`]);
-          // secret-tool exits 1 without diagnostics when no item matches.
-          if (r.error || (r.status !== 0 && (r.status !== 1 || r.stderr?.trim()))) {
-            throw new Error(shortOutput(r.stderr) || 'Secret Service removal failed');
-          }
-          const marker = keyringMarker(providerId);
-          if (hasFile(marker)) fs.unlinkSync(marker);
-          return r.status === 0;
+        if (hasFile(file)) {
+          fs.unlinkSync(file);
+          return true;
         }
-        const flock = flockBin();
-        if (flock) {
-          const r = runTool(flock, [credLockFile(providerId), 'sh', '-c', 'if [ -e "$1" ] || [ -L "$1" ]; then rm -f "$1" || exit 1; else exit 10; fi', '_', file]);
-          if (r.status === 0) cleared = true;
-          else if (r.error || r.status !== 10) throw new Error(shortOutput(r.stderr) || 'Failed to remove credential under lock');
-        } else if (fs.existsSync(file)) {
-          fs.rmSync(file, { force: true });
-          cleared = true;
+        const store = selectStore(providerId);
+        if (!store.available) throw new NoSecureStoreError(store.detail);
+        if (store.backend !== 'secret-tool') return false;
+        const r = secretTool(['clear', 'service', SERVICE, 'key', `${providerId}-api-key`]);
+        // secret-tool exits 1 without diagnostics when no item matches.
+        if (r.error || (r.status !== 0 && (r.status !== 1 || r.stderr?.trim()))) {
+          throw new Error(shortOutput(r.stderr) || 'Secret Service removal failed');
         }
-        return cleared;
+        const marker = keyringMarker(providerId);
+        if (hasFile(marker)) fs.unlinkSync(marker);
+        return r.status === 0;
       },
     },
     processes: {

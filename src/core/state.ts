@@ -4,7 +4,7 @@ import type { AppLayout, AppState, ToolStateRecord } from './contracts.js';
 import { DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROVIDER, UPDATE_INTERVAL_HOURS } from './paths.js';
 import { checkLayoutDirectory, nowIso, safeRm, writeFileAtomic } from './system.js';
 
-export const STATE_SCHEMA_VERSION = 2;
+export const STATE_SCHEMA_VERSION = 3;
 export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 export const MAX_LOG_FILES = 3;
 
@@ -34,14 +34,28 @@ export function createInitialState(): AppState {
   };
 }
 
-export function migrateState(raw: Partial<AppState> & { tools: Record<string, ToolStateRecord> }): AppState {
+type LegacyRecord = ToolStateRecord & {
+  managed?: boolean; disabled?: boolean; removalPending?: boolean; installed?: boolean; bound?: boolean;
+};
+
+export function migrateState(raw: Partial<AppState> & { tools: Record<string, LegacyRecord> }): AppState {
+  const tools: AppState['tools'] = {};
+  for (const [name, item] of Object.entries(raw.tools)) {
+    const { managed, disabled, removalPending, installed, bound: _bound, ...record } = item;
+    if (!record.management && (raw.schemaVersion ?? 1) < STATE_SCHEMA_VERSION) {
+      if (removalPending) record.management = 'removing';
+      else if (disabled) record.management = 'disabled';
+      else if (managed ?? Boolean(installed || record.installedAt || record.managedVersion)) record.management = 'managed';
+    }
+    tools[name] = record;
+  }
   return {
     schemaVersion: STATE_SCHEMA_VERSION,
     provider: raw.provider || DEFAULT_PROVIDER,
     defaultModel: raw.defaultModel || DEFAULT_MODEL,
     reasoningEffort: raw.reasoningEffort || DEFAULT_EFFORT,
     updateIntervalHours: raw.updateIntervalHours || UPDATE_INTERVAL_HOURS,
-    tools: raw.tools,
+    tools,
     updateTask: raw.updateTask ?? null,
     keyValidation: raw.keyValidation ?? null,
     createdAt: raw.createdAt,
@@ -71,13 +85,11 @@ export function saveState(layout: AppLayout, state: AppState): void {
 }
 
 export function isToolDisabled(record?: ToolStateRecord): boolean {
-  return Boolean(record?.disabled || record?.removalPending);
+  return record?.management === 'disabled' || record?.management === 'removing';
 }
 
 export function isToolManaged(record?: ToolStateRecord): boolean {
-  if (!record || isToolDisabled(record)) return false;
-  // Older states only recorded installation evidence and explicit opt-outs.
-  return record.managed ?? Boolean(record.installed || record.installedAt || record.managedVersion);
+  return record?.management === 'managed';
 }
 
 export function recordToolState(state: AppState, toolName: string, fields: ToolStateRecord): void {

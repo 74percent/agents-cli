@@ -11,7 +11,7 @@ import { acquireLock, LockBusyError } from '../dist/core/lock.js';
 import { loadState, saveState } from '../dist/core/state.js';
 import {
   buildInfo, buildList, configureProvider, createContext, deployAll, ensureLaunchers, installOrUpdateTool,
-  modelStatusForTool, removeCredential, removeTool, saveValidatedCredential, updateTools,
+  modelStatusForTool, removeCredential, removeTool, runInstallers, saveValidatedCredential, updateTools,
 } from '../dist/services.js';
 
 function fixture(t, platformName = process.platform, extra = {}) {
@@ -65,7 +65,7 @@ test('credential writes wait for updates and merge into the latest state', async
   try {
     await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(saved, false);
-    state.tools.codex = { installed: true, version: '1.2.3' };
+    state.tools.codex = { management: 'managed', version: '1.2.3' };
     saveState(layout, state);
   } finally {
     await release();
@@ -118,8 +118,6 @@ esac
   write(secret, '#!/bin/sh\nexit 0\n');
   assert.equal(platform.credentials.remove(), true);
 
-  // Exercise the actual shell branch even when util-linux is unavailable.
-  write(path.join(layout.home, 'flock'), '#!/bin/sh\nshift\nexec "$@"\n');
   fs.mkdirSync(layout.credentialFile(), { recursive: true });
   assert.throws(() => platform.credentials.remove());
   assert.ok(fs.statSync(layout.credentialFile()).isDirectory());
@@ -146,20 +144,20 @@ test('a missing program stays enrolled after a failed scheduled repair until rem
   const ctx = fixture(t);
   const { layout } = ctx;
   const state = loadState(layout);
-  state.tools.codex = { installed: true, version: '1.0.0' };
-  state.tools.pi = { disabled: true, installed: true };
+  state.tools.codex = { management: 'managed', version: '1.0.0' };
+  state.tools.pi = { management: 'disabled' };
   saveState(layout, state);
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
   const failed = await updateTools(ctx, [], { scheduled: true });
   assert.equal(failed.results[0].ok, false);
-  assert.equal(failed.state.tools.codex.installed, false);
-  assert.equal(failed.state.tools.codex.managed, true);
+  assert.equal(buildInfo(ctx, 'codex', { state: failed.state }).installed, false);
+  assert.equal(failed.state.tools.codex.management, 'managed');
   const again = await updateTools(ctx, [], { scheduled: true });
   assert.deepEqual(again.results.map(r => r.tool), ['codex']);
   assert.equal(fetch.mock.callCount(), 2);
   removeTool(ctx, 'codex');
   assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
-  assert.equal(loadState(layout).tools.codex.managed, false);
+  assert.equal(loadState(layout).tools.codex.management, 'disabled');
   assert.equal(fetch.mock.callCount(), 2);
 });
 
@@ -248,7 +246,7 @@ test('deferred reinstall keeps a previously disabled tool opted out until it com
   const ctx = fixture(t, 'win32');
   const { layout } = ctx;
   const state = loadState(layout);
-  state.tools.claude = { disabled: true, managed: false, installed: true, version: '1.0.0' };
+  state.tools.claude = { management: 'disabled', version: '1.0.0' };
   saveState(layout, state);
   write(layout.claudeVendorEntry(), 'binary');
   ctx.platform.processes.findUsingPath = () => [{ pid: 4242, exe: 'claude.exe' }];
@@ -256,8 +254,7 @@ test('deferred reinstall keeps a previously disabled tool opted out until it com
   t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0', stderr: '' }));
   const res = await installOrUpdateTool('claude', ctx, state);
   assert.equal(res.action, 'Deferred (in use)');
-  assert.equal(state.tools.claude.disabled, true);
-  assert.equal(state.tools.claude.managed, false);
+  assert.equal(state.tools.claude.management, 'disabled');
 });
 
 test('ensurePath reports dangling profile symlinks clearly', { skip: process.platform === 'win32' }, (t) => {
@@ -303,8 +300,8 @@ test('an interrupted removal stays opted out across init and automatic repair un
   const ctx = fixture(t);
   const { layout } = ctx;
   const state = loadState(layout);
-  state.tools.codex = { installed: true, managed: true };
-  for (const name of ['pi', 'opencode', 'claude', 'agy']) state.tools[name] = { disabled: true };
+  state.tools.codex = { management: 'managed' };
+  for (const name of ['pi', 'opencode', 'claude', 'agy']) state.tools[name] = { management: 'disabled' };
   saveState(layout, state);
   ctx.platform.shims.writeToolLauncher({ name: 'codex' });
   const entry = layout.managedBin('codex');
@@ -328,12 +325,10 @@ test('an interrupted removal stays opted out across init and automatic repair un
   assert.equal((await updateTools(ctx, ['codex'])).results[0].action, 'Skipped');
   assert.equal(network.mock.callCount(), 0);
   assert.equal((await installOrUpdateTool('codex', ctx, pending)).ok, false);
-  assert.equal(pending.tools.codex.removalPending, true);
-  assert.equal(pending.tools.codex.managed, false);
+  assert.equal(pending.tools.codex.management, 'removing');
   assert.equal(removeTool(ctx, 'codex').action, 'Unbound');
   const after = loadState(layout);
-  assert.equal(after.tools.codex.removalPending, undefined);
-  assert.equal(after.tools.codex.disabled, true);
+  assert.equal(after.tools.codex.management, 'disabled');
   assert.equal(fs.existsSync(entry), false);
 });
 
@@ -343,7 +338,7 @@ test('preview and execution reject launcher conflicts before the first download'
     const ctx = fixture(t, platform);
     const { layout } = ctx;
     const state = loadState(layout);
-    state.tools.codex = { managed: true, installed: false };
+    state.tools.codex = { management: 'managed' };
     saveState(layout, state);
     for (const entry of [
       layout.managedBinVariants('codex').at(-1),
@@ -362,6 +357,16 @@ test('preview and execution reject launcher conflicts before the first download'
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+test('an older state can unbind a missing default vendor executable', { skip: process.platform === 'win32' }, t => {
+  const ctx = fixture(t, 'linux');
+  const { layout } = ctx;
+  write(layout.stateFile, JSON.stringify({ schemaVersion: 2, tools: { agy: { installed: true } } }));
+  fs.mkdirSync(layout.binDir);
+  fs.symlinkSync(layout.vendorAgyCandidates()[0], layout.managedBin('agy'));
+  assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
+  assert.equal(fs.lstatSync(layout.managedBin('agy'), { throwIfNoEntry: false }), undefined);
+});
+
 test('native symlinks pointing elsewhere are preserved', { skip: process.platform === 'win32' }, async (t) => {
   const ctx = fixture(t, 'linux');
   const { layout } = ctx;
@@ -375,6 +380,34 @@ test('native symlinks pointing elsewhere are preserved', { skip: process.platfor
   assert.throws(() => removeTool(ctx, 'agy'), /Unrecognized launcher/);
   assert.equal(fs.readlinkSync(layout.managedBin('agy')), other);
   assert.equal(loadState(layout).tools.agy, undefined);
+});
+
+test('a missing native target can be rebound or removed without blocking other updates', { skip: process.platform === 'win32' }, async t => {
+  const ctx = fixture(t, 'linux');
+  const { layout } = ctx;
+  const state = loadState(layout);
+  const vendor = path.join(layout.home, 'agy');
+  const entry = layout.managedBin('agy');
+  const install = () => runInstallers(ctx, state, [adapterByName('agy')], {});
+  write(vendor, '#!/bin/sh\necho 1.0.0\n');
+  assert.equal((await install())[0].ok, true);
+  assert.equal(loadState(layout).tools.agy.boundTarget, vendor);
+  fs.unlinkSync(vendor);
+  state.tools.codex = { management: 'managed' };
+  saveState(layout, state);
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 503 }));
+  for (const names of [[], ['codex']]) {
+    const result = await updateTools(ctx, names, { scheduled: true });
+    assert.deepEqual(result.results.map(r => r.tool), ['codex']);
+    assert.equal(fs.readlinkSync(entry), vendor);
+  }
+  const next = layout.vendorAgyCandidates()[0];
+  write(next, '#!/bin/sh\necho 1.0.1\n');
+  assert.equal((await install())[0].ok, true);
+  assert.equal(fs.readlinkSync(entry), next);
+  fs.unlinkSync(next);
+  assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
+  assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);
 });
 
 function npmFixture(t) {
@@ -423,12 +456,11 @@ test('repair checks a damaged prefix for busy processes before and after staging
     assert.equal(fs.existsSync(entry), false);
     assert.equal(mock.mock.calls.filter(call => call.arguments[1][0] === 'install').length, busyAt - 1);
   }
-  state.tools.codex = { disabled: true, removalPending: true, managed: false };
+  state.tools.codex = { management: 'removing' };
   ctx.platform.processes.findUsingPath = () => [];
   const result = await installOrUpdateTool('codex', ctx, state);
   assert.equal(result.ok, true, result.detail);
-  assert.equal(state.tools.codex.managed, true);
-  assert.equal(state.tools.codex.removalPending, undefined);
+  assert.equal(state.tools.codex.management, 'managed');
 });
 
 test('failed npm replacement reports the actual installation and preserves an unrestored backup', async t => {
@@ -446,7 +478,7 @@ test('failed npm replacement reports the actual installation and preserves an un
   blockRestore = true;
   const failed = await installOrUpdateTool('codex', ctx, state);
   assert.match(failed.action, /rollback incomplete/);
-  assert.equal(state.tools.codex.installed, false);
+  assert.equal(buildInfo(ctx, 'codex', { state }).installed, false);
   assert.equal(state.tools.codex.version, null);
   const [backup] = fs.readdirSync(ctx.layout.backupsDir);
   const previous = path.join(ctx.layout.backupsDir, backup, 'previous');
@@ -515,24 +547,88 @@ test('Claude preserves unrelated releases and entries and rolls back a failed sw
   failSwitch = false;
   assert.equal((await install()).ok, true);
   assert.equal(fs.readFileSync(target, 'utf8'), '1.0.0');
-  // Pre-checksum state still upgrades cleanly if the old version's manifest is 404.
+  // A failed historical lookup never authorizes replacement, even if both local copies agree.
   delete state.tools.claude.managedSha256;
   delete state.tools.claude.reusedRelease;
   const origFetch = globalThis.fetch;
-  globalThis.fetch = async input => {
-    const url = new URL(input);
-    if (url.pathname.endsWith('/1.0.1/manifest.json')) return new Response('', { status: 404 });
-    return origFetch(input);
-  };
   latest = '1.0.3';
-  assert.equal((await install()).ok, true);
-  assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.3');
-  assert.equal(fs.existsSync(path.join(layout.claudeVersionsDir(), '1.0.1')), false);
+  for (const status of [404, 503]) {
+    globalThis.fetch = async input => new URL(input).pathname.endsWith('/1.0.1/manifest.json')
+      ? new Response('', { status }) : origFetch(input);
+    const blocked = await install();
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.detail, /official manifest/);
+    assert.equal(fs.readFileSync(entry, 'utf8'), '1.0.1');
+    assert.equal(fs.readFileSync(path.join(layout.claudeVersionsDir(), '1.0.1'), 'utf8'), '1.0.1');
+  }
   globalThis.fetch = origFetch;
   latest = '1.0.4';
+  state.tools.claude.managedSha256 = createHash('sha256').update('1.0.1').digest('hex');
   write(entry, 'modified');
   assert.match((await install()).detail, /modified Claude entry/);
   assert.equal(fs.readFileSync(entry, 'utf8'), 'modified');
+});
+
+test('Claude adopts verified entries and retains pre-existing releases across updates', async t => {
+  let latest = '1.2.3';
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const platforms = ['win32', ...(process.platform === 'win32' ? [] : ['linux'])];
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/latest')) return new Response(latest);
+    if (!url.pathname.endsWith('/manifest.json')) return new Response(latest);
+    const version = url.pathname.split('/').at(-2);
+    const keys = ['win32-' + process.arch, 'linux-' + process.arch, 'linux-' + process.arch + '-musl'];
+    return Response.json({ platforms: Object.fromEntries(keys.map(key => [key, { checksum: hash(version) }])) });
+  });
+  t.mock.method(spawn, 'sync', file => ({ status: 0, stdout: fs.readFileSync(file, 'utf8'), stderr: '' }));
+  for (const platform of platforms) {
+    latest = '1.2.3';
+    const ctx = fixture(t, platform);
+    const { layout } = ctx;
+    const state = loadState(layout);
+    const entry = layout.claudeVendorEntry();
+    const old = path.join(layout.claudeVersionsDir(), latest);
+    const install = dryRun => installOrUpdateTool('claude', ctx, state, { dryRun });
+    ctx.platform.processes.findUsingPath = () => [];
+    write(old, latest);
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    if (platform === 'win32') write(entry, latest);
+    else fs.symlinkSync(old, entry);
+    assert.equal((await install(false)).action, 'Reused');
+    assert.equal(state.tools.claude.managedSha256, hash(latest));
+    assert.equal(state.tools.claude.reusedRelease, true);
+    saveState(layout, state);
+    latest = '1.2.4';
+    assert.equal((await install(true)).action, 'Would update');
+    const result = await updateTools(ctx, ['claude'], { scheduled: true });
+    assert.equal(result.results[0].action, 'Updated');
+    assert.equal(fs.readFileSync(entry, 'utf8'), latest);
+    assert.equal(fs.readFileSync(old, 'utf8'), '1.2.3');
+    assert.equal(result.state.tools.claude.reusedRelease, false);
+    write(entry, '1.2.4 modified');
+    const preview = await installOrUpdateTool('claude', ctx, result.state, { dryRun: true });
+    assert.equal(preview.ok, false);
+    assert.equal(preview.action, 'Blocked');
+  }
+});
+
+test('unverified external Claude installations stay outside scheduled updates', async t => {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  const state = loadState(layout);
+  write(layout.claudeVendorEntry(), 'locally modified');
+  t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0' }));
+  const fetch = t.mock.method(globalThis, 'fetch', async input => String(input).endsWith('/latest')
+    ? new Response('1.0.0')
+    : Response.json({ platforms: { ['win32-' + process.arch]: { checksum: '0'.repeat(64) } } }));
+  const [attempt] = await runInstallers(ctx, state, [adapterByName('claude')], {});
+  assert.equal(attempt.ok, false);
+  assert.equal(buildInfo(ctx, 'claude', { state: loadState(layout) }).managed, false);
+  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(fs.readFileSync(layout.claudeVendorEntry(), 'utf8'), 'locally modified');
+  assert.equal(fs.existsSync(layout.managedBin('claude')), false);
 });
 
 test('Claude defers when a process starts during download', async t => {
@@ -655,7 +751,13 @@ else echo 'b false'; fi
   write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 1\n');
   assert.throws(() => credentials.save('fixture'), /save failed/);
   assert.equal(fs.existsSync(marker), false);
-  write(path.join(layout.home, 'secret-tool'), '#!/bin/sh\nexit 0\n');
+  write(path.join(layout.home, 'secret-tool'), `#!/bin/sh
+if [ "$1" = store ]; then
+  read -r input
+  [ "$input" = fixture ] || exit 1
+fi
+exit 0
+`);
   const validation = { ok: true, at: new Date().toISOString(), provider: 'deepseek' };
   await saveValidatedCredential(ctx, 'deepseek', 'fixture', validation);
   assert.equal(fs.statSync(marker).size, 0);

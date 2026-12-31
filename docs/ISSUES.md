@@ -22,10 +22,13 @@ Close active sessions before retrying a deferred update.
 If an update reports an incomplete rollback, keep the backup at the path in the
 error message. Check the active installation with `agx info <tool>` before retrying.
 agx leaves unrecognized Claude launchers and changed release files in place.
+If an older installation lacks a recorded checksum and its official manifest is
+unavailable, retry when the service recovers or update Claude with its vendor
+installer before running `agx install claude` again.
 
 ## Automatic updates are unavailable
 
-- **Linux / WSL**: check `systemctl --user status agx-update.timer` or `crontab -l`.
+- **Linux**: check `systemctl --user status agx-update.timer` or `crontab -l`.
 - **macOS**: check `launchctl print gui/$(id -u)/com.agx.update` or `crontab -l`.
 - **Windows**: check `Get-ScheduledTask -TaskName AgxUpdate` in PowerShell.
 

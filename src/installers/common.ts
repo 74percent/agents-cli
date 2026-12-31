@@ -17,7 +17,7 @@ export function recordNetworkFailure(
   const action = current.installed && currentHealthy
     ? 'Failed (network, kept current installation)'
     : 'Pending (network unavailable)';
-  recordToolState(state, toolName, { installed: current.installed, version: current.version || null, source: current.source, lastResult: action, lastError: detail });
+  recordToolState(state, toolName, { version: current.version || null, source: current.source, lastResult: action, lastError: detail });
   if (!dryRun) appendLog(layout, `${toolName} ${action}: ${detail}`);
   return { tool: toolName, ok: false, action, version: current.version || null, detail };
 }
@@ -29,14 +29,12 @@ export function checkInUseDeferred(
   toolName: string,
   dirs: string[],
   current: ToolStatus,
-  installedOverride?: boolean,
 ): ToolActionResult | null {
   for (const dir of dirs) {
     const inUse = platform.processes.findUsingPath(dir);
     if (!inUse.length) continue;
     const detail = `Process ${inUse.map((x) => x.pid).join(', ')} is using the installation`;
     recordToolState(state, toolName, {
-      installed: installedOverride ?? current.installed,
       version: current.version || null,
       source: current.source,
       lastResult: 'Deferred (in use)',
@@ -103,7 +101,7 @@ export function recordInstallFailure(
   const detail = sanitizeDetail((err as Error).message);
   const action = err instanceof RollbackError ? 'Failed (rollback incomplete)'
     : installed ? 'Failed (kept existing installation)' : 'Failed';
-  recordToolState(state, toolName, { installed, version: current.version || null, source: current.source, lastResult: action, lastError: detail });
+  recordToolState(state, toolName, { version: current.version || null, source: current.source, lastResult: action, lastError: detail });
   appendLog(layout, `${toolName} ${action}: ${detail}`);
   return { tool: toolName, ok: false, action, version: current.version || null, detail };
 }

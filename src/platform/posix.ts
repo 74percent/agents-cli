@@ -9,10 +9,8 @@ import {
   ensureFileContent,
   findExecutable,
   isOwnedNativeSymlink,
-  sanitizeDetail,
   shortOutput,
 } from '../core/system.js';
-import { appendLog } from '../core/state.js';
 
 export const PATH_MARKER_START = '# >>> agx PATH >>>';
 export const PATH_MARKER_END = '# <<< agx PATH <<<';
@@ -88,12 +86,12 @@ export function createPosixShims(layout: AppLayout) {
       assertManagedLauncher(file);
       return ensureFileContent(file, buildShellLauncher(tool.name), 0o755, { backupsDir: layout.backupsDir });
     },
-    bindNativeSymlink(tool: { name: string }, target: string) {
+    bindNativeSymlink(tool: { name: string }, target: string, previous?: string) {
       const entry = layout.managedBin(tool.name);
       const existing = fs.lstatSync(entry, { throwIfNoEntry: false });
       if (existing) {
         if (isOwnedNativeSymlink(entry, target)) return false;
-        assertManagedLauncher(entry, { isNative: true, expectedTarget: target });
+        assertManagedLauncher(entry, { isNative: true, expectedTarget: previous ?? target });
       }
       const tmp = `${entry}.tmp-${process.pid}-${Date.now()}`;
       try {
@@ -103,8 +101,7 @@ export function createPosixShims(layout: AppLayout) {
         return true;
       } catch (err) {
         fs.rmSync(tmp, { force: true });
-        appendLog(layout, `Creating ${tool.name} launcher failed: ${sanitizeDetail((err as Error).message)}`);
-        return false;
+        throw err;
       }
     },
   };

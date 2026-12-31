@@ -106,7 +106,7 @@ export interface PlatformDriver {
   credentials: {
     status: () => CredentialStatus;
     displayLocation: (providerId?: string) => string;
-    read: (providerId?: string, opts?: { migrate?: boolean }) => { key: string; backend: string } | null;
+    read: (providerId?: string) => { key: string; backend: string } | null;
     save: (key: string, providerId?: string) => { backend: string };
     remove: (providerId?: string) => boolean;
   };
@@ -116,7 +116,7 @@ export interface PlatformDriver {
   shims: {
     writeCoreLaunchers: () => void;
     writeToolLauncher: (tool: { name: string }) => boolean;
-    bindNativeSymlink: (tool: { name: string }, target: string) => boolean;
+    bindNativeSymlink: (tool: { name: string }, target: string, previous?: string) => boolean;
   };
   profile: {
     ensurePath: () => boolean;
@@ -138,13 +138,9 @@ export interface ManagedRelease {
 }
 
 export interface ToolStateRecord {
-  /** Enrollment survives a missing binary or a failed repair. */
-  managed?: boolean;
+  management?: 'managed' | 'disabled' | 'removing';
+  boundTarget?: string;
   pendingCleanup?: ManagedRelease[];
-  installed?: boolean;
-  disabled?: boolean;
-  removalPending?: boolean;
-  bound?: boolean;
   version?: string | null;
   managedVersion?: string | null;
   managedSha256?: string | null;

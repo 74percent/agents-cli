@@ -403,19 +403,23 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   const pkg = adapter.pkg || adapter.legacyPkg;
   const prefix = pkg && inspectManagedPrefix(layout, toolName, pkg);
   const nativePath = adapter.findVendorEntry?.(layout, adapter.boundTarget?.(layout, prev));
-  const files =
+  const plan =
     adapter.kind === 'official'
       ? claudeRemovalFiles(layout, prev || {})
       : adapter.kind === 'native'
         ? agyRemovalFiles(layout, prev || {})
         : [];
+  const files = plan.map(item => item.file);
+  const restore = plan.find(item => item.restore);
   const retained = nativePath && !files.includes(nativePath) ? nativePath : null;
-  const vendorKept = Boolean(retained);
+  const vendorKept = Boolean(retained || restore);
   const kept = retained && `external installation retained at ${retained}`;
   if (dryRun) {
     const detail = [
       prefix && prefix.installed && `would uninstall npm package ${pkg}`,
-      files.length && `would remove ${files.join(', ')}`,
+      ...plan.map(item =>
+        item.restore ? `would restore npm entry ${item.file} → ${item.restore}` : `would remove ${item.file}`,
+      ),
       ownedEntries.length && `would remove launcher ${ownedEntries.join(', ')}`,
       retained && `would keep external installation at ${retained}`,
       'would mark tool disabled and preserve user data',
@@ -436,22 +440,17 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
     lastUpdateAt: nowIso(),
   };
   saveState(layout, state);
-  // A process check or npm uninstall can take time. Reject files replaced in the meantime.
-  const snapshots = files.map(file => fs.lstatSync(file, { bigint: true }));
   if (files.some(file => platform.processes.findUsingPath(file).length))
     throw new Error(`${adapter.title} is in use. Close it and retry.`);
   const removed = pkg && uninstallManagedNpmPackage(layout, platform, toolName, pkg);
-  for (const [i, file] of files.entries()) {
-    const before = snapshots[i];
-    const current = fs.lstatSync(file, { bigint: true });
-    if (before.dev !== current.dev || before.ino !== current.ino || before.ctimeNs !== current.ctimeNs)
-      throw new Error(`File changed during removal. Left intact: ${file}`);
-    fs.unlinkSync(file);
-  }
+  // Check the whole plan after slow operations. Each removal also rechecks content.
+  for (const item of plan) item.unchanged();
+  for (const item of plan) item.remove();
   for (const entry of checkToolLaunchers(layout, adapter, prev)) fs.unlinkSync(entry);
   const detail = [
     removed && `npm uninstalled ${pkg}`,
     files.length && 'removed native installation files',
+    restore && `restored npm entry at ${restore.file}`,
     ownedEntries.length && 'removed the managed launcher',
     kept,
     'user data preserved',
@@ -462,7 +461,7 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   const result = { tool: toolName, action, vendorKept, detail };
   state.tools[toolName] = {
     management: 'disabled',
-    ...(vendorKept && prev?.version ? { version: prev.version } : {}),
+    ...(retained && prev?.version ? { version: prev.version } : {}),
     lastResult: action,
     lastUpdateAt: nowIso(),
   };

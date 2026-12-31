@@ -47,6 +47,7 @@
     "dist/NOTICE",
     "assets",
     "docs/ISSUES.md",
+    "docs/SPEC.md",
     "CONTRIBUTING.md",
     "SECURITY.md"
   ]

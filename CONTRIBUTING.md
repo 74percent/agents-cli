@@ -4,6 +4,9 @@ Keep each change focused on one observable behavior. For a bug, include a
 minimal reproduction, expected behavior, and a regression test. Report sensitive
 issues through the [security policy](SECURITY.md).
 
+Read the [behavior specification](docs/SPEC.md) before changing a command.
+Update it first when changing observable behavior, then add regression tests.
+
 ## Development
 
 Use Node.js 22.19.0 or newer and npm. Clone the project and run the checks.

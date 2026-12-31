@@ -410,7 +410,7 @@ test('Claude separates ownership of its entry from a reused version file', t => 
   if (layout.platform === 'win32') write(entry, 'existing');
   else fs.symlinkSync(file, entry);
   platform.processes.findUsingPath = () => [];
-  for (const createdEntry of [false, true]) {
+  for (const createdEntry of [undefined, false, true]) {
     state.tools.claude = {
       management: 'managed',
       managedVersion: '1.2.3',
@@ -1456,4 +1456,25 @@ else exit 1; fi
   assert.throws(() => credentials.save('fixture'), /Cannot determine/);
   assert.throws(() => credentials.remove(), /Cannot determine/);
   assert.equal(fs.existsSync(layout.credsDir), false);
+});
+
+test('native removal rechecks the recorded file after process checks', t => {
+  const ctx = fixture(t);
+  const { layout, platform } = ctx;
+  const target = layout.vendorAgyCandidates()[0];
+  const state = loadState(layout);
+  write(target, 'owned');
+  state.tools.agy = {
+    management: 'managed',
+    boundTarget: target,
+    managedSha256: createHash('sha256').update('owned').digest('hex'),
+  };
+  saveState(layout, state);
+  platform.processes.findUsingPath = () => {
+    write(target, 'updated');
+    return [];
+  };
+  assert.throws(() => removeTool(ctx, 'agy'), /changed|modified/);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'updated');
+  assert.equal(loadState(layout).tools.agy.management, 'removing');
 });

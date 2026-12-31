@@ -336,6 +336,8 @@ async function runCli(argv = process.argv.slice(2)) {
       }
       console.log(formatAction(r));
       if (!r.ok || r.migrationPending) process.exitCode = 1;
+      if (r.migrationPending && !dryRun)
+        console.log(`Check the previous installation, then retry agx install ${r.tool}.`);
       if (dryRun || !installationCompleted(r) || adapter.kind === 'native') return;
       const provider = providerById(state.provider);
       if (!provider?.requiresCredential) return;
@@ -346,10 +348,8 @@ async function runCli(argv = process.argv.slice(2)) {
         return;
       }
       const [check] = await verifyInstalledTools(ctx, state, [r], message => console.error(message + '...'));
-      if (check) {
-        console.log('Model:', modelStatusForTool(r.tool, state, true));
-        if (!check.ok) process.exitCode = 1;
-      }
+      console.log('Model:', modelStatusForTool(r.tool, state, true));
+      if (check && !check.ok) process.exitCode = 1;
     });
     return;
   }

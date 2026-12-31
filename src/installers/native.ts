@@ -23,17 +23,15 @@ import {
   sanitizeDetail,
   shortOutput,
 } from '../core/system.js';
-import { retryNotice } from './common.js';
+import { nativeRemoval, retryNotice } from './common.js';
 
-export function agyRemovalFiles(layout: AppLayout, record: ToolStateRecord): string[] {
+export function agyRemovalFiles(layout: AppLayout, record: ToolStateRecord) {
   const file = layout.vendorAgyCandidates()[0];
   if (record.boundTarget !== file || !record.managedSha256) return [];
   checkManagedDirectories(path.dirname(file), layout.home);
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return [];
-  if (!stat.isFile() || fileSha256(file) !== record.managedSha256)
-    throw new Error(`Unrecognized or modified agy executable. Left intact: ${file}`);
-  return [file];
+  return [nativeRemoval(layout, file, () => fs.lstatSync(file).isFile() && fileSha256(file) === record.managedSha256)];
 }
 
 export async function installOrReuseNativeVendor(

@@ -1,9 +1,10 @@
 # agx
 
-Install and update agy, Claude Code, Codex, OpenCode, and Pi from one terminal.
-Each tool keeps its own settings and sessions.
+agx is a small, cross-platform manager for coding agent CLIs. Use the same
+commands on Linux, macOS and Windows to manage agy, Claude Code, Codex,
+OpenCode and Pi. Keep using each agent with its own settings and sessions.
 
-[npm](https://www.npmjs.com/package/@74percent/agx) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
+[npm](https://www.npmjs.com/package/@74percent/agx) · [Why agx?](#why-agx) · [Commands](#commands) · [Troubleshooting](docs/ISSUES.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
 
 ## Quick start
 
@@ -26,6 +27,31 @@ to locate a launcher, settings, and sessions. If your shell finds a different
 installation, run `agx doctor`. If a download fails, retry just that tool with
 `agx install <tool>`, for example `agx install claude`.
 
+## Why agx?
+
+Each agent has its own installer, update process and data directories.
+agx gives you one place to answer the questions that come up when you use
+several of them.
+
+| Question | Command |
+| --- | --- |
+| What will change if I already have tools installed? | `agx init --dry-run` |
+| Which versions are installed, and where are they? | `agx list --paths` |
+| Where does Codex keep my settings and sessions? | `agx info codex` |
+| Why does my shell launch a different copy of Claude? | `agx doctor` |
+| How do I repair just Pi? | `agx install pi` |
+
+### Small, consistent and clean
+
+- **Cross-platform.** The same commands work on Linux, macOS and Windows.
+  Each run manages only the current user and system. Inside WSL or a
+  container, the host stays untouched.
+- **Small by design.** One active version per tool, automatic update checks
+  and no version switcher. Run `claude` or `codex` directly as usual.
+- **Clean by default.** Rerun setup without accumulating PATH entries or
+  scheduled tasks. Remove a tool without losing settings or sessions.
+  agx reports any previous copy it cannot safely remove.
+
 ## Moving existing tools to agx
 
 Run `agx init --dry-run` to preview a migration. Both `init` and
@@ -35,7 +61,8 @@ copy, agx checks that the managed launcher reports the expected version.
 
 agx uses `npm uninstall --global` for verified user packages. It also recognizes
 Pi's release directory and matching standalone OpenCode binaries. Unrecognized
-commands and shared installations stay in place. See
+commands and shared installations stay in place. A retained copy alone
+does not cause setup to fail. See
 [migration details](docs/ISSUES.md#previous-installations) for limits and recovery.
 Updates never migrate external installations.
 
@@ -100,7 +127,8 @@ Run `agx init` in an interactive terminal to enter a DeepSeek key at the hidden
 prompt. Defaults are `deepseek-flash` and `high` reasoning effort. Validation
 and connectivity checks send requests that may incur API charges.
 With a saved key, `agx install <tool>` checks only that tool. It skips agy and
-reuses a successful check for an unchanged installation and configuration.
+shows the saved model status without a new request when the previous check
+passed and the installation and configuration are unchanged.
 Automatic updates never run model checks.
 
 - `agx init --provider none` turns off managed provider defaults and keeps the saved key.

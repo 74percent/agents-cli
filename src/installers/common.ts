@@ -9,12 +9,52 @@ import type {
   ToolStatus,
 } from '../core/contracts.js';
 import { appendLog, recordToolState } from '../core/state.js';
-import { safeRm, sanitizeDetail } from '../core/system.js';
+import { checkManagedDirectories, createStage, safeRm, sanitizeDetail } from '../core/system.js';
 
-export function retryNotice(title: string, opts: InstallOptions) {
+// Bind each ownership check to a snapshot taken before reading the file.
+export function nativeRemoval(layout: AppLayout, file: string, owned: () => boolean, restore?: string) {
+  const dir = path.dirname(file);
+  const before = fs.lstatSync(file, { bigint: true });
+  function unchanged() {
+    checkManagedDirectories(dir, layout.home);
+    const current = fs.lstatSync(file, { bigint: true });
+    if (before.dev !== current.dev || before.ino !== current.ino || before.ctimeNs !== current.ctimeNs)
+      throw new Error(`File changed during removal. Left intact: ${file}`);
+  }
+  function verify() {
+    unchanged();
+    if (!owned()) throw new Error(`Unrecognized or modified native file. Left intact: ${file}`);
+    unchanged();
+  }
+  verify();
+  return {
+    file,
+    restore,
+    unchanged,
+    remove() {
+      if (!restore) {
+        verify();
+        fs.unlinkSync(file);
+        return;
+      }
+      // Replace the shared entry in one rename, keeping either command runnable.
+      const work = createStage(layout, '.agx-claude', dir);
+      try {
+        const link = path.join(work, path.basename(file));
+        fs.symlinkSync(restore, link);
+        verify();
+        fs.renameSync(link, file);
+      } finally {
+        safeRm(work);
+      }
+    },
+  };
+}
+
+export function retryNotice(title: string, opts: InstallOptions, operation = 'request') {
   return (attempt: number, seconds: number) => {
     if (opts.scheduled) return;
-    const message = `${title} download interrupted. Retrying in ${seconds}s (${attempt}/3)`;
+    const message = `${title} ${operation} interrupted. Retrying in ${seconds}s (${attempt}/3)`;
     if (opts.progress) opts.progress(message);
     else process.stderr.write(message + '\n');
   };

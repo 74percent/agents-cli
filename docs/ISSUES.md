@@ -25,7 +25,13 @@ Only recognized releases, metadata, and launchers are removed. Standalone
 OpenCode is removed only if the binary matches the managed package.
 Settings, sessions, extensions and login files are left in their original locations.
 
-Close a busy tool, inspect remaining entries with `agx info <tool>`, then run
+A `Retained` message means setup can succeed without removing that copy.
+Examples include different OpenCode builds, unknown files in a Pi release,
+and a `PI_CODING_AGENT_DIR` outside your home. Pi releases may use either
+the current or legacy package name. agx leaves an uncertain tree intact.
+
+`Migration failed` means an operation needs attention. Close a busy tool,
+inspect remaining entries with `agx info <tool>`, then run
 `agx install <tool>` to retry. If an entry belongs to another package manager,
 use that manager to remove it after confirming the managed command works.
 
@@ -137,7 +143,12 @@ installs without a saved checksum are only unbound. If the vendor updater
 has replaced the recorded binary, agx reports the change and leaves it intact.
 
 If an older agx release only unbound Claude, repeat `agx remove claude` to
-clean up files with matching installation records. If Bash still tries a
+clean up files with matching installation records. A reused release stays
+in place. If the record lacks proof that agx created the entry, the entry
+stays too. After an interrupted migration, removing native Claude restores
+the previous shared npm command if the package can still be verified.
+
+If Bash still tries a
 removed launcher, run `hash -r` or start a new shell. Use `agx info <tool>`
 to locate any remaining installation.
 

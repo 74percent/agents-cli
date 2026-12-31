@@ -181,3 +181,17 @@ test('permanent errors, validation failures and model requests are never retried
   assert.equal(fetch.mock.callCount(), 4);
   assert.deepEqual(delays, []);
 });
+
+test('an undefined file timeout keeps the ten-minute default', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agx-timeout-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const schedule = globalThis.setTimeout;
+  const seen = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    seen.push(ms);
+    return schedule(fn, ms, ...args);
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response('ok'));
+  await downloadFile('https://example.test/download', path.join(dir, 'data'), { timeout: undefined });
+  assert.equal(seen[0], 600000);
+});

@@ -78,7 +78,12 @@ function interrupted(error: unknown): boolean {
 }
 
 // Each GET attempt owns a fresh timeout and reads the entire response, including streamed files.
-async function request<T>(url: string, opts: RequestOptions, read: (res: Response) => Promise<T>): Promise<T> {
+async function request<T>(
+  url: string,
+  opts: RequestOptions,
+  read: (res: Response) => Promise<T>,
+  operation = 'Request',
+): Promise<T> {
   const retry = (opts.method ?? 'GET').toUpperCase() === 'GET' && opts.body === undefined;
   for (let i = 0; ; i++) {
     const delay = retry ? RETRY_DELAYS[i] : 0;
@@ -94,7 +99,7 @@ async function request<T>(url: string, opts: RequestOptions, read: (res: Respons
       if (!delay) {
         if (timeout) throw new Error('Request timed out');
         if (!i) throw err;
-        throw new Error(`Download interrupted after ${i + 1} attempts`, { cause: err });
+        throw new Error(`${operation} interrupted after ${i + 1} attempts`, { cause: err });
       }
     } finally {
       clearTimeout(timer);
@@ -160,34 +165,39 @@ export async function downloadFile(
   const expectedSize =
     typeof opts.expectedSize === 'number' && Number.isFinite(opts.expectedSize) ? opts.expectedSize : null;
   const maxBytes = opts.maxBytes ?? (expectedSize ? expectedSize + 1024 * 1024 : 1024 * 1024 * 1024);
-  return request(urlString, { timeout: 10 * 60_000, ...opts }, async res => {
-    if (res.status !== 200) {
-      await res.body?.cancel().catch(() => {});
-      throw new Error(`Download failed: HTTP ${res.status}`);
-    }
-    if (!res.body) throw new Error('Download returned an empty body');
-    // Fetch decodes compressed bodies, so their wire length is not the file size.
-    const length =
-      expectedSize ?? (res.headers.has('content-encoding') ? 0 : Number(res.headers.get('content-length')));
-    const size = Number.isSafeInteger(length) && length > 0 ? length : undefined;
-    const hash = crypto.createHash('sha256');
-    let total = 0;
-    const nodeStream = Readable.fromWeb(res.body as unknown as WebReadableStream);
-    nodeStream.on('data', (chunk: Buffer) => {
-      hash.update(chunk);
-      total += chunk.length;
-      if (total > maxBytes) nodeStream.destroy(new Error('Download too large'));
-      else opts.onProgress?.(total, size);
-    });
-    try {
-      await pipeline(nodeStream, fs.createWriteStream(dest, { mode: opts.mode ?? 0o755 }));
-      if (expectedSize !== null && total !== expectedSize) {
-        throw new Error(`Size mismatch. Expected ${expectedSize}, got ${total}`);
+  return request(
+    urlString,
+    { ...opts, timeout: opts.timeout ?? 10 * 60_000 },
+    async res => {
+      if (res.status !== 200) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`Download failed: HTTP ${res.status}`);
       }
-      return { size: total, sha256: hash.digest('hex') };
-    } catch (err) {
-      safeRm(dest);
-      throw err;
-    }
-  });
+      if (!res.body) throw new Error('Download returned an empty body');
+      // Fetch decodes compressed bodies, so their wire length is not the file size.
+      const length =
+        expectedSize ?? (res.headers.has('content-encoding') ? 0 : Number(res.headers.get('content-length')));
+      const size = Number.isSafeInteger(length) && length > 0 ? length : undefined;
+      const hash = crypto.createHash('sha256');
+      let total = 0;
+      const nodeStream = Readable.fromWeb(res.body as unknown as WebReadableStream);
+      nodeStream.on('data', (chunk: Buffer) => {
+        hash.update(chunk);
+        total += chunk.length;
+        if (total > maxBytes) nodeStream.destroy(new Error('Download too large'));
+        else opts.onProgress?.(total, size);
+      });
+      try {
+        await pipeline(nodeStream, fs.createWriteStream(dest, { mode: opts.mode ?? 0o755 }));
+        if (expectedSize !== null && total !== expectedSize) {
+          throw new Error(`Size mismatch. Expected ${expectedSize}, got ${total}`);
+        }
+        return { size: total, sha256: hash.digest('hex') };
+      } catch (err) {
+        safeRm(dest);
+        throw err;
+      }
+    },
+    'Download',
+  );
 }

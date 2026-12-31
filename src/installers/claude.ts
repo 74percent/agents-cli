@@ -27,13 +27,14 @@ import {
 } from '../core/system.js';
 import {
   checkInUseDeferred,
+  nativeRemoval,
   recordInstallFailure,
   recordNetworkFailure,
   retryNotice,
   replaceInstallation,
   RollbackError,
 } from './common.js';
-import { sharedClaudePackage } from './migrate.js';
+import { sharedClaudeFallback, sharedClaudePackage } from './migrate.js';
 import { uninstallManagedNpmPackage } from './npm.js';
 
 const BASE = 'https://downloads.claude.ai/claude-code-releases';
@@ -107,7 +108,7 @@ function verifyBinary(file: string, version: string): void {
   }
 }
 
-function checkVendorEntry(layout: AppLayout, previous?: ToolStateRecord): boolean {
+function checkVendorEntry(layout: AppLayout, previous?: ToolStateRecord, releaseCheckedSeparately = false): boolean {
   const entry = layout.claudeVendorEntry();
   const st = fs.lstatSync(entry, { throwIfNoEntry: false });
   if (!st) return false;
@@ -119,17 +120,18 @@ function checkVendorEntry(layout: AppLayout, previous?: ToolStateRecord): boolea
     } else if (st.isSymbolicLink() && path.resolve(path.dirname(entry), fs.readlinkSync(entry)) === expected) {
       const release = fs.lstatSync(expected, { throwIfNoEntry: false });
       // A missing release can be repaired through its recorded link.
-      if (!release || (release.isFile() && fileSha256(entry) === previous.managedSha256)) return true;
+      if (!release || (release.isFile() && (releaseCheckedSeparately || fileSha256(entry) === previous.managedSha256)))
+        return true;
     }
   }
   throw new Error(`Unrecognized or modified Claude entry. Left intact: ${entry}`);
 }
 
 // Explicit removal also covers releases left by older versions of agx after unbinding.
-export function claudeRemovalFiles(layout: AppLayout, record: ToolStateRecord): string[] {
+export function claudeRemovalFiles(layout: AppLayout, record: ToolStateRecord) {
   const entry = layout.claudeVendorEntry();
   const dir = layout.claudeVersionsDir();
-  const files = new Set<string>();
+  const files: ReturnType<typeof nativeRemoval>[] = [];
   const version = record.managedVersion;
   const hash = record.managedSha256;
   const pending = Array.isArray(record.pendingCleanup) ? record.pendingCleanup : [];
@@ -141,26 +143,40 @@ export function claudeRemovalFiles(layout: AppLayout, record: ToolStateRecord): 
     const file = path.join(dir, release.version);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) return;
-    if (!stat.isFile() || fileSha256(file) !== release.sha256.toLowerCase())
-      throw new Error(`Unrecognized or modified Claude release. Left intact: ${file}`);
-    files.add(file);
+    if (!files.some(item => item.file === file))
+      files.push(
+        nativeRemoval(
+          layout,
+          file,
+          () => fs.lstatSync(file).isFile() && fileSha256(file) === release.sha256.toLowerCase(),
+        ),
+      );
   }
 
   if (version && hash && validRelease({ version, sha256: hash }) && (!record.reusedRelease || record.createdEntry)) {
-    const hasEntry = checkVendorEntry(layout, record);
-    if (hasEntry) files.add(entry);
-    if (!record.reusedRelease) {
-      const file = path.join(dir, version);
-      // On POSIX the checked symlink and its version file share a single digest.
-      if (hasEntry && layout.platform !== 'win32') {
-        if (fs.existsSync(file)) files.add(file);
-      } else addRelease({ version, sha256: hash });
+    if (fs.lstatSync(entry, { throwIfNoEntry: false })) {
+      const fallback = sharedClaudeFallback(layout, LEGACY_PKG, version);
+      // A retry may find the npm entry restored but a native release still pending.
+      if (!fallback?.restored || record.management !== 'removing') {
+        files.push(
+          nativeRemoval(
+            layout,
+            entry,
+            () => {
+              const live = sharedClaudeFallback(layout, LEGACY_PKG, version);
+              return live?.target === fallback?.target && checkVendorEntry(layout, record, !record.reusedRelease);
+            },
+            fallback?.target,
+          ),
+        );
+      }
     }
+    if (!record.reusedRelease) addRelease({ version, sha256: hash });
   }
   for (const release of pending) {
     if (validRelease(release) && release.version !== version) addRelease(release);
   }
-  return [...files];
+  return files;
 }
 
 function swapClaudeBinary(
@@ -365,7 +381,7 @@ export async function installOrUpdateOfficialClaude(
     if (opts.progress) opts.progress(message);
     else if (!opts.scheduled) process.stderr.write(`${message}...\n`);
     const dl = await downloadFile(`${BASE}/${latest}/${pk}/${binName}`, stagedBin, {
-      onRetry,
+      onRetry: retryNotice(adapter.title, opts, 'download'),
       expectedSize: typeof pm.size === 'number' ? pm.size : null,
       onProgress: (received, total) => opts.progress?.(message, received, total),
     });

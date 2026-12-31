@@ -284,6 +284,77 @@ await test('Claude removal keeps an unowned installation and settings', () => {
   }
 });
 
+await test('init and install distinguish retained copies, failed cleanup and cached model checks', async () => {
+  const home = makeTemp();
+  const name = '@opencode/cli';
+  const version = '2.0.0';
+  const server = http.createServer((req, res) =>
+    res.end(JSON.stringify({ name, 'dist-tags': { latest: version }, versions: { [version]: { name, version } } })),
+  );
+  await listen(server);
+  try {
+    const env = {
+      npm_config_registry: `http://127.0.0.1:${server.address().port}`,
+      PATH: path.join(home, 'bin') + ':' + path.dirname(node) + ':/usr/bin:/bin',
+      npm_config_prefix: path.join(home, 'old'),
+    };
+    const put = (file, data) => {
+      const dest = path.join(home, file);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, typeof data === 'string' ? data : JSON.stringify(data), { mode: 0o755 });
+      return dest;
+    };
+    const app = '.agx/apps/opencode/node_modules/';
+    put(app + name + '/package.json', { name, version });
+    put(app + name + '/bin/opencode.exe', 'new');
+    put(app + '.bin/opencode', '#!/bin/sh\n[ "$1" = --version ] || exit 9\necho 2.0.0\n');
+    const old = put('.opencode/bin/opencode', 'old');
+    const tools = Object.fromEntries(['agy', 'claude', 'pi', 'codex'].map(tool => [tool, { management: 'disabled' }]));
+    tools.opencode = {
+      management: 'managed',
+      version,
+      verification: {
+        status: 'passed',
+        provider: 'deepseek',
+        configuredModel: 'deepseek-flash',
+        configuredEffort: 'high',
+      },
+    };
+    put('.agx/state.json', { schemaVersion: 3, tools });
+    const invoke = (...args) => runCliAsync(args, { home, env });
+    const setup = await invoke('init', '--no-schedule', '--no-key');
+    assert.equal(setup.status, 0, setup.stderr + setup.stdout);
+    assert.match(setup.stdout, /Retained standalone OpenCode/);
+    assert.doesNotMatch(setup.stdout, /retry agx install|Setup incomplete/i);
+    put('.agx/credentials/deepseek.cred', 'fixture');
+    put('bin/systemd-creds', '#!/bin/sh\necho testing-only\n');
+    const install = await invoke('install', 'opencode');
+    assert.equal(install.status, 0, install.stderr + install.stdout);
+    assert.match(install.stdout, /Model: Connected/);
+    assert.doesNotMatch(install.stderr, /Checking DeepSeek connectivity/);
+    assert.equal(fs.readFileSync(old, 'utf8'), 'old');
+    const pkg = 'old/lib/node_modules/' + name;
+    put(pkg + '/package.json', { name, version: '1.0.0', bin: { opencode: 'index.js' } });
+    const target = put(pkg + '/index.js', 'old');
+    fs.mkdirSync(path.join(home, 'old/bin'), { recursive: true });
+    fs.symlinkSync(target, path.join(home, 'old/bin/opencode'));
+    put('bin/npm', '#!/bin/sh\nif [ "$1" = prefix ]; then echo "$npm_config_prefix"; exit 0; fi\nexit 1\n');
+    for (const args of [
+      ['init', '--no-schedule', '--no-key'],
+      ['install', 'opencode'],
+    ]) {
+      const failure = await invoke(...args);
+      assert.equal(failure.status, 1, failure.stderr + failure.stdout);
+      assert.match(failure.stdout, /Migration failed.*npm uninstall failed/);
+      assert.match(failure.stdout, /retry agx install opencode/);
+      assert.ok(fs.existsSync(target));
+    }
+  } finally {
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 await test('network error preserves installed old program', async () => {
   const home = makeTemp();
   let attempts = 0;
@@ -310,6 +381,7 @@ await test('network error preserves installed old program', async () => {
     });
     assert.equal(res.status, 1);
     assert.equal(attempts, 3);
+    assert.match(res.stderr, /request interrupted/i);
     assert.match(res.stderr, /Retrying in 2s \(2\/3\)/);
     assert.match(res.stderr, /Retrying in 5s \(3\/3\)/);
     assert.match(res.stdout, /kept current installation|Failed/);

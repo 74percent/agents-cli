@@ -90,6 +90,7 @@ try {
     'dist/cli.js',
     'dist/launcher.js',
     'dist/NOTICE',
+    'docs/SPEC.md',
     'assets/codex-deepseek-models.json',
     'assets/opencode-defaults.json',
   ]) {

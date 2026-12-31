@@ -76,6 +76,7 @@ export interface ToolStatus {
 }
 
 export interface ToolActionResult {
+  migrationPending?: boolean;
   tool: string;
   ok: boolean;
   action: string;
@@ -146,6 +147,8 @@ export interface ToolStateRecord {
   managedSha256?: string | null;
   /** The entry is managed, but its version file predated this installation. */
   reusedRelease?: boolean;
+  /** agx created the entry even though the version file already existed. */
+  createdEntry?: boolean;
   source?: string;
   pkg?: string | null;
   lastResult?: string;
@@ -280,6 +283,7 @@ export interface ToolAdapter {
 export type Progress = (message: string, received?: number, total?: number) => void;
 
 export interface InstallOptions {
+  migrate?: boolean;
   progress?: Progress;
   dryRun?: boolean;
   scheduled?: boolean;

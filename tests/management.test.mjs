@@ -343,6 +343,164 @@ test('model checks only run for successful, bound tools without a matching pass'
   assert.equal((await check(claude))[0]?.ok, true);
 });
 
+test('Claude removal finishes an old unbind and retries interrupted cleanup without deleting user files', async t => {
+  const ctx = fixture(t);
+  const { layout, platform } = ctx;
+  const entry = layout.claudeVendorEntry();
+  const version = '1.2.3';
+  const dir = layout.claudeVersionsDir();
+  const file = path.join(dir, version);
+  const other = path.join(dir, '0.1.0');
+  const old = path.join(dir, '1.2.2');
+  const settings = path.join(layout.claudeHome(), 'settings.json');
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  write(file, version);
+  write(old, 'old');
+  write(other, 'keep');
+  write(settings, 'keep');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  if (layout.platform === 'win32') write(entry, version);
+  else fs.symlinkSync(file, entry);
+  const state = loadState(layout);
+  state.tools.claude = {
+    management: 'disabled',
+    managedVersion: version,
+    managedSha256: hash(version),
+    pendingCleanup: [
+      { version: '1.2.2', sha256: hash('old') },
+      { version: '../settings.json', sha256: hash('keep') },
+    ],
+  };
+  saveState(layout, state);
+  const remove = dryRun => removeTool(ctx, 'claude', { dryRun });
+  const preview = remove(true);
+  assert.ok(preview.detail.includes(file) && preview.detail.includes(entry));
+  assert.deepEqual(loadState(layout), state);
+  platform.processes.findUsingPath = target => (target === old ? [{ pid: 123 }] : []);
+  assert.throws(() => remove(), /in use/);
+  assert.equal(loadState(layout).tools.claude.management, 'removing');
+  assert.ok(fs.existsSync(entry) && fs.existsSync(old));
+  platform.processes.findUsingPath = () => [];
+  const unlink = fs.unlinkSync;
+  const failure = t.mock.method(fs, 'unlinkSync', candidate => {
+    if (candidate === file) throw new Error('interrupted');
+    unlink(candidate);
+  });
+  assert.throws(() => remove(), /interrupted/);
+  failure.mock.restore();
+  assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);
+  assert.deepEqual((await updateTools(ctx, [], { scheduled: true })).results, []);
+  assert.equal(remove().action, 'Uninstalled');
+  assert.ok(!fs.existsSync(file) && !fs.existsSync(old));
+  const disabled = loadState(layout);
+  assert.equal(remove().action, 'Not managed');
+  assert.deepEqual(loadState(layout), disabled);
+  assert.equal(disabled.tools.claude.management, 'disabled');
+  for (const kept of [other, settings]) assert.equal(fs.readFileSync(kept, 'utf8'), 'keep');
+});
+
+test('Claude separates ownership of its entry from a reused version file', t => {
+  const ctx = fixture(t);
+  const { layout, platform } = ctx;
+  const state = loadState(layout);
+  const entry = layout.claudeVendorEntry();
+  const file = path.join(layout.claudeVersionsDir(), '1.2.3');
+  write(file, 'existing');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  if (layout.platform === 'win32') write(entry, 'existing');
+  else fs.symlinkSync(file, entry);
+  platform.processes.findUsingPath = () => [];
+  for (const createdEntry of [false, true]) {
+    state.tools.claude = {
+      management: 'managed',
+      managedVersion: '1.2.3',
+      managedSha256: createHash('sha256').update('existing').digest('hex'),
+      reusedRelease: true,
+      createdEntry,
+    };
+    saveState(layout, state);
+    platform.shims.writeToolLauncher(adapterByName('claude'));
+    const removed = removeTool(ctx, 'claude');
+    assert.equal(removed.action, createdEntry ? 'Uninstalled' : 'Unbound');
+    assert.equal(fs.existsSync(entry), !createdEntry);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'existing');
+  }
+});
+
+test('native removal refuses changed files even when the path is unchanged', t => {
+  const ctx = fixture(t, 'win32');
+  const { layout } = ctx;
+  const state = loadState(layout);
+  const hash = createHash('sha256').update('owned').digest('hex');
+  const agy = layout.vendorAgyCandidates()[0];
+  const entry = layout.claudeVendorEntry();
+  const version = path.join(layout.claudeVersionsDir(), '1.2.3');
+  write(agy, 'changed');
+  write(entry, 'owned');
+  write(version, 'changed');
+  state.tools.agy = { management: 'managed', boundTarget: agy, managedSha256: hash };
+  state.tools.claude = { management: 'managed', managedVersion: '1.2.3', managedSha256: hash };
+  saveState(layout, state);
+  for (const tool of ['agy', 'claude']) {
+    for (const dryRun of [true, false]) assert.throws(() => removeTool(ctx, tool, { dryRun }), /modified/);
+  }
+  assert.equal(fs.readFileSync(entry, 'utf8'), 'owned');
+  assert.equal(fs.readFileSync(version, 'utf8'), 'changed');
+  assert.equal(fs.readFileSync(agy, 'utf8'), 'changed');
+  assert.deepEqual(loadState(layout), state);
+});
+
+test(
+  'the vendor installer records agy ownership across reuse',
+  { skip: process.platform !== 'linux' || !fs.existsSync('/bin/bash') },
+  async t => {
+    const ctx = fixture(t, 'linux', { PATH: '/usr/bin:/bin' });
+    const { layout } = ctx;
+    const scriptPath = path.join(layout.home, 'install.sh');
+    write(
+      scriptPath,
+      `mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\\necho 1.2.3\\n' > "$HOME/.local/bin/agy"
+chmod +x "$HOME/.local/bin/agy"
+`,
+    );
+    const install = () => runInstallers(ctx, loadState(layout), [adapterByName('agy')], { scriptPath });
+    assert.equal((await install())[0].action, 'Installed');
+    assert.equal((await install())[0].action, 'Reused');
+    assert.equal(removeTool(ctx, 'agy').action, 'Uninstalled');
+    assert.equal(fs.existsSync(layout.vendorAgyCandidates()[0]), false);
+  },
+);
+
+test('managed agy removal drops the verified executable and launchers, leaving other copies alone', t => {
+  const ctx = fixture(t);
+  const { layout, platform } = ctx;
+  const entry = layout.vendorAgyCandidates()[0];
+  const alternative = path.join(layout.home, path.basename(entry));
+  const data = path.join(layout.agyHome(), 'conversations', 'session');
+  write(entry, 'owned');
+  write(alternative, 'keep');
+  write(data, 'keep');
+  const state = loadState(layout);
+  state.tools.agy = {
+    management: 'managed',
+    boundTarget: entry,
+    managedSha256: createHash('sha256').update('owned').digest('hex'),
+  };
+  saveState(layout, state);
+  platform.shims.bindNative('agy', entry, undefined, () => {});
+  platform.processes.findUsingPath = () => [];
+  assert.ok(removeTool(ctx, 'agy', { dryRun: true }).detail.includes(entry));
+  assert.ok(fs.existsSync(entry));
+  assert.equal(removeTool(ctx, 'agy').action, 'Uninstalled');
+  for (const file of [...layout.managedBinVariants('agy'), entry]) {
+    assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined);
+  }
+  assert.equal(removeTool(ctx, 'agy').action, 'Not managed');
+  assert.equal(loadState(layout).tools.agy.lastResult, 'Uninstalled');
+  for (const file of [alternative, data]) assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+});
+
 test('Claude retries busy releases on reuse and leaves changed or unrelated files intact', async t => {
   const ctx = fixture(t, 'win32');
   const { layout } = ctx;
@@ -377,7 +535,6 @@ test('Claude retries busy releases on reuse and leaves changed or unrelated file
   assert.deepEqual(state.tools.claude.pendingCleanup, [{ version: '1.0.0', sha256: hash('1.0.0') }]);
   busy.mock.restore();
   saveState(layout, state);
-  removeTool(ctx, 'claude');
   state = loadState(layout);
   await installOrUpdateTool('claude', ctx, state, { dryRun: true });
   assert.ok(fs.existsSync(old));
@@ -883,10 +1040,16 @@ test('setup reports enabled tools in order and skips installation when current',
     '[1/1] Verifying Codex',
     'Configuring launchers',
     'Configuring PATH',
+    'Checking previous installations',
   ]);
   steps.length = 0;
   assert.equal((await setup()).results[0].action, 'Reused');
-  assert.deepEqual(steps, ['[1/1] Checking Codex', 'Configuring launchers', 'Configuring PATH']);
+  assert.deepEqual(steps, [
+    '[1/1] Checking Codex',
+    'Configuring launchers',
+    'Configuring PATH',
+    'Checking previous installations',
+  ]);
 });
 
 test('repair checks a damaged prefix for busy processes before and after staging', async t => {

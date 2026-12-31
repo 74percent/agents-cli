@@ -239,7 +239,9 @@ export function registerCronFallback(layout: AppLayout): SchedulerResult {
 export function findProcessesUsingPathLsof(dir: string, pathEnv: string = process.env.PATH || '') {
   const lsof = findExecutable('lsof', pathEnv);
   if (!lsof) return [];
-  const r = spawnSync(lsof, ['-t', '+D', path.resolve(dir)], {
+  const target = path.resolve(dir);
+  const args = fs.statSync(target, { throwIfNoEntry: false })?.isDirectory() ? ['+D', target] : [target];
+  const r = spawnSync(lsof, ['-t', ...args], {
     encoding: 'utf8',
     timeout: 10_000,
     env: cleanSecretEnv(process.env),

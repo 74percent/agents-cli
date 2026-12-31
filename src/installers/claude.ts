@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -16,6 +15,7 @@ import { appendLog, recordToolState } from '../core/state.js';
 import {
   checkManagedDirectories,
   createStage,
+  fileSha256,
   isMuslLinux,
   isValidVersion,
   nowIso,
@@ -33,34 +33,21 @@ import {
   replaceInstallation,
   RollbackError,
 } from './common.js';
+import { sharedClaudePackage } from './migrate.js';
 import { uninstallManagedNpmPackage } from './npm.js';
 
 const BASE = 'https://downloads.claude.ai/claude-code-releases';
 const LEGACY_PKG = '@anthropic-ai/claude-code';
 const SOURCE = 'Native download (downloads.claude.ai/claude-code-releases)';
 
-function fileSha256(filePath: string): string | null {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(filePath, 'r');
-    const hash = crypto.createHash('sha256');
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    let bytesRead: number;
-    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
-    }
-    return hash.digest('hex');
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
+function validRelease(release: ManagedRelease): boolean {
+  return Boolean(
+    release &&
+    isValidVersion(release.version) &&
+    /^\d+\.\d+\.\d+$/.test(release.version) &&
+    typeof release.sha256 === 'string' &&
+    /^[a-f0-9]{64}$/i.test(release.sha256),
+  );
 }
 
 // Only retry a specific file whose content still matches the recorded download.
@@ -68,14 +55,7 @@ function cleanupManagedReleases(ctx: AppContext, active: string, releases: Manag
   const { layout, platform } = ctx;
   const pending = new Map<string, ManagedRelease>();
   for (const release of releases) {
-    if (
-      !release ||
-      !/^\d+\.\d+\.\d+$/.test(release.version) ||
-      !isValidVersion(release.version) ||
-      release.version === active ||
-      !/^[a-f0-9]{64}$/i.test(release.sha256)
-    )
-      continue;
+    if (!validRelease(release) || release.version === active) continue;
     const file = path.join(layout.claudeVersionsDir(), release.version);
     try {
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -127,22 +107,60 @@ function verifyBinary(file: string, version: string): void {
   }
 }
 
-function checkVendorEntry(layout: AppLayout, previous?: ToolStateRecord): void {
+function checkVendorEntry(layout: AppLayout, previous?: ToolStateRecord): boolean {
   const entry = layout.claudeVendorEntry();
   const st = fs.lstatSync(entry, { throwIfNoEntry: false });
-  if (!st) return;
+  if (!st) return false;
   const version = previous?.managedVersion;
   if (version && /^\d+\.\d+\.\d+$/.test(version) && previous?.managedSha256) {
     const expected = path.join(layout.claudeVersionsDir(), version);
     if (layout.platform === 'win32') {
-      if (st.isFile() && fileSha256(entry) === previous.managedSha256) return;
+      if (st.isFile() && fileSha256(entry) === previous.managedSha256) return true;
     } else if (st.isSymbolicLink() && path.resolve(path.dirname(entry), fs.readlinkSync(entry)) === expected) {
       const release = fs.lstatSync(expected, { throwIfNoEntry: false });
       // A missing release can be repaired through its recorded link.
-      if (!release || (release.isFile() && fileSha256(entry) === previous.managedSha256)) return;
+      if (!release || (release.isFile() && fileSha256(entry) === previous.managedSha256)) return true;
     }
   }
   throw new Error(`Unrecognized or modified Claude entry. Left intact: ${entry}`);
+}
+
+// Explicit removal also covers releases left by older versions of agx after unbinding.
+export function claudeRemovalFiles(layout: AppLayout, record: ToolStateRecord): string[] {
+  const entry = layout.claudeVendorEntry();
+  const dir = layout.claudeVersionsDir();
+  const files = new Set<string>();
+  const version = record.managedVersion;
+  const hash = record.managedSha256;
+  const pending = Array.isArray(record.pendingCleanup) ? record.pendingCleanup : [];
+  if (!version && !pending.length) return [];
+  checkManagedDirectories(dir, layout.home);
+  checkManagedDirectories(path.dirname(entry), layout.home);
+
+  function addRelease(release: ManagedRelease) {
+    const file = path.join(dir, release.version);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isFile() || fileSha256(file) !== release.sha256.toLowerCase())
+      throw new Error(`Unrecognized or modified Claude release. Left intact: ${file}`);
+    files.add(file);
+  }
+
+  if (version && hash && validRelease({ version, sha256: hash }) && (!record.reusedRelease || record.createdEntry)) {
+    const hasEntry = checkVendorEntry(layout, record);
+    if (hasEntry) files.add(entry);
+    if (!record.reusedRelease) {
+      const file = path.join(dir, version);
+      // On POSIX the checked symlink and its version file share a single digest.
+      if (hasEntry && layout.platform !== 'win32') {
+        if (fs.existsSync(file)) files.add(file);
+      } else addRelease({ version, sha256: hash });
+    }
+  }
+  for (const release of pending) {
+    if (validRelease(release) && release.version !== version) addRelease(release);
+  }
+  return [...files];
 }
 
 function swapClaudeBinary(
@@ -151,6 +169,7 @@ function swapClaudeBinary(
   version: string,
   checksum: string,
   previous?: ToolStateRecord,
+  sharedPackage?: string,
 ): boolean {
   const target = path.join(layout.claudeVersionsDir(), version);
   const entry = layout.claudeVendorEntry();
@@ -173,7 +192,9 @@ function swapClaudeBinary(
     if (layout.platform === 'win32') fs.copyFileSync(target, next, fs.constants.COPYFILE_EXCL);
     else fs.symlinkSync(target, next);
     verifyBinary(next, version);
-    checkVendorEntry(layout, previous);
+    if (sharedPackage) {
+      if (sharedClaudePackage(layout, LEGACY_PKG) !== sharedPackage) throw new Error('Claude npm installation changed');
+    } else checkVendorEntry(layout, previous);
     replaceInstallation(next, entry, path.join(binDir, '.agx-previous-'), () => verifyBinary(entry, version));
     return placed;
   } catch (err) {
@@ -214,7 +235,8 @@ export async function installOrUpdateOfficialClaude(
     Boolean(adapter.findLegacyNpmBin?.(layout)) ||
     fs.existsSync(path.join(legacyDir, 'node_modules', '@anthropic-ai', 'claude-code'));
   const current = adapter.inspect(layout, { inspectOnly: true, fallbackVersion: state.tools?.claude?.version });
-  const usingLegacy = Boolean(current.legacyNpm) || (!adapter.findVendorEntry?.(layout) && hadLegacy);
+  const sharedPackage = opts.migrate && !opts.scheduled ? sharedClaudePackage(layout, LEGACY_PKG) : undefined;
+  const usingLegacy = Boolean(sharedPackage || current.legacyNpm) || (!adapter.findVendorEntry?.(layout) && hadLegacy);
   let healthy = current.installed && current.healthy;
   if (healthy && !opts.dryRun) {
     const c = runVersionCheck(adapter.resolveBin(layout), adapter.versionArgs, { timeout: 20_000 });
@@ -239,7 +261,9 @@ export async function installOrUpdateOfficialClaude(
       platform,
       state,
       'claude',
-      [versionsDir, layout.claudeVendorEntry(), legacyDir].filter(dir => fs.existsSync(dir)),
+      [versionsDir, layout.claudeVendorEntry(), legacyDir, ...(sharedPackage ? [sharedPackage] : [])].filter(dir =>
+        fs.existsSync(dir),
+      ),
       current,
     );
   if (!reuse && !opts.dryRun) {
@@ -252,7 +276,7 @@ export async function installOrUpdateOfficialClaude(
     const pk = platformKey(layout.platform);
     const ownership = { ...previous };
     const entry = layout.claudeVendorEntry();
-    if (fs.lstatSync(entry, { throwIfNoEntry: false })) {
+    if (!sharedPackage && fs.lstatSync(entry, { throwIfNoEntry: false })) {
       if (
         healthy &&
         !usingLegacy &&
@@ -270,6 +294,7 @@ export async function installOrUpdateOfficialClaude(
         }
         ownership.managedVersion = current.version;
         ownership.reusedRelease = true;
+        ownership.createdEntry = undefined;
         ownership.managedSha256 = null;
       }
       const version = ownership.managedVersion;
@@ -313,6 +338,7 @@ export async function installOrUpdateOfficialClaude(
         managedVersion: prev,
         managedSha256: checksum,
         reusedRelease: ownership.reusedRelease,
+        createdEntry: ownership.createdEntry,
         source: SOURCE,
         pkg: null,
         lastResult: 'Reused',
@@ -347,7 +373,7 @@ export async function installOrUpdateOfficialClaude(
     if (dl.sha256 !== pm.checksum) throw new Error('Binary SHA256 checksum mismatch');
     const deferred = checkBusy();
     if (deferred) return deferred;
-    const placed = swapClaudeBinary(layout, stagedBin, latest, dl.sha256, ownership);
+    const placed = swapClaudeBinary(layout, stagedBin, latest, dl.sha256, ownership, sharedPackage);
     const reusedRelease = !placed && (prev !== latest || ownership.reusedRelease === true);
     if (prev && checksum && !ownership.reusedRelease) backlog.push({ version: prev, sha256: checksum });
     const pendingCleanup = cleanupManagedReleases(ctx, latest, backlog);
@@ -373,6 +399,7 @@ export async function installOrUpdateOfficialClaude(
       managedVersion: latest,
       managedSha256: dl.sha256,
       reusedRelease,
+      createdEntry: reusedRelease || undefined,
       pendingCleanup,
       source: SOURCE,
       pkg: null,

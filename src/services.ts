@@ -51,8 +51,9 @@ import { createPlatform } from './platform/index.js';
 import { ADAPTERS, adapterByName, inspectCommandPath } from './adapters/index.js';
 import { providerById } from './providers.js';
 import { installOrUpdateNpm, uninstallManagedNpmPackage } from './installers/npm.js';
-import { installOrUpdateOfficialClaude } from './installers/claude.js';
-import { installOrReuseNativeVendor } from './installers/native.js';
+import { claudeRemovalFiles, installOrUpdateOfficialClaude } from './installers/claude.js';
+import { migrateCopies, npmPrefixes } from './installers/migrate.js';
+import { agyRemovalFiles, installOrReuseNativeVendor } from './installers/native.js';
 
 interface VerifyResult {
   tool: string;
@@ -170,6 +171,7 @@ function bindNative(ctx: AppContext, state: AppState, adapter: ToolAdapter, veri
     if (!verified && sameTarget(record.boundTarget, target)) return;
     const version = verified || sameTarget(previous, target) ? record.version : null;
     const next = { ...record, boundTarget: target, version };
+    if (verified?.action !== 'Installed' && !sameTarget(record.boundTarget, target)) delete next.managedSha256;
     saveState(layout, { ...state, tools: { ...state.tools, [adapter.name]: next } });
     state.tools[adapter.name] = next;
   });
@@ -307,9 +309,27 @@ export async function runInstallers(ctx: AppContext, state: AppState, adapters: 
   return results;
 }
 
+// Only explicit setup can migrate outside installations. Updates never opt in.
+export function migrateInstallations(ctx: AppContext, results: ToolActionResult[], opts: InstallOptions) {
+  const eligible = results.filter(
+    r => installationCompleted(r) && adapterByName(r.tool)?.kind !== 'native' && !r.action.startsWith('Reused ('),
+  );
+  if (!eligible.length || opts.scheduled) return;
+  opts.progress?.('Checking previous installations');
+  const prefixes = npmPrefixes(ctx.layout);
+  for (const result of eligible) {
+    const adapter = adapterByName(result.tool)!;
+    const notes = migrateCopies(ctx, adapter, result, prefixes, Boolean(opts.dryRun));
+    for (const message of notes) {
+      if (!opts.dryRun) appendLog(ctx.layout, `${result.tool}: ${message}`);
+      result.detail = [result.detail, message].filter(Boolean).join(', ');
+    }
+  }
+}
+
 export async function deployAll(ctx: AppContext, state: AppState, opts: InstallOptions = {}) {
   const enabled = ADAPTERS.filter(a => !isToolDisabled(state.tools[a.name]));
-  const results = await runInstallers(ctx, state, enabled, opts);
+  const results = await runInstallers(ctx, state, enabled, { ...opts, migrate: !opts.scheduled });
   let pathChanged = false;
   if (!opts.dryRun) {
     opts.progress?.('Configuring PATH');
@@ -327,6 +347,7 @@ export async function deployAll(ctx: AppContext, state: AppState, opts: InstallO
         }
       : ensureUpdateTask(ctx, state, { intervalHours: state.updateIntervalHours || UPDATE_INTERVAL_HOURS });
   if (opts.noSchedule && !opts.dryRun) saveState(ctx.layout, state);
+  migrateInstallations(ctx, results, opts);
   return { results, task, state, pathChanged };
 }
 
@@ -378,20 +399,34 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
   const { layout, platform } = ctx;
   const state = loadState(layout);
   const prev = state.tools[toolName];
-  const nativePath = adapter.findVendorEntry?.(layout, adapter.boundTarget?.(layout, prev)) || null;
   const ownedEntries = checkToolLaunchers(layout, adapter, prev);
-  const pkg = adapter.legacyPkg || adapter.pkg || null;
-  const prefix = pkg && inspectManagedPrefix(layout, adapter.name, pkg);
+  const pkg = adapter.pkg || adapter.legacyPkg;
+  const prefix = pkg && inspectManagedPrefix(layout, toolName, pkg);
+  const nativePath = adapter.findVendorEntry?.(layout, adapter.boundTarget?.(layout, prev));
+  const files =
+    adapter.kind === 'official'
+      ? claudeRemovalFiles(layout, prev || {})
+      : adapter.kind === 'native'
+        ? agyRemovalFiles(layout, prev || {})
+        : [];
+  const retained = nativePath && !files.includes(nativePath) ? nativePath : null;
+  const vendorKept = Boolean(retained);
+  const kept = retained && `external installation retained at ${retained}`;
   if (dryRun) {
-    const actions = [
+    const detail = [
       prefix && prefix.installed && `would uninstall npm package ${pkg}`,
+      files.length && `would remove ${files.join(', ')}`,
       ownedEntries.length && `would remove launcher ${ownedEntries.join(', ')}`,
-      nativePath && `would keep native installation at ${nativePath}`,
+      retained && `would keep external installation at ${retained}`,
       'would mark tool disabled and preserve user data',
     ]
       .filter(Boolean)
       .join(', ');
-    return { tool: adapter.name, action: 'Would remove', vendorKept: Boolean(nativePath), detail: actions };
+    return { tool: toolName, action: 'Would remove', vendorKept, detail };
+  }
+  if (prev?.management === 'disabled' && !ownedEntries.length && !files.length && !(prefix && prefix.installed)) {
+    const detail = [kept, 'user data preserved'].filter(Boolean).join(', ');
+    return { tool: toolName, action: 'Not managed', vendorKept, detail };
   }
   // Commit the opt-out first. An interrupted uninstall must never trigger a repair.
   state.tools[toolName] = {
@@ -401,35 +436,34 @@ export function removeTool(ctx: AppContext, toolName: string, { dryRun = false }
     lastUpdateAt: nowIso(),
   };
   saveState(layout, state);
-  const removed = pkg ? uninstallManagedNpmPackage(layout, platform, adapter.name, pkg) : false;
+  // A process check or npm uninstall can take time. Reject files replaced in the meantime.
+  const snapshots = files.map(file => fs.lstatSync(file, { bigint: true }));
+  if (files.some(file => platform.processes.findUsingPath(file).length))
+    throw new Error(`${adapter.title} is in use. Close it and retry.`);
+  const removed = pkg && uninstallManagedNpmPackage(layout, platform, toolName, pkg);
+  for (const [i, file] of files.entries()) {
+    const before = snapshots[i];
+    const current = fs.lstatSync(file, { bigint: true });
+    if (before.dev !== current.dev || before.ino !== current.ino || before.ctimeNs !== current.ctimeNs)
+      throw new Error(`File changed during removal. Left intact: ${file}`);
+    fs.unlinkSync(file);
+  }
   for (const entry of checkToolLaunchers(layout, adapter, prev)) fs.unlinkSync(entry);
   const detail = [
     removed && `npm uninstalled ${pkg}`,
+    files.length && 'removed native installation files',
     ownedEntries.length && 'removed the managed launcher',
-    nativePath && `native installation retained at ${nativePath}`,
+    kept,
     'user data preserved',
   ]
     .filter(Boolean)
     .join(', ');
-  const result = {
-    tool: adapter.name,
-    action: removed ? 'Uninstalled' : ownedEntries.length ? 'Unbound' : 'Not managed',
-    vendorKept: Boolean(nativePath),
-    detail,
-  };
-  const keptOwnership = prev?.managedVersion
-    ? {
-        managedVersion: prev.managedVersion,
-        ...(prev.reusedRelease ? { reusedRelease: true } : {}),
-        ...(prev.managedSha256 ? { managedSha256: prev.managedSha256 } : {}),
-      }
-    : {};
+  const action = removed || files.length ? 'Uninstalled' : ownedEntries.length ? 'Unbound' : 'Not managed';
+  const result = { tool: toolName, action, vendorKept, detail };
   state.tools[toolName] = {
-    ...keptOwnership,
-    ...(prev?.pendingCleanup?.length ? { pendingCleanup: prev.pendingCleanup } : {}),
     management: 'disabled',
-    ...(result.vendorKept && prev?.version ? { version: prev.version } : {}),
-    lastResult: result.action,
+    ...(vendorKept && prev?.version ? { version: prev.version } : {}),
+    lastResult: action,
     lastUpdateAt: nowIso(),
   };
   saveState(layout, state);

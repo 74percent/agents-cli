@@ -45,7 +45,7 @@ interface NpmMeta {
   >;
 }
 
-function resolveNpmCommand(env: NodeJS.ProcessEnv, platform: string) {
+export function resolveNpmCommand(env: NodeJS.ProcessEnv, platform: string) {
   if (platform === 'win32') {
     const npmCmd = findExecutable('npm.cmd', env.PATH, platform);
     if (npmCmd) {
@@ -60,6 +60,33 @@ function resolveNpmCommand(env: NodeJS.ProcessEnv, platform: string) {
   return npm ? { cmd: npm, prefixArgs: [] } : null;
 }
 
+export function uninstallNpm(layout: AppLayout, dir: string, pkg: string, global: boolean) {
+  const npm = resolveNpmCommand(layout.env, layout.platform);
+  if (!npm) throw new Error(`npm uninstall failed (ENOENT). Check ${dir} before retrying.`);
+  const r = spawn.sync(
+    npm.cmd,
+    [
+      ...npm.prefixArgs,
+      'uninstall',
+      '--prefix',
+      dir,
+      global ? '--global' : '--global=false',
+      '--ignore-scripts',
+      '--offline',
+      '--no-audit',
+      '--no-fund',
+      ...(global ? [] : ['--save']),
+      pkg,
+    ],
+    { cwd: dir, env: cleanSecretEnv(layout.env), timeout: 120_000, stdio: 'ignore' },
+  );
+  if (r.error || r.status !== 0) {
+    throw new Error(
+      `npm uninstall failed (${(r.error as NodeJS.ErrnoException)?.code ?? r.signal ?? r.status}). Check ${dir} before retrying.`,
+    );
+  }
+}
+
 export function uninstallManagedNpmPackage(
   layout: AppLayout,
   platform: PlatformDriver,
@@ -70,30 +97,7 @@ export function uninstallManagedNpmPackage(
   if (!prefix || !prefix.installed) return false;
   if (platform.processes.findUsingPath(prefix.dir).length)
     throw new Error(`${toolName} is in use. Close it and retry.`);
-  const npm = resolveNpmCommand(layout.env, layout.platform);
-  if (!npm) throw new Error(`npm uninstall failed (ENOENT). Check ${prefix.dir} before retrying.`);
-  const r = spawn.sync(
-    npm.cmd,
-    [
-      ...npm.prefixArgs,
-      'uninstall',
-      '--prefix',
-      prefix.dir,
-      '--global=false',
-      '--ignore-scripts',
-      '--offline',
-      '--no-audit',
-      '--no-fund',
-      '--save',
-      pkg,
-    ],
-    { cwd: prefix.dir, env: cleanSecretEnv(layout.env), timeout: 120_000, stdio: 'ignore' },
-  );
-  if (r.error || r.status !== 0) {
-    throw new Error(
-      `npm uninstall failed (${(r.error as NodeJS.ErrnoException)?.code ?? r.signal ?? r.status}). Check ${prefix.dir} before retrying.`,
-    );
-  }
+  uninstallNpm(layout, prefix.dir, pkg, false);
   const after = JSON.parse(fs.readFileSync(prefix.file, 'utf8')) as { dependencies?: Record<string, string> };
   const leftBin = ['', '.cmd', '.ps1'].some(ext =>
     Boolean(fs.lstatSync(path.join(prefix.modules, '.bin', toolName + ext), { throwIfNoEntry: false })),

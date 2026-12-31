@@ -18,6 +18,7 @@ import {
   createContext,
   deployAll,
   installationCompleted,
+  migrateInstallations,
   modelStatusForTool,
   removeCredential,
   removeTool,
@@ -47,6 +48,8 @@ Manage
 Tools: ${listAdapterNames().join(', ')}
 Providers: ${listProviderIds().join(', ')}
 Run init to set up agx and enabled tools under your user account.
+Init and install migrate verified copies of supported tools.
+Use remove to uninstall managed programs and keep settings and sessions.
 Use --dry-run to preview changes. Use --version to print the agx version.
 `;
 
@@ -299,7 +302,8 @@ async function runCli(argv = process.argv.slice(2)) {
     if (storage) console.log(`Credential storage: ${storage.detail}`);
     const failed = deploy.results.filter(r => !r.ok);
     const setupError = !deploy.task.ok || keyRes.saveFailed || !verified;
-    process.exitCode = failed.length || setupError ? 1 : 0;
+    const pending = deploy.results.filter(r => r.migrationPending);
+    process.exitCode = failed.length || pending.length || setupError ? 1 : 0;
     if (!dryRun) {
       if (deploy.pathChanged) console.log('Open a new terminal to use the updated PATH.');
       if (failed.length) {
@@ -307,6 +311,7 @@ async function runCli(argv = process.argv.slice(2)) {
         console.log(`\nSetup incomplete. ${count} of ${deploy.results.length} tools installed. Retry with:`);
         for (const r of failed) console.log(`  agx install ${r.tool}`);
       }
+      for (const r of pending) console.log(`Check the previous installation, then retry agx install ${r.tool}.`);
       if (setupError) console.log('Run agx doctor for details.');
       if (!process.exitCode) console.log('Ready. Run agx list to see your tools.');
     }
@@ -321,11 +326,16 @@ async function runCli(argv = process.argv.slice(2)) {
     await runLocked(ctx, INSTALL_WAIT_MS, dryRun, async () => {
       const state = loadState(ctx.layout);
       const progress = dryRun ? undefined : createProgress();
-      const [r] = await runInstallers(ctx, state, [adapter], { dryRun, progress: progress?.update }).finally(() =>
-        progress?.stop(),
-      );
+      const opts = { dryRun, progress: progress?.update, migrate: true };
+      let r: ToolActionResult;
+      try {
+        [r] = await runInstallers(ctx, state, [adapter], opts);
+        migrateInstallations(ctx, [r], opts);
+      } finally {
+        progress?.stop();
+      }
       console.log(formatAction(r));
-      if (!r.ok) process.exitCode = 1;
+      if (!r.ok || r.migrationPending) process.exitCode = 1;
       if (dryRun || !installationCompleted(r) || adapter.kind === 'native') return;
       const provider = providerById(state.provider);
       if (!provider?.requiresCredential) return;

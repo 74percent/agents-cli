@@ -9,6 +9,26 @@ or checksum mismatch stops the installation. agx never retries model requests.
 If setup still fails, open a new terminal and run the suggested command, such
 as `agx install claude`. Setup skips model checks for failed installations.
 
+## Previous installations
+
+Run `agx init --dry-run` to preview changes. Setup checks the active npm prefix
+and user-owned npm prefixes on PATH. It matches the package and all of its
+launchers, including older packages such as `opencode-ai` and
+`@mariozechner/pi-coding-agent`. Linked packages, local dependencies, and
+system installations are left alone.
+
+Claude uses its verified native release. If npm also uses `~/.local/bin/claude`,
+agx verifies the old link before switching it to the native release. agy uses
+vendor updates. Pi's official `releases-v1` installer keeps programs under
+`install` next to user data.
+Only recognized releases, metadata, and launchers are removed. Standalone
+OpenCode is removed only if the binary matches the managed package.
+Settings, sessions, extensions and login files are left in their original locations.
+
+Close a busy tool, inspect remaining entries with `agx info <tool>`, then run
+`agx install <tool>` to retry. If an entry belongs to another package manager,
+use that manager to remove it after confirming the managed command works.
+
 ## The shell finds a different installation
 
 Open a new terminal after `agx init`. Compare `agx info codex` with
@@ -106,6 +126,24 @@ credential validation happen before the lock is acquired.
 On macOS without `lockf`, agx uses an exclusive loopback socket for mutual exclusion.
 A busy port defers the update. If only directory locking is available, agx will not
 evict an existing lock, even when it appears stale.
+
+## Removing a tool
+
+Run `agx remove <tool> --dry-run` to see which files would be removed.
+agx uses npm uninstall for managed packages. For native tools it checks the
+recorded path and SHA-256 before deleting individual installation files.
+It leaves other installations and unverified binaries in place. Older agy
+installs without a saved checksum are only unbound. If the vendor updater
+has replaced the recorded binary, agx reports the change and leaves it intact.
+
+If an older agx release only unbound Claude, repeat `agx remove claude` to
+clean up files with matching installation records. If Bash still tries a
+removed launcher, run `hash -r` or start a new shell. Use `agx info <tool>`
+to locate any remaining installation.
+
+If a tool is busy, close it and retry the same command. Interrupted removals
+stay out of scheduled updates. If a file has changed, check the reported path
+and its origin before taking further action.
 
 ## Removal stops with an ownership or lock error
 

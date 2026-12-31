@@ -220,7 +220,7 @@ await test('remove rejects unknown ownership and honors the update lock', () => 
   }
 });
 
-await test('remove agy only unbinds managed symlink and keeps vendor/data', () => {
+await test('remove agy preserves a pre-existing executable and user settings', () => {
   const home = makeTemp();
   try {
     const cliRoot = path.join(home, '.agx');
@@ -244,7 +244,7 @@ await test('remove agy only unbinds managed symlink and keeps vendor/data', () =
   }
 });
 
-await test('claude official layout info and remove keep config/data', () => {
+await test('Claude removal keeps an unowned installation and settings', () => {
   const home = makeTemp();
   try {
     const version = '2.1.358';
@@ -272,6 +272,7 @@ await test('claude official layout info and remove keep config/data', () => {
 
     const removeRes = runCli(['remove', 'claude'], { home });
     assert.equal(removeRes.status, 0);
+    assert.match(removeRes.stdout, /external installation retained/);
     assert.equal(fs.existsSync(path.join(wrapperDir, 'claude')), false);
     assert.ok(fs.existsSync(entry));
     assert.ok(fs.existsSync(versionFile));

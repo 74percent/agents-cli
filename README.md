@@ -26,6 +26,19 @@ to locate a launcher, settings, and sessions. If your shell finds a different
 installation, run `agx doctor`. If a download fails, retry just that tool with
 `agx install <tool>`, for example `agx install claude`.
 
+## Moving existing tools to agx
+
+Run `agx init --dry-run` to preview a migration. Both `init` and
+`install <tool>` check for previous installations. A working installation
+in the target location is reused or upgraded. Before removing a recognized
+copy, agx checks that the managed launcher reports the expected version.
+
+agx uses `npm uninstall --global` for verified user packages. It also recognizes
+Pi's release directory and matching standalone OpenCode binaries. Unrecognized
+commands and shared installations stay in place. See
+[migration details](docs/ISSUES.md#previous-installations) for limits and recovery.
+Updates never migrate external installations.
+
 ## Updates
 
 - **Tools** update daily by default. Run `agx update` to check now or
@@ -43,7 +56,7 @@ installation, run `agx doctor`. If a download fails, retry just that tool with
 | `agx init [--provider <id>] [--no-key] [--no-schedule]` | Set up agx, enabled tools, and provider defaults |
 | `agx install <tool>` | Install, repair, or re-enable one tool |
 | `agx update [tool]` | Check one managed tool or all managed tools |
-| `agx remove <tool>` | Uninstall a managed npm package or unbind a native tool |
+| `agx remove <tool>` | Uninstall one managed tool and keep user data |
 | `agx auth <status\|set\|remove> [--provider <id>]` | Check, replace, or clear a saved key |
 
 Add `--dry-run` to `init`, `install`, `update`, or `remove` to preview changes.
@@ -58,8 +71,8 @@ usage, and `130` for a cancelled key prompt.
 
 | Tool | Installation and updates | Effect of `agx remove` |
 | --- | --- | --- |
-| `agy` | Vendor installer and vendor updates | Keep the native installation |
-| `claude` | Native Claude Code release verified against the official SHA-256 manifest | Keep the native installation |
+| `agy` | Vendor installer and vendor updates | Remove the verified agx-installed executable |
+| `claude` | Native Claude Code release verified against the official SHA-256 manifest | Remove the managed entry and verified version files |
 | `codex` | npm · `@openai/codex` | Run npm uninstall |
 | `opencode` | npm · `@opencode/cli` | Run npm uninstall |
 | `pi` | npm · `@earendil-works/pi-coding-agent` | Run npm uninstall |
@@ -69,9 +82,13 @@ tag and skips prereleases and incompatible builds. It stages replacements and
 defers updates when it detects an active process. Unrelated installations stay in
 place.
 
-Removal drops the agx launcher and opts the tool out of future setup and updates.
-Settings, sessions, and credentials remain in place. Run `agx install <tool>`
-to opt back in. If removal stops midway, retry `agx remove <tool>`.
+`agx remove <tool>` removes the launcher, uninstalls files owned by agx, and
+opts the tool out of setup and updates. Settings, sessions, and credentials
+stay in place. Run `agx install <tool>` to opt back in.
+
+Preview with `agx remove claude --dry-run`. If agx only linked an existing
+installation, removal keeps it and reports `Unbound`. See
+[removal troubleshooting](docs/ISSUES.md#removing-a-tool).
 
 In JSON output, `installed` describes files on disk and `managed` describes
 enrollment. `removalPending` marks an interrupted removal. See

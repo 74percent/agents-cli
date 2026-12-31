@@ -842,7 +842,7 @@ test('acquireLock recovers cleanly when lock holder is killed abruptly', async t
   await release();
 });
 
-test('removeTool preserves Claude ownership record when vendor binary is kept', t => {
+test('removeTool keeps an unverified Claude binary without retaining invalid ownership', t => {
   const { home, env, write } = fixture(t);
   const layout = createLayout({ home, env });
   const ctx = createContext({ layout });
@@ -871,8 +871,9 @@ test('removeTool preserves Claude ownership record when vendor binary is kept', 
   const after = loadState(layout).tools.claude;
   assert.equal(after.management, 'disabled');
   assert.equal(Object.hasOwn(after, 'bound'), false);
-  assert.equal(after.managedVersion, '1.0.1');
-  assert.equal(after.managedSha256, 'abc123');
+  assert.equal(after.managedVersion, undefined);
+  assert.equal(after.managedSha256, undefined);
+  assert.ok(fs.existsSync(entry));
 });
 
 test('httpRequest strips Authorization header across cross-origin redirects', async () => {

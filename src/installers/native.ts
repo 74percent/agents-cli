@@ -1,12 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppContext, AppState, InstallOptions, ToolActionResult, ToolAdapter } from '../core/contracts.js';
+import type {
+  AppContext,
+  AppLayout,
+  AppState,
+  InstallOptions,
+  ToolActionResult,
+  ToolAdapter,
+  ToolStateRecord,
+} from '../core/contracts.js';
 import { httpRequest } from '../core/http.js';
 import { appendLog, recordToolState } from '../core/state.js';
 import {
   buildInstallEnv,
+  checkManagedDirectories,
   createStage,
   execAsync,
+  fileSha256,
   findExecutable,
   isMuslLinux,
   safeRm,
@@ -14,6 +24,17 @@ import {
   shortOutput,
 } from '../core/system.js';
 import { retryNotice } from './common.js';
+
+export function agyRemovalFiles(layout: AppLayout, record: ToolStateRecord): string[] {
+  const file = layout.vendorAgyCandidates()[0];
+  if (record.boundTarget !== file || !record.managedSha256) return [];
+  checkManagedDirectories(path.dirname(file), layout.home);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isFile() || fileSha256(file) !== record.managedSha256)
+    throw new Error(`Unrecognized or modified agy executable. Left intact: ${file}`);
+  return [file];
+}
 
 export async function installOrReuseNativeVendor(
   adapter: ToolAdapter,
@@ -91,6 +112,8 @@ export async function installOrReuseNativeVendor(
       detail: `Vendor installer automation is not supported on ${layout.platform}`,
     };
   }
+  const target = layout.vendorAgyCandidates()[0];
+  const existed = fs.lstatSync(target, { throwIfNoEntry: false });
   const staging = createStage(layout, adapter.name);
   try {
     opts.progress?.(`Installing ${adapter.title} via vendor installer`);
@@ -123,6 +146,7 @@ export async function installOrReuseNativeVendor(
     recordToolState(state, adapter.name, {
       version: check.version || null,
       source: check.source,
+      managedSha256: !existed && check.program === target && fs.lstatSync(target).isFile() ? fileSha256(target) : null,
       lastResult: 'Installed (native)',
     });
     appendLog(layout, `${adapter.name} installed: ${check.version || 'unknown'}`);

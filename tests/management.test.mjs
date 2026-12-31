@@ -313,6 +313,58 @@ chmod +x "$HOME/.local/bin/agy"
   assert.equal(fs.existsSync(layout.vendorAgyCandidates()[0]), false);
 });
 
+test('agx update delegates agy updates to the vendor updater and verifies the result', skipOnWindows, async t => {
+  const ctx = fixture(t, 'linux', { PATH: '/usr/bin:/bin' });
+  const { layout, platform } = ctx;
+  const entry = layout.vendorAgyCandidates()[0];
+  const next = path.join(layout.home, 'next-agy');
+  write(
+    entry,
+    `#!/bin/sh
+if [ "$1" = "update" ]; then
+  cp "${next}" "$0.tmp" && chmod +x "$0.tmp" && mv "$0.tmp" "$0"
+  exit 0
+fi
+echo 1.0.0
+`,
+  );
+  write(next, '#!/bin/sh\necho 1.1.0\n');
+  const state = loadState(layout);
+  assert.equal((await runInstallers(ctx, state, [adapterByName('agy')], {}))[0].action, 'Reused');
+  state.tools.agy.managedSha256 = createHash('sha256').update(fs.readFileSync(entry)).digest('hex');
+  saveState(layout, state);
+
+  const dry = await updateTools(ctx, ['agy'], { dryRun: true });
+  assert.equal(dry.results[0].outcome, 'preview');
+  assert.match(dry.results[0].detail, /vendor updater|agy update/i);
+  assert.match(fs.readFileSync(entry, 'utf8'), /echo 1\.0\.0/);
+
+  platform.processes.findUsingPath = dir => (dir === entry ? [{ pid: 1, exe: 'agy' }] : []);
+  const busy = await updateTools(ctx, ['agy'], {});
+  assert.equal(busy.results[0].outcome, 'deferred');
+  assert.equal(loadState(layout).tools.agy.version, '1.0.0');
+  platform.processes.findUsingPath = () => [];
+
+  const updated = await updateTools(ctx, ['agy'], {});
+  assert.equal(updated.results[0].ok, true);
+  assert.equal(updated.results[0].action, 'Updated');
+  assert.equal(updated.results[0].version, '1.1.0');
+  const after = loadState(layout);
+  assert.equal(after.tools.agy.version, '1.1.0');
+  assert.equal(after.tools.agy.managedSha256, createHash('sha256').update(fs.readFileSync(entry)).digest('hex'));
+  assert.match(fs.readFileSync(entry, 'utf8'), /echo 1\.1\.0/);
+
+  const current = await updateTools(ctx, ['agy'], {});
+  assert.equal(current.results[0].action, 'Reused');
+
+  write(entry, '#!/bin/sh\nif [ "$1" = "update" ]; then echo "vendor update failed" >&2; exit 1; fi\necho 1.1.0\n');
+  const failed = await updateTools(ctx, ['agy'], {});
+  assert.equal(failed.results[0].ok, false);
+  assert.equal(failed.results[0].outcome, 'failed');
+  assert.match(failed.results[0].detail, /vendor update failed/);
+  assert.equal(loadState(layout).tools.agy.version, '1.1.0');
+});
+
 test('managed agy removal drops the verified executable and launchers, leaving other copies alone', t => {
   const ctx = fixture(t);
   const { layout, platform } = ctx;
@@ -607,8 +659,8 @@ test('a missing native target can be rebound or removed without blocking other u
   await updateTools(ctx, [], {});
   assert.equal(fs.readlinkSync(entry), next);
   assert.equal(loadState(layout).tools.agy.boundTarget, next);
-  assert.equal(loadState(layout).tools.agy.version, null);
-  assert.equal(buildInfo(ctx, 'agy', { state: loadState(layout) }).version, null);
+  assert.equal(loadState(layout).tools.agy.version, '1.0.1');
+  assert.equal(buildInfo(ctx, 'agy', { state: loadState(layout) }).version, '1.0.1');
   fs.unlinkSync(next);
   assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
   assert.equal(fs.lstatSync(entry, { throwIfNoEntry: false }), undefined);
@@ -640,11 +692,11 @@ test('native bindings survive PATH changes and a failed refresh can still be rem
   const entries = layout.managedBinVariants('agy');
   const read = () => entries.map(file => fs.readlinkSync(file));
   const check = t.mock.method(spawn, 'sync', () => ({ status: 0, stdout: '1.0.0' }));
-  write(old, 'old');
+  write(old, '#!/bin/sh\nif [ "$1" = "update" ]; then exit 0; fi\necho 1.0.0\n');
   const install = () => runInstallers(ctx, loadState(layout), [adapterByName('agy')], {});
   await install();
   const original = read();
-  write(next, 'next');
+  write(next, '#!/bin/sh\nif [ "$1" = "update" ]; then exit 0; fi\necho 1.0.1\n');
   layout.env.PATH = path.dirname(next);
   const refresh = () => updateTools(ctx, [], {});
   const { state } = await refresh();
@@ -658,7 +710,7 @@ test('native bindings survive PATH changes and a failed refresh can still be rem
   );
   assert.equal(buildList(ctx, { state }).find(r => r.tool === 'agy').version, '1.0.0');
   assert.deepEqual(read(), original);
-  assert.equal(check.mock.callCount(), 1);
+  assert.equal(check.mock.callCount(), 3);
   await install();
   assert.equal(check.mock.calls.at(-1).arguments[0], old);
 
@@ -676,16 +728,15 @@ test('native bindings survive PATH changes and a failed refresh can still be rem
     assert.equal(failed.results[0].ok, false);
     assert.match(failed.results[0].detail, /write failed/);
     assert.deepEqual(read(), original);
-    assert.deepEqual(failed.state.tools.agy, before);
     assert.deepEqual(loadState(layout).tools.agy, before);
   }
   const replacement = await refresh();
   assert.equal(replacement.state.tools.agy.boundTarget, next);
-  assert.equal(replacement.state.tools.agy.version, null);
+  assert.equal(replacement.state.tools.agy.version, '1.0.0');
   assert.ok(read().every(text => text.includes(next)));
   assert.equal(removeTool(ctx, 'agy').action, 'Unbound');
   for (const file of entries) assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined);
-  assert.equal(fs.readFileSync(next, 'utf8'), 'next');
+  assert.match(fs.readFileSync(next, 'utf8'), /echo 1\.0\.1/);
 });
 
 test('a failed first binding leaves no orphaned launchers', async t => {

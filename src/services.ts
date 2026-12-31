@@ -43,7 +43,7 @@ import { probeLauncher, checkPath, summarize } from './acceptance.js';
 import { installOrUpdateNpm, uninstallManagedNpmPackage } from './installers/npm.js';
 
 import { migrateCopies } from './installers/migrate.js';
-import { agyRemovalFiles, installOrReuseNativeVendor } from './installers/native.js';
+import { agyRemovalFiles, installOrReuseNativeVendor, updateNativeVendor } from './installers/native.js';
 
 export interface ContextOptions extends Omit<LayoutOptions, 'platform'> {
   platformName?: LayoutOptions['platform'];
@@ -311,22 +311,66 @@ export async function updateTools(ctx: AppContext, toolNames: string[] = [], opt
   const targets = toolNames.length ? toolNames : ADAPTERS.map(a => a.name);
   const skipped: ToolActionResult[] = [];
   const active: ToolAdapter[] = [];
+  const activeNative: ToolAdapter[] = [];
   for (const name of targets) {
     const adapter = adapterByName(name);
     const rec = state.tools?.[name];
-    if (!adapter || !isToolManaged(rec) || adapter.kind === 'native') {
+    if (!adapter || !isToolManaged(rec)) {
       const detail =
         rec?.management === 'removing'
           ? `Removal pending. Retry agx remove ${name}`
-          : !isToolManaged(rec)
-            ? 'Not managed. Use agx install to opt in.'
-            : 'Vendor managed';
+          : 'Not managed. Use agx install to opt in.';
       if (toolNames.length) skipped.push({ tool: name, outcome: 'skipped', action: 'Skipped', ok: true, detail });
+    } else if (adapter.kind === 'native') {
+      const installed = adapter.inspect(ctx.layout, {
+        inspectOnly: true,
+        fallbackVersion: rec.version,
+        boundTarget: adapter.boundTarget?.(ctx.layout, rec),
+      });
+      if (installed.installed && installed.healthy) activeNative.push(adapter);
+      else if (toolNames.length)
+        skipped.push({
+          tool: name,
+          outcome: 'skipped',
+          action: 'Skipped',
+          ok: true,
+          detail: installed.installed
+            ? 'Existing vendor entry failed its version check.'
+            : `Not installed. Run agx install ${name}.`,
+        });
     } else {
       active.push(adapter);
     }
   }
   const results = await runInstallers(ctx, state, active, opts);
+  for (const adapter of activeNative) {
+    const result = await updateNativeVendor(adapter, { ...ctx, state }, opts);
+    if (!opts.dryRun) {
+      if (result.ok && result.outcome !== 'deferred') {
+        try {
+          checkToolLaunchers(ctx.layout, adapter, state.tools[adapter.name]);
+          bindNative(ctx, state, adapter, result);
+        } catch (err) {
+          result.ok = false;
+          result.outcome = 'failed';
+          result.action = 'Launcher refresh failed';
+          result.detail = sanitizeDetail((err as Error).message);
+        }
+      } else {
+        try {
+          saveState(ctx.layout, state);
+        } catch (err) {
+          result.ok = false;
+          result.outcome = 'failed';
+          result.action = 'State save failed';
+          result.detail = sanitizeDetail((err as Error).message);
+        }
+      }
+    }
+    if (opts.operation && result.ok && !opts.dryRun)
+      result.runtime = probeLauncher(ctx.layout, adapter, result.version, state.tools[adapter.name]);
+    results.push(result);
+  }
   if (!opts.dryRun && !toolNames.length) {
     for (const adapter of ADAPTERS) {
       if (adapter.kind === 'native' && isToolManaged(state.tools[adapter.name])) {
@@ -446,7 +490,7 @@ export function buildInfo(ctx: AppContext, toolName: string, opts: { state?: Par
     : isToolDisabled(state.tools?.[adapter.name])
       ? 'Disabled'
       : adapter.kind === 'native'
-        ? `Vendor managed (${adapter.name} update / automatic updates)`
+        ? `Vendor updates via agx update (${adapter.name} update)`
         : !isToolManaged(state.tools?.[adapter.name])
           ? 'Not managed'
           : state.updateTask?.detail || 'No schedule recorded';

@@ -23,7 +23,7 @@ import {
   sanitizeDetail,
   shortOutput,
 } from '../core/system.js';
-import { nativeRemoval, retryNotice } from './common.js';
+import { checkInUseDeferred, nativeRemoval, retryNotice } from './common.js';
 import { brewOwner } from './brew.js';
 
 export function agyRemovalFiles(layout: AppLayout, record: ToolStateRecord) {
@@ -180,5 +180,100 @@ export async function installOrReuseNativeVendor(
     return { tool: adapter.name, ok: false, outcome: 'failed', action: 'Failed', version: null, detail: msg };
   } finally {
     safeRm(staging);
+  }
+}
+
+/** Update a native vendor-managed tool by delegating to its own update subcommand. */
+export async function updateNativeVendor(
+  adapter: ToolAdapter,
+  ctx: AppContext & { state: AppState },
+  opts: InstallOptions = {},
+): Promise<ToolActionResult> {
+  const { layout, platform, state } = ctx;
+  const record = state.tools[adapter.name];
+  const installed = adapter.inspect(layout, {
+    inspectOnly: Boolean(opts.dryRun),
+    fallbackVersion: record?.version,
+    boundTarget: adapter.boundTarget?.(layout, record),
+  });
+  if (!installed.installed || !installed.healthy || !installed.program)
+    return {
+      tool: adapter.name,
+      ok: false,
+      outcome: 'failed',
+      action: 'Failed',
+      version: installed.version || record?.version || null,
+      detail: installed.installed
+        ? 'Existing vendor entry failed its version check.'
+        : `Not installed. Run agx install ${adapter.name}.`,
+    };
+  if (opts.dryRun)
+    return {
+      tool: adapter.name,
+      ok: true,
+      outcome: 'preview',
+      action: 'Would update',
+      program: installed.program,
+      version: installed.version || record?.version || null,
+      detail: `Run vendor updater (${adapter.name} update)`,
+    };
+  const deferred = checkInUseDeferred(layout, platform, state, adapter.name, [installed.program], installed);
+  if (deferred) return deferred;
+  const oldVersion = installed.version || record?.version || null;
+  try {
+    opts.progress?.(`Updating ${adapter.title} via vendor updater`);
+    const r = await execAsync(installed.program, ['update'], {
+      cwd: layout.home,
+      env: buildInstallEnv(layout.env),
+      timeout: 25 * 60 * 1000,
+      maxBuffer: 40 * 1024 * 1024,
+    });
+    if (!r.ok) {
+      const reason =
+        r.status === null
+          ? r.error || 'timeout'
+          : shortOutput(`${r.stderr} ${r.stdout}`) || r.error || `exit ${r.status}`;
+      throw new Error(reason);
+    }
+    opts.progress?.(`Verifying ${adapter.title}`);
+    const check = adapter.inspect(layout, {
+      inspectOnly: false,
+      boundTarget: adapter.boundTarget?.(layout, record),
+    });
+    if (!check.installed || !check.healthy || !check.program)
+      throw new Error(`${adapter.name} updated but version check failed`);
+    const newVersion = check.version || null;
+    const changed = newVersion !== oldVersion;
+    if (record?.managedSha256) {
+      try {
+        record.managedSha256 = fs.lstatSync(check.program).isFile() ? fileSha256(check.program) : null;
+      } catch {
+        record.managedSha256 = null;
+      }
+    }
+    recordToolState(state, adapter.name, {
+      version: newVersion,
+      lastResult: changed ? 'Updated (vendor)' : 'Reused (vendor)',
+    });
+    appendLog(
+      layout,
+      `${adapter.name} ${changed ? 'updated' : 'reused'} (vendor): ${oldVersion || 'unknown'} -> ${newVersion || 'unknown'}`,
+    );
+    return {
+      tool: adapter.name,
+      ok: true,
+      outcome: changed ? 'installed' : 'reused',
+      action: changed ? 'Updated' : 'Reused',
+      program: check.program,
+      version: newVersion,
+      detail: changed
+        ? `${oldVersion || 'unknown'} → ${newVersion || 'unknown'} (vendor update)`
+        : 'Vendor updater reports current version',
+    };
+  } catch (err) {
+    const msg = sanitizeDetail((err as Error).message);
+    recordToolState(state, adapter.name, { lastResult: `Failed (vendor update): ${msg}` });
+    appendLog(layout, `${adapter.name} update failed: ${msg}`);
+    return { tool: adapter.name, ok: false, outcome: 'failed', action: 'Failed', version: oldVersion, detail: msg };
   }
 }

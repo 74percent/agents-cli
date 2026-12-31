@@ -72,9 +72,11 @@ Read-only inspection uses npm manifests and the last recorded native version.
 Use `agx update <tool> --dry-run` to preview a managed update. Close active
 sessions before retrying a deferred update.
 
-agy updates itself. A full `agx update` keeps its current executable across
-PATH changes and looks for a replacement if it disappears. Run `agx install agy`
-to check the new version. On musl Linux the vendor installer is unsupported.
+`agx update` runs the vendor `agy update` command for agy and verifies the
+reported version. `agx update agy` updates only agy; a full `agx update` also
+keeps its current executable across PATH changes and refreshes the launcher
+binding. If the vendor updater fails, the current installation is kept. On
+musl Linux the vendor installer is unsupported.
 
 If an update reports an incomplete rollback, keep the backup at the path in the
 error message. Check the active installation with `agx info <tool>` before retrying.

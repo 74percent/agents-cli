@@ -114,7 +114,7 @@ alone does not establish that npm support has ended.
 Claude Code, Codex, OpenCode and Pi use npm. Anthropic marks npm
 installation as deprecated but continues publishing the official package
 alongside native releases. Recheck release parity before changing channels.
-agy uses Google's installer until an official maintained npm package exists.
+agy uses Google's installer and the vendor `agy update` command until an official maintained npm package exists.
 
 ### 5. Default locations only
 
@@ -149,9 +149,11 @@ agy uses Google's installer until an official maintained npm package exists.
   profiles, keeping `~/.agx/bin` first.
 - Reuse a healthy, current installation. Verify replacements before switching.
   A failed download must leave the working program available.
-- `update` checks managed tools only. Neither manual nor scheduled updates
-  migrate external copies or re-enable removed tools. Scheduled updates skip
-  a busy update lock and record the deferral in the rotating update log.
+- `update` checks managed tools only. For native tools it runs the vendor
+  `agy update` command and verifies the reported version. Neither manual nor
+  scheduled updates migrate external copies or re-enable removed tools.
+  Scheduled updates skip a busy update lock and record the deferral in the
+  rotating update log.
 - `remove <tool>` opts the tool out before uninstalling it. Repeating the
   command completes interrupted work or reports that nothing remains to do.
 - `--dry-run` may read release metadata. It must not change installations,
@@ -203,8 +205,9 @@ Claude command is never a managed fallback.
   after validating the versioned layout. Leave unknown layouts intact.
 - For matching standalone OpenCode builds, remove the verified alias before
   the program. Leave unverifiable aliases intact and report them.
-- agy uses vendor updates. Remove its binary only when agx recorded creating
-  it and its identity and digest still match. Otherwise unbind it.
+- agy updates through the vendor `agy update` command. Remove its binary only
+  when agx recorded creating it and its identity and digest still match.
+  Otherwise unbind it.
 
 ### System package managers
 

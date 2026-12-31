@@ -106,8 +106,8 @@ Updates never migrate external installations.
 
 - **Tools** update daily by default. Run `agx update` to check now or
   `agx update codex` to update one tool. Scheduled updates skip a busy lock
-  and record the deferral in `~/.agx/logs/update.log`. agy handles its own
-  updates.
+  and record the deferral in `~/.agx/logs/update.log`. agy is updated by agx
+  through the vendor `agy update` command.
 - **agx** upgrades when you repeat the install steps: `git pull`,
   `npm ci --ignore-scripts`, `npm run build`, then `npm run deploy`.
 
@@ -136,7 +136,7 @@ usage.
 
 | Tool | Installation and updates | Effect of `agx remove` |
 | --- | --- | --- |
-| `agy` | Vendor installer and vendor updates | Remove the verified agx-installed executable |
+| `agy` | Vendor installer; updates via vendor `agy update` | Remove the verified agx-installed executable |
 | `claude` | npm · `@anthropic-ai/claude-code` | Run npm uninstall |
 | `codex` | npm · `@openai/codex` | Run npm uninstall |
 | `opencode` | npm · `@opencode/cli` | Run npm uninstall |
@@ -144,7 +144,7 @@ usage.
 
 agx prefers maintained official npm packages. [Anthropic](https://github.com/anthropics/claude-code#readme)
 marks npm installation as deprecated but still publishes current releases.
-agy uses Google's installer. Registry errors never switch installation channels.
+agy uses Google's installer and the vendor `agy update` command. Registry errors never switch installation channels.
 
 agx keeps one active installation per managed tool. It checks the npm `latest`
 tag and skips prereleases and incompatible builds. It stages replacements and

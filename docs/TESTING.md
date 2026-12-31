@@ -127,7 +127,7 @@ terminal all `command -v` paths select `~/.agx/bin`.
 | F2 | `info <tool> --json` with vendor path env vars set | Reported paths follow the tool's environment overrides |
 | F3 | `init/install/update/remove --dry-run` | No file, state, PATH or schedule changes |
 | F4 | `install <tool>` and reinstall | Managed version verifies and launcher works |
-| F5 | `update` and `update <tool>` | Managed tools check for updates without migrating external copies |
+| F5 | `update` and `update <tool>` | Managed npm tools check npm releases; agy runs vendor `agy update`; no external migration |
 | F6 | `remove <tool>` | Only agx-owned files and launchers are removed; user data remains |
 | F7 | Invalid options and unknown commands | Exit code 2 |
 | F8 | Scheduled update script | Runs `agx update` with all reported PATH checks OK |
@@ -222,6 +222,8 @@ standalone Codex 0.180.0 and official Pi 1.12.0.
 - npm copies: outdated copies upgraded, current copies skipped, none
   uninstalled.
 - System package manager copies are removed only through their owning command.
+- agy updates run through the vendor `agy update` command and are verified
+  against the reported version; failures keep the current installation.
 - Verified official layouts are cleaned up or retained with a reason when
   unrecognized.
 - Configuration and user data checksums are unchanged.

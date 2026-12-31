@@ -170,6 +170,7 @@ export interface ToolAdapter {
   notes: (layout: AppLayout) => string[];
   redirectUpdateCommand?: (args: string[]) => string[] | null;
   applyAntiAutoUpdateEnv: (env: NodeJS.ProcessEnv, layout: AppLayout) => void;
+  prepareProbeHome?: (home: string) => void;
 }
 
 export type Progress = (message: string, received?: number, total?: number) => void;

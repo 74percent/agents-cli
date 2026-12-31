@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { ToolAdapter } from '../core/contracts.js';
 import { findDbFiles, pathEntry, sourceEnvOr } from '../core/system.js';
@@ -52,4 +53,8 @@ export const codexAdapter: ToolAdapter = {
 
   notes: () => [],
   applyAntiAutoUpdateEnv: () => {},
+  prepareProbeHome(home) {
+    // Codex warns unless the default CODEX_HOME directory exists outside the system temporary directory.
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  },
 };

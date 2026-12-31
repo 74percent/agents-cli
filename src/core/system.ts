@@ -123,8 +123,20 @@ const VENDOR_DIR_ENV = [
 ];
 
 /** A disposable user environment for read-only CLI probes. */
-export function isolatedEnv(base: NodeJS.ProcessEnv, prefix = 'agx-probe-') {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+export function isolatedEnv(base: NodeJS.ProcessEnv, prefix = 'agx-probe-', parent?: string) {
+  let root = os.tmpdir();
+  if (parent) {
+    try {
+      const st = fs.lstatSync(parent, { throwIfNoEntry: false });
+      if (!st || (st.isDirectory() && !st.isSymbolicLink())) {
+        fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+        root = parent;
+      }
+    } catch {
+      /* fall back to the system temporary directory */
+    }
+  }
+  const home = fs.mkdtempSync(path.join(root, prefix));
   const env: NodeJS.ProcessEnv = {
     ...base,
     HOME: home,

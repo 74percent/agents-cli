@@ -354,10 +354,19 @@ test('launcher version probes wait for the child and isolate its environment', t
     process.platform === 'win32' ? 'codex.cmd' : 'codex',
   );
   fs.mkdirSync(path.dirname(bin), { recursive: true });
+  const posixBody = [
+    '#!/bin/sh',
+    'sleep 1',
+    '[ -d "$HOME" ] || exit 3',
+    '[ -z "$CODEX_HOME" ] || exit 4',
+    '[ -d "$HOME/.codex" ] || exit 5',
+    `case "$HOME" in "${home}"/.agx/tmp/agx-probe-*) ;; *) exit 6 ;; esac`,
+    'echo 1.2.3',
+  ].join('\n');
   const body =
     process.platform === 'win32'
-      ? '@echo off\r\ntimeout /t 1 /nobreak >nul\r\nif not exist "%HOME%" exit /b 3\r\nif defined CODEX_HOME exit /b 4\r\necho 1.2.3\r\n'
-      : '#!/bin/sh\nsleep 1\n[ -d "$HOME" ] || exit 3\n[ -z "$CODEX_HOME" ] || exit 4\necho 1.2.3\n';
+      ? '@echo off\r\ntimeout /t 1 /nobreak >nul\r\nif not exist "%HOME%" exit /b 3\r\nif defined CODEX_HOME exit /b 4\r\nif not exist "%HOME%\\.codex" exit /b 5\r\necho 1.2.3\r\n'
+      : posixBody;
   fs.writeFileSync(bin, body, { mode: 0o755 });
   const res = spawnSync(process.execPath, [path.join(root, 'dist', 'launcher.js'), 'codex', '--version'], {
     encoding: 'utf8',
@@ -374,6 +383,7 @@ test('launcher version probes wait for the child and isolate its environment', t
   });
   assert.equal(res.status, 0, res.stderr || res.stdout);
   assert.match(res.stdout, /1\.2\.3/);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.agx', 'tmp')), []);
 });
 
 test('unreadable state is preserved instead of resetting opt-outs', t => {

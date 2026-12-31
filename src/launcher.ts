@@ -29,8 +29,9 @@ export async function runLaunchedTool(toolName: string, userArgs: string[] = pro
   }
   adapter.applyAntiAutoUpdateEnv(env, layout);
   if (infoOnly) {
-    const isolated = isolatedEnv(env);
+    const isolated = isolatedEnv(env, 'agx-probe-', layout.stagingDir);
     try {
+      adapter.prepareProbeHome?.(isolated.home);
       return await spawnInteractive(binPath, userArgs, isolated.env, { onWarn: warn });
     } finally {
       safeRm(isolated.home);

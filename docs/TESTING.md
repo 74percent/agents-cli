@@ -12,7 +12,7 @@ unit tests.
 | Platform | Environment | Package manager tested |
 | --- | --- | --- |
 | macOS | Apple Silicon only, latest stable release | Homebrew casks and formulae |
-| Linux | Ubuntu LTS 22.04 or 24.04, regular user | apt / dpkg |
+| Linux | Ubuntu LTS 22.04 or newer, regular user (native or WSL2) | apt / dpkg |
 | Windows | Windows 11 current release, regular user | winget |
 
 - Use one Node.js version `>= 22.19.0` per machine. A Node 22/26 matrix is
@@ -162,11 +162,26 @@ existing environment had Homebrew casks for claude/codex/agy and npm global pi.
 
 ### Ubuntu
 
-- [ ] B npm copies
-- [ ] C2 apt
-- [ ] D Official installer layouts
-- [ ] E Mixed sources
-- [ ] F Command regression
+Run on Ubuntu 26.04.1 LTS x64 under WSL2 with Node.js 26.15.1, npm 11.21.3
+and apt 3.2.0 as the regular user. `sudo -n apt-get` was enabled temporarily
+for the apt case and removed afterwards.
+
+- [x] B npm copies (B1 old 0.179.0 upgraded with npm; B2 current 0.180.0
+      unchanged; B3 `/usr/local/agx-test-prefix` copy upgraded)
+- [x] C2 apt (`agx-fixture-codex` `.deb` providing `/usr/bin/codex` removed
+      through `sudo -n apt-get remove -y`; non-apt `/usr/local/bin/codex`
+      retained)
+- [x] D Official installer layouts (agy vendor copy reused; Claude native
+      entry and versions removed; Pi `releases-v1` layout removed while
+      settings, sessions and `bin/rg`/`bin/fd` stayed; OpenCode standalone
+      executable and alias removed; unrecognized layouts retained by dry run)
+- [x] E Mixed sources (old global codex + apt claude fixture + standalone
+      OpenCode: dry run previewed every action and changed nothing; `init`
+      migrated all three; a new login shell selected `~/.agx/bin` for all
+      five; repeated `init` was idempotent)
+- [x] F Command regression (F1-F8; F4 reported `Restart required` from a
+      terminal without `~/.agx/bin`; the scheduled script logged
+      `Runtime: OK, PATH: OK` for all managed npm tools)
 
 ### Windows
 
@@ -190,6 +205,9 @@ existing environment had Homebrew casks for claude/codex/agy and npm global pi.
   unrecognized.
 - Configuration and user data checksums are unchanged.
 - `~/.agx/tmp` contains no leftover staging, lock or rollback entries.
+- No test-only fixtures, temporary package-manager rules, temporary npm
+  prefixes, `.deb` packages or backups of a previous `~/.agx` remain on the
+  machine; keep only the logs needed for the results record.
 
 ## Execution order
 
@@ -202,6 +220,9 @@ For each platform:
 4. Run one cycle: `init`, `list`/`info`/`doctor`, `update`, `remove <tool>`,
    `install <tool>`.
 5. Save logs and update the checklist above.
+6. Delete test-only fixtures (local `.deb` packages, temporary npm prefixes,
+   temporary sudoers rules) and any backup of the previous `~/.agx`. Keep only
+   the logs needed for the results record.
 
 ## Results record
 
@@ -217,3 +238,18 @@ For each platform:
 | Leftover files, PATH or schedule | |
 | Data checksum result | |
 | Issue and reproduction steps | |
+
+### Ubuntu WSL2 run
+
+| Field | Value |
+| --- | --- |
+| Case ID | B1, B2, B3, C2, D, E, F1-F8 |
+| Platform and architecture | Ubuntu 26.04.1 LTS x64 on WSL2; Node.js 26.15.1; npm 11.21.3; apt 3.2.0 |
+| Initial installation source | none / npm global (nvm prefix and `/usr/local/agx-test-prefix`) / apt fixture / vendor native agy / native Claude / Pi `releases-v1` / standalone OpenCode / mixed |
+| Commands executed | `agx init [--dry-run] [--no-schedule]`, `agx install <tool> [--dry-run]`, `agx update [tool] [--dry-run]`, `agx remove <tool> [--dry-run]`, `agx list [--paths]`, `agx info <tool> [--json]`, `agx doctor [--json]`, `~/.agx/lib/run-update.sh`, invalid-usage forms |
+| Exit codes | `0` for valid commands including dry runs; `2` for invalid options, missing or unknown tools and extra positionals |
+| Output summary | All five launchers verified and selected through `~/.agx/bin` in a new login shell. npm copies were upgraded or skipped and never uninstalled. The apt fixture was removed by `sudo -n apt-get remove -y`. Native Claude, Pi and OpenCode layouts were removed only after verification; unknown layouts were reported as Retained. Repeated `init` reused everything without profile, launcher or task changes |
+| Matches expected result | yes |
+| Leftover files, PATH or schedule | `~/.agx/tmp` contains only the empty `rollback` directory: no staging, lock or installation rollback entries. One agx PATH block per profile. The systemd user timer `agx-update.timer` was reused and active. Probe temporary directories were removed |
+| Data checksum result | Claude, Codex, Pi and OpenCode configuration and session files were unchanged across every case. The only data-directory change was `~/.local/share/opencode/log/opencode.log`, appended by the `@opencode/cli` npm postinstall script itself during installation, not by an agx probe |
+| Issue and reproduction steps | 1. Managed `codex --version` and `codex --help` printed `WARNING: proceeding, even though we could not create PATH aliases: ... CODEX_HOME resolves to "/tmp/agx-probe-..."` to stderr, because info-only launcher runs used an isolated HOME under the system temporary directory without a `.codex` directory. Fixed by placing probe homes under `~/.agx/tmp` and letting the Codex adapter create `.codex` in the probe home; the launcher regression test covers it. 2. WSL note: the Windows-side Pi entry at `/mnt/c/<user>/.pi/agent/bin/pi` is on PATH through WSL interop and is reported as `Retained unverified entry`; it is left intact, and `~/.agx/bin` still takes precedence |

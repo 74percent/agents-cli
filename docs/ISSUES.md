@@ -52,7 +52,10 @@ other profile commands and puts `~/.agx/bin` first. On Windows it reorders the
 user PATH only. System PATH entries, aliases, and shell functions may still take
 precedence. Check the command in the affected shell. agx leaves vendor files intact.
 Lower-priority commands appear under `Other entries` in `agx info <tool>`.
-They do not trigger a PATH warning.
+They do not trigger a PATH warning. In WSL, Windows tools on the interop PATH
+(for example `/mnt/c/.../bin/pi`) appear under `Other entries` or as retained
+unverified entries. agx leaves host files untouched and still selects
+`~/.agx/bin`.
 
 Rerun `agx init` or `agx install <tool>` after an official installer adds
 its own PATH line to a shell profile; agx moves its marked block back to the
